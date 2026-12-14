@@ -39,7 +39,6 @@ from PySide6.QtWidgets import (
 )
 
 from . import gui_utilities
-from .qt_media_player import QtMediaPlayerAdapter, QtVideoCanvas
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +95,8 @@ class DW_player(QDockWidget):
 
         self.stack1 = QWidget()
         self.hlayout = QHBoxLayout()
+
+        from .qt_media_player import QtMediaPlayerAdapter, QtVideoCanvas
 
         self.videoframe = QtVideoCanvas(self, id_=self.id_)
         self.player = QtMediaPlayerAdapter(self.videoframe, parent=self)

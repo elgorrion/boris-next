@@ -27,7 +27,6 @@ WHEEL_STEP = 120
 GEOMETRIC_POINT_RADIUS = 6.0
 DEFAULT_FPS = 25.0
 RING_BUFFER_SIZE = 24
-RING_JUMP_THRESHOLD_S = 2.0
 
 
 def compute_video_viewport(
@@ -239,6 +238,10 @@ class QtVideoCanvas(QWidget):
 
     def set_frame_image(self, image: QImage | None) -> None:
         self._image = image if (image is not None and not image.isNull()) else None
+        self.update()
+
+    def clear_frame(self) -> None:
+        self._image = None
         self.update()
 
     def set_video_transform(
@@ -473,9 +476,14 @@ class QtMediaPlayerAdapter(QObject):
             logger.debug("QAudioOutput unavailable in current environment: %s", exc)
 
         self._terminated = self._paused = self._eof_reached = self._mute = False
+        self._media_loaded = self._has_current_frame = False
         self._core_idle = True
         self._time_pos: float | None = None
         self._last_seek_s: float | None = None
+        self._pending_seek_ms: int | None = None
+        self._displayed_pts_s: float | None = None
+        self._back_step_ceiling: float | None = None
+        self._back_step_target_s: float = 0.0
         self._duration: float | None = None
         self._speed, self._volume = 1.0, 100.0
         self._width = self._height = 0
@@ -556,9 +564,31 @@ class QtMediaPlayerAdapter(QObject):
 
     # --- Qt signal slots ---
 
+    def _clear_media_state(self, *, clear_pending_seek: bool = True) -> None:
+        self._media_loaded = self._has_current_frame = False
+        self._frame_ring.clear()
+        self._ring_cursor = self._ring_suppress_pts = None
+        self._displayed_pts_s = self._back_step_ceiling = None
+        self._duration = self._fps = self._video_format = self._audio_bitrate = None
+        self._width = self._height = 0
+        self._time_pos = self._last_seek_s = None
+        if clear_pending_seek:
+            self._pending_seek_ms = None
+        if self._canvas is not None:
+            self._canvas.clear_frame()
+
+    def _paused_seek_ms(self, target_s: float) -> int:
+        target_ms = max(0, round(target_s * 1000))
+        if self._paused and target_ms > 0:
+            bias_ms = max(2, min(5, round(self._frame_duration_s() * 100)))
+            dur_ms = round(self.duration * 1000) if (self.duration and self.duration > 0) else 0
+            return min(target_ms + bias_ms, dur_ms) if dur_ms > 0 else (target_ms + bias_ms)
+        return target_ms
+
     def _on_error(self, error, error_string: str) -> None:
         if error != QMediaPlayer.Error.NoError:
             logger.warning("QtMediaPlayer error (%s): %s", error.name, error_string)
+            self._clear_media_state()
 
     def _refresh_metadata(self) -> None:
         if self._terminated:
@@ -582,15 +612,26 @@ class QtMediaPlayerAdapter(QObject):
             self._duration = dur_ms / 1000.0
 
     def _on_video_frame(self, frame: QVideoFrame) -> None:
-        if self._terminated or not frame.isValid():
+        if (
+            self._terminated
+            or not frame.isValid()
+            or self._player.mediaStatus() == QMediaPlayer.MediaStatus.InvalidMedia
+            or self._player.error() != QMediaPlayer.Error.NoError
+        ):
             return
         img = frame.toImage()
         if img.isNull():
             return
-        self._width, self._height = img.width(), img.height()
-        self._video_format = self._video_format or "video"
         start_us = frame.startTime()
         pts_s = start_us / 1_000_000.0 if start_us >= 0 else self._player.position() / 1000.0
+
+        if self._back_step_ceiling is not None and self._paused:
+            if pts_s >= self._back_step_ceiling - 1e-4 and self._back_step_target_s > 0.0:
+                self._back_step_target_s = max(0.0, self._back_step_target_s - self._frame_duration_s())
+                self._last_seek_s = self._time_pos = self._back_step_target_s
+                self._player.setPosition(self._paused_seek_ms(self._back_step_target_s))
+                return
+            self._back_step_ceiling = None
 
         if (
             self._ring_cursor is not None
@@ -600,26 +641,32 @@ class QtMediaPlayerAdapter(QObject):
         ):
             return
 
+        self._width, self._height = img.width(), img.height()
+        self._video_format = self._video_format or "video"
+        max_gap = max(0.25, 3.0 * self._frame_duration_s())
         if self._frame_ring:
             last_pts = self._frame_ring[-1][0]
             if abs(pts_s - last_pts) <= 1e-4:
                 self._frame_ring[-1] = (pts_s, img)
             else:
-                if abs(pts_s - last_pts) > RING_JUMP_THRESHOLD_S or pts_s < last_pts:
+                if abs(pts_s - last_pts) > max_gap or pts_s < last_pts:
                     self._frame_ring.clear()
                 self._frame_ring.append((pts_s, img))
         else:
             self._frame_ring.append((pts_s, img))
 
+        self._has_current_frame = True
+        self._displayed_pts_s = pts_s
         self._ring_cursor = self._ring_suppress_pts = None
         if self._canvas is not None:
             self._canvas.set_frame_image(img)
 
     def _on_position_changed(self, pos_ms: int) -> None:
-        if self._terminated:
+        if self._terminated or self._pending_seek_ms is not None or not self._media_loaded:
             return
         pos_s = pos_ms / 1000.0
-        if self._paused and self._last_seek_s is not None and abs(pos_s - self._last_seek_s) < 0.002:
+        tol = max(0.008, self._frame_duration_s() * 0.25)
+        if self._paused and self._last_seek_s is not None and abs(pos_s - self._last_seek_s) <= tol:
             pos_s = self._last_seek_s
         else:
             self._last_seek_s = None
@@ -645,9 +692,25 @@ class QtMediaPlayerAdapter(QObject):
     def _on_media_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
         if self._terminated:
             return
+        if status == QMediaPlayer.MediaStatus.InvalidMedia:
+            self._clear_media_state()
+            return
         if status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
             self._refresh_metadata()
+            self._media_loaded = True
             self._core_idle = self._eof_reached = False
+            if self._pending_seek_ms is not None:
+                pending_s = self._pending_seek_ms / 1000.0
+                self._pending_seek_ms = None
+                pending_s = max(0.0, min(pending_s, self.duration) if (self.duration and self.duration > 0) else pending_s)
+                self._last_seek_s = self._time_pos = pending_s
+                self._player.setPosition(self._paused_seek_ms(pending_s))
+                if self._paused and self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                    self._player.pause()
+                self._notify("time-pos", pending_s)
+            elif self._time_pos is None:
+                self._time_pos = self._player.position() / 1000.0
+                self._notify("time-pos", self._time_pos)
         elif status == QMediaPlayer.MediaStatus.EndOfMedia:
             if self._playlist_pos is not None and self._playlist_pos + 1 < len(self._playlist):
                 self._load_playlist_index(self._playlist_pos + 1, auto_play=True)
@@ -677,7 +740,7 @@ class QtMediaPlayerAdapter(QObject):
             self._notify("pause", True)
             return
         self._paused = self._eof_reached = self._core_idle = False
-        self._ring_cursor = self._ring_suppress_pts = None
+        self._ring_cursor = self._ring_suppress_pts = self._back_step_ceiling = None
         if self._player.source().isEmpty() and self._playlist and self._playlist_pos is not None:
             self._load_playlist_index(self._playlist_pos, auto_play=True)
             return
@@ -688,6 +751,8 @@ class QtMediaPlayerAdapter(QObject):
 
     @property
     def time_pos(self) -> float | None:
+        if self._pending_seek_ms is not None or not self._media_loaded:
+            return None
         if self._last_seek_s is not None:
             return self._last_seek_s
         if self._time_pos is not None:
@@ -811,16 +876,12 @@ class QtMediaPlayerAdapter(QObject):
     def _load_playlist_index(self, idx: int, *, auto_play: bool) -> None:
         path = self._playlist[idx]["filename"]
         self._playlist_pos = idx
-        self._frame_ring.clear()
-        self._ring_cursor = self._ring_suppress_pts = None
-        self._duration = self._fps = self._video_format = self._audio_bitrate = None
-        self._width = self._height = 0
+        self._clear_media_state()
         self._eof_reached = self._core_idle = False
-        self._time_pos = self._last_seek_s = 0.0
         url = QUrl(path) if "://" in path else QUrl.fromLocalFile(str(Path(path).resolve()))
+        self._paused = not auto_play
         self._player.setSource(url)
         self._player.setPlaybackRate(self._speed)
-        self._paused = not auto_play
         self._player.play() if auto_play else self._player.pause()
         self._notify("playlist-pos", idx)
 
@@ -842,10 +903,8 @@ class QtMediaPlayerAdapter(QObject):
     def playlist_clear(self) -> None:
         self.stop()
         self._playlist.clear()
-        self._playlist_pos = self._ring_cursor = self._ring_suppress_pts = None
-        self._frame_ring.clear()
-        if self._canvas is not None:
-            self._canvas.set_frame_image(None)
+        self._playlist_pos = None
+        self._clear_media_state()
         self._notify("playlist-pos", None)
 
     def playlist_next(self) -> bool:
@@ -867,52 +926,86 @@ class QtMediaPlayerAdapter(QObject):
         return (1.0 / fps) if (fps and fps > 0) else (1.0 / DEFAULT_FPS)
 
     def seek(self, seconds: float, reference: str = "absolute", precision: str = "exact") -> None:
+        self._frame_ring.clear()
+        self._ring_cursor = self._ring_suppress_pts = None
+        self._back_step_ceiling = None
+        self._displayed_pts_s = None
+        self._eof_reached = self._core_idle = False
+        status = self._player.mediaStatus()
+        is_loaded = self._media_loaded and status in (
+            QMediaPlayer.MediaStatus.LoadedMedia,
+            QMediaPlayer.MediaStatus.BufferedMedia,
+            QMediaPlayer.MediaStatus.EndOfMedia,
+        )
+        if not is_loaded:
+            base = (self._pending_seek_ms / 1000.0) if (self._pending_seek_ms is not None and str(reference).startswith("relative")) else 0.0
+            self._pending_seek_ms = max(0, round((float(seconds) + base) * 1000))
+            self._last_seek_s = None
+            return
         target = float(seconds) + ((self.time_pos or 0.0) if str(reference).startswith("relative") else 0.0)
         target = max(0.0, min(target, self.duration) if (self.duration and self.duration > 0) else target)
-        if self._time_pos is not None and abs(target - self._time_pos) > RING_JUMP_THRESHOLD_S:
-            self._frame_ring.clear()
-        self._ring_cursor = self._ring_suppress_pts = None
-        self._eof_reached = self._core_idle = False
+        self._pending_seek_ms = None
         self._last_seek_s = self._time_pos = target
-        self._player.setPosition(round(target * 1000))
+        self._player.setPosition(self._paused_seek_ms(target))
         self._notify("time-pos", target)
 
     def _show_ring_frame(self, pts_s: float, image: QImage) -> None:
-        self._ring_suppress_pts = self._last_seek_s = self._time_pos = pts_s
+        self._ring_suppress_pts = self._last_seek_s = self._time_pos = self._displayed_pts_s = pts_s
+        self._has_current_frame = True
         if self._canvas is not None:
             self._canvas.set_frame_image(image)
-        self._player.setPosition(round(pts_s * 1000))
+        self._player.setPosition(self._paused_seek_ms(pts_s))
         self._notify("time-pos", pts_s)
 
     def frame_step(self) -> None:
         self.pause = True
+        frame_dt = self._frame_duration_s()
+        cur = self._displayed_pts_s if self._displayed_pts_s is not None else (self.time_pos or 0.0)
         if self._ring_cursor is not None and self._ring_cursor + 1 < len(self._frame_ring):
-            self._ring_cursor += 1
-            self._show_ring_frame(*self._frame_ring[self._ring_cursor])
-            return
+            nxt_pts = self._frame_ring[self._ring_cursor + 1][0]
+            if nxt_pts > cur + 1e-4 and (nxt_pts - cur) <= max(0.15, 2.5 * frame_dt):
+                self._ring_cursor += 1
+                self._show_ring_frame(*self._frame_ring[self._ring_cursor])
+                return
         self._ring_cursor = self._ring_suppress_pts = None
-        self.seek((self.time_pos or 0.0) + self._frame_duration_s(), reference="absolute", precision="exact")
+        self.seek(cur + frame_dt, reference="absolute", precision="exact")
 
     def frame_back_step(self) -> None:
         self.pause = True
-        cur = self.time_pos or 0.0
+        frame_dt = self._frame_duration_s()
+        max_step = max(0.15, 2.5 * frame_dt)
+        cur = self._displayed_pts_s if self._displayed_pts_s is not None else (self.time_pos or 0.0)
         if self._ring_cursor is not None:
             if self._ring_cursor > 0:
-                self._ring_cursor -= 1
-                self._show_ring_frame(*self._frame_ring[self._ring_cursor])
-                return
+                cand_pts = self._frame_ring[self._ring_cursor - 1][0]
+                if cand_pts < cur - 1e-4 and (cur - cand_pts) <= max_step:
+                    self._ring_cursor -= 1
+                    self._show_ring_frame(*self._frame_ring[self._ring_cursor])
+                    return
         else:
             for idx in range(len(self._frame_ring) - 1, -1, -1):
-                if self._frame_ring[idx][0] < cur - 1e-4:
-                    self._ring_cursor = idx
-                    self._show_ring_frame(*self._frame_ring[idx])
-                    return
-        self._ring_cursor = self._ring_suppress_pts = None
-        self.seek(max(0.0, cur - self._frame_duration_s()), reference="absolute", precision="exact")
+                cand_pts = self._frame_ring[idx][0]
+                if cand_pts < cur - 1e-4:
+                    if (cur - cand_pts) <= max_step:
+                        self._ring_cursor = idx
+                        self._show_ring_frame(*self._frame_ring[idx])
+                        return
+                    break
+        target = max(0.0, cur - frame_dt)
+        self.seek(target, reference="absolute", precision="exact")
+        if cur > 1e-4:
+            self._back_step_ceiling = cur
+            self._back_step_target_s = target
 
     # --- Screenshots, subtitles, overlays, commands ---
 
     def _latest_qimage(self) -> QImage | None:
+        if (
+            not self._has_current_frame
+            or self._player.mediaStatus() == QMediaPlayer.MediaStatus.InvalidMedia
+            or self._player.error() != QMediaPlayer.Error.NoError
+        ):
+            return None
         if self._canvas is not None and (img := self._canvas.current_image()) is not None:
             return img
         if self._frame_ring:
@@ -994,7 +1087,7 @@ class QtMediaPlayerAdapter(QObject):
             self._player.stop()
             self._paused = self._core_idle = True
             self._eof_reached = False
-            self._last_seek_s = None
+            self._last_seek_s = self._pending_seek_ms = self._back_step_ceiling = None
 
     def terminate(self) -> None:
         if self._terminated:

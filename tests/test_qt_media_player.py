@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 import subprocess
 import time
 from decimal import Decimal as dec
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
+import imageio_ffmpeg
 import pytest
 from PIL import Image
 from PySide6.QtCore import Qt
@@ -45,9 +48,9 @@ def _spin_until(app: QApplication, predicate, timeout: float = 3.0, step_s: floa
 
 
 def _make_test_mp4(path: Path, *, duration_s: float = 1.2, fps: int = 25, color: str = "red", size: str = "320x240") -> Path:
-    """Generate a compact H.264/AAC test clip with FFmpeg for deterministic fast playback tests."""
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg is None:
+    """Generate a compact H.264/AAC test clip with FFmpeg (system or bundled imageio-ffmpeg)."""
+    ffmpeg = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
+    if not ffmpeg:
         pytest.skip("ffmpeg CLI unavailable for synthetic clip generation")
     subprocess.run(
         [
@@ -501,4 +504,172 @@ def test_dw_player_uses_native_qt_multimedia_and_releases_cleanly(qapp):
         assert dock.videoframe.player is None
         dock.deleteLater()
         parent.deleteLater()
+        qapp.processEvents()
+
+
+# ---------------------------------------------------------------------------
+# 7. Wave 7 T2 verification regressions (F1, F2, F3)
+# ---------------------------------------------------------------------------
+
+
+def _pil_rgba_sha256(img: Image.Image) -> str:
+    return hashlib.sha256(img.convert("RGBA").tobytes()).hexdigest()
+
+
+def test_f1_paused_playlist_seek_reaches_target_in_both_orders(qapp, short_clips):
+    """F1: MainWindow._seek_player_playlist_item reaches target position and decoded frame when switching paused playlist items."""
+    from boris.core import MainWindow
+
+    clip_a, _ = short_clips
+
+    def _run_case(clips: list[Path], start_idx: int, target_idx: int, target_s: dec) -> None:
+        canvas = QtVideoCanvas(id_=0)
+        adapter = QtMediaPlayerAdapter(canvas)
+        host = SimpleNamespace(
+            dw_player=[SimpleNamespace(player=adapter)],
+            _pending_playlist_seek={},
+            _pending_seek_retry_scheduled=set(),
+            _applied_master_seek=None,
+            observationId="",
+            _in_mpv_timer_out=False,
+            geometric_measurements_mode=False,
+        )
+        host._apply_pending_playlist_seek = lambda p, from_retry=False: MainWindow._apply_pending_playlist_seek(host, p, from_retry=from_retry)
+        host._schedule_pending_seek_retry = lambda p, delay_ms=0, attempt=0: MainWindow._schedule_pending_seek_retry(host, p, delay_ms=delay_ms, attempt=attempt)
+        try:
+            for clip in clips:
+                adapter.playlist_append(str(clip))
+            adapter.playlist_pos = start_idx
+            assert adapter.wait_until_playing(timeout=5.0)
+            adapter.pause = True
+            qapp.processEvents()
+
+            MainWindow._seek_player_playlist_item(host, 0, target_idx, target_s)
+            target_f = float(target_s)
+            assert _spin_until(
+                qapp,
+                lambda: (
+                    not host._pending_playlist_seek
+                    and adapter.playlist_pos == target_idx
+                    and adapter.time_pos is not None
+                    and abs(adapter.time_pos - target_f) <= 0.05
+                    and abs(adapter._player.position() - round(target_f * 1000)) < 100
+                    and adapter._displayed_pts_s is not None
+                    and abs(adapter._displayed_pts_s - target_f) <= 0.08
+                ),
+                timeout=3.0,
+            ), (
+                f"pos={adapter._player.position()} time_pos={adapter.time_pos} "
+                f"displayed={adapter._displayed_pts_s} pending={host._pending_playlist_seek}"
+            )
+            assert adapter.pause is True
+        finally:
+            adapter.terminate()
+            canvas.deleteLater()
+            qapp.processEvents()
+
+    _run_case([clip_a, GEESE_MP4], start_idx=0, target_idx=1, target_s=dec("10.0"))
+    _run_case([GEESE_MP4, clip_a], start_idx=1, target_idx=0, target_s=dec("3.0"))
+
+
+def test_f2_frame_back_step_and_forward_step_match_sequential_pixels(qapp, tmp_path):
+    """F2: short seek + frame_back_step + frame_step match exact sequential RGBA pixel hashes without repeats or 600ms jumps."""
+    ff = imageio_ffmpeg.get_ffmpeg_exe()
+    clip = tmp_path / "testsrc2_mpeg4.mp4"
+    subprocess.run(
+        [ff, "-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=6", "-c:v", "mpeg4", str(clip)],
+        check=True,
+        capture_output=True,
+    )
+
+    # Capture sequential ground-truth frame hashes via normal playback
+    ref_hashes: dict[int, str] = {}
+    ref_canvas = QtVideoCanvas(id_=0)
+    ref_player = QtMediaPlayerAdapter(ref_canvas)
+
+    def _capture_ref(frame) -> None:
+        if not frame.isValid():
+            return
+        pts_ms = round(frame.startTime() / 1000.0)
+        if 800 <= pts_ms <= 1200 and pts_ms not in ref_hashes:
+            img = frame.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+            if not img.isNull():
+                ref_hashes[pts_ms] = hashlib.sha256(bytes(img.constBits())).hexdigest()
+
+    ref_player._video_sink.videoFrameChanged.connect(_capture_ref)
+    try:
+        ref_player.play(str(clip))
+        assert _spin_until(qapp, lambda: all(ms in ref_hashes for ms in (920, 960, 1000)), timeout=5.0)
+    finally:
+        ref_player.terminate()
+        ref_canvas.deleteLater()
+        qapp.processEvents()
+
+    canvas = QtVideoCanvas(id_=0)
+    player = QtMediaPlayerAdapter(canvas)
+    try:
+        player.play(str(clip))
+        assert player.wait_until_playing(timeout=5.0)
+        player.pause = True
+        qapp.processEvents()
+
+        def _wait_frame(expected_s: float) -> tuple[float, str]:
+            assert _spin_until(
+                qapp,
+                lambda: player._displayed_pts_s is not None and abs(player._displayed_pts_s - expected_s) <= 0.02,
+                timeout=2.0,
+            ), f"expected {expected_s}s, got displayed={player._displayed_pts_s} time_pos={player.time_pos}"
+            shot = player.screenshot_raw()
+            assert shot is not None
+            return float(player._displayed_pts_s), _pil_rgba_sha256(shot)
+
+        player.seek(0.40)
+        _wait_frame(0.40)
+
+        player.seek(1.00)
+        pts_seek, hash_seek = _wait_frame(1.00)
+        assert pts_seek == pytest.approx(1.00, abs=0.02)
+        assert hash_seek == ref_hashes[1000]
+
+        player.frame_back_step()
+        pts_back1, hash_back1 = _wait_frame(0.96)
+        assert pts_back1 == pytest.approx(0.96, abs=0.02)
+        assert hash_back1 == ref_hashes[960]
+        assert hash_back1 != hash_seek
+
+        player.frame_back_step()
+        pts_back2, hash_back2 = _wait_frame(0.92)
+        assert pts_back2 == pytest.approx(0.92, abs=0.02)
+        assert hash_back2 == ref_hashes[920]
+        assert hash_back2 != hash_back1
+
+        player.frame_step()
+        pts_fwd, hash_fwd = _wait_frame(0.96)
+        assert pts_fwd == pytest.approx(0.96, abs=0.02)
+        assert hash_fwd == ref_hashes[960]
+    finally:
+        player.terminate()
+        canvas.deleteLater()
+        qapp.processEvents()
+
+
+def test_f3_invalid_playlist_item_clears_previous_screenshot(qapp, tmp_path):
+    """F3: switching to a missing/invalid playlist item clears the canvas so screenshot_raw returns None."""
+    canvas = QtVideoCanvas(id_=0)
+    player = QtMediaPlayerAdapter(canvas)
+    missing = tmp_path / "does_not_exist.mp4"
+    try:
+        player.playlist_append(str(GEESE_MP4))
+        player.playlist_append(str(missing))
+        player.playlist_pos = 0
+        assert player.wait_until_playing(timeout=5.0)
+        assert player.screenshot_raw() is not None
+
+        player.playlist_pos = 1
+        assert player.wait_until_playing(timeout=2.0) is False
+        assert canvas.current_image() is None
+        assert player.screenshot_raw() is None
+    finally:
+        player.terminate()
+        canvas.deleteLater()
         qapp.processEvents()

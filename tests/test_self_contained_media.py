@@ -6,6 +6,7 @@ diagrams, and source audit confirming all legacy OS shell hacks are gone.
 from __future__ import annotations
 
 import datetime as dt
+import os
 import re
 import subprocess
 import time
@@ -13,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import imageio_ffmpeg
+import numpy as np
 import pytest
 from PIL import Image
 from PySide6.QtCore import QCoreApplication
@@ -347,3 +349,179 @@ def test_zero_legacy_os_shell_hacks_in_boris():
                 if pat.search(line):
                     violations.append(f"{py_file.relative_to(PROJECT_ROOT)}:{lineno}: matched {label!r}: {line.strip()}")
     assert not violations, "Legacy OS shell hacks found in boris/:\n" + "\n".join(violations)
+
+
+# ---------------------------------------------------------------------------
+# 10. Wave 7 T2 verification regressions (F4, F5, F6, F7)
+# ---------------------------------------------------------------------------
+
+
+def test_f4_delayed_audio_offset_both_fallbacks_empty_path(qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """F4: both bundled-FFmpeg (no ffprobe) and QAudioDecoder fallbacks preserve start_time_offset_s on skew_pts.mkv and delay.mov."""
+    skew = tmp_path / "skew_pts.mkv"
+    subprocess.run(
+        [
+            BUNDLED_FFMPEG, "-hide_banner", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "color=c=black:s=64x64:d=10:r=25",
+            "-f", "lavfi", "-i", "sine=frequency=2000:sample_rate=48000:duration=9",
+            "-filter_complex", r"[0:v]setpts=PTS+10/TB[v];[1:a]volume=enable=not(between(t\,4\,5)):volume=0,asetpts=PTS+11/TB[a]",
+            "-map", "[v]", "-map", "[a]", "-c:v", "mpeg4", "-c:a", "flac", str(skew),
+        ],
+        check=True,
+    )
+    delay = tmp_path / "delay.mov"
+    subprocess.run(
+        [
+            BUNDLED_FFMPEG, "-hide_banner", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "color=c=black:s=64x64:d=4:r=25",
+            "-itsoffset", "1", "-f", "lavfi", "-i", "sine=frequency=2000:sample_rate=48000:duration=3",
+            "-c:v", "mpeg4", "-c:a", "pcm_s16le", str(delay),
+        ],
+        check=True,
+    )
+
+    monkeypatch.setenv("PATH", "")
+    assert audio_stream.ffprobe_for_ffmpeg(BUNDLED_FFMPEG) is None
+
+    # 1) Bundled FFmpeg fallback (no ffprobe)
+    audio_stream._PROBE_CACHE.clear()
+    audio_stream.clear_window_cache()
+    skew_info = audio_stream.probe_audio_stream(BUNDLED_FFMPEG, skew)
+    assert skew_info.has_audio and skew_info.sample_rate == 48000
+    assert skew_info.start_time_s == pytest.approx(11.0, abs=0.05)
+    assert skew_info.start_time_offset_s == pytest.approx(1.0, abs=0.05)
+
+    delay_info = audio_stream.probe_audio_stream(BUNDLED_FFMPEG, delay)
+    assert delay_info.has_audio and delay_info.sample_rate == 48000
+    assert delay_info.start_time_offset_s == pytest.approx(1.0, abs=0.05)
+    assert delay_info.duration_s == pytest.approx(3.0, abs=0.05)
+    assert delay_info.timeline_end_s == pytest.approx(4.0, abs=0.05)
+
+    # Windowed PCM [0, 2] on delay.mov must pad leading 1s silence and deliver tone in [1, 2]
+    sr, pcm = audio_stream.read_audio_window(BUNDLED_FFMPEG, delay, 0.0, 2.0)
+    assert sr == 48000
+    assert pcm.size >= 90_000
+    assert int(np.max(np.abs(pcm[:24_000]))) < 10
+    assert int(np.max(np.abs(pcm[52_000:90_000]))) > 2000
+
+    # Peak loaders: both bundled FFmpeg and pure QAudioDecoder (ffmpeg_bin="")
+    for label, ff_arg in (("bundled_ffmpeg", BUNDLED_FFMPEG), ("qt_decoder", "")):
+        audio_stream._PROBE_CACHE.clear()
+        for clip in (skew, delay):
+            loader = audio_stream.AudioPeakLoader()
+            done: list[audio_stream.AudioPeakPyramid] = []
+            errs: list[str] = []
+            loader.finished.connect(done.append)
+            loader.failed.connect(errs.append)
+            loader.start(clip, ffmpeg_bin=ff_arg, cache_dir=tmp_path / f"cache_{label}_{clip.stem}")
+            assert _pump_until(lambda d=done, e=errs: bool(d) or bool(e)), f"{label} timed out on {clip.name}; errs={errs}"
+            assert not errs, f"{label} failed on {clip.name}: {errs}"
+            pyr = done[0]
+            assert pyr.start_time_offset_s == pytest.approx(1.0, abs=0.05), f"{label} {clip.name}"
+            if clip is skew:
+                _, _, max_early = pyr.slice_window(4.1, 4.9)
+                _, _, max_tone = pyr.slice_window(5.1, 5.9)
+                assert (float(np.max(max_early)) < 100.0) if max_early.size else True
+                assert max_tone.size > 0 and float(np.max(max_tone)) > 2000.0
+            else:
+                assert pyr.duration_s == pytest.approx(4.0, abs=0.1)
+
+
+def test_f5_qt_audio_decoder_rejects_nondefault_stream_without_cache_poisoning(qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """F5: QAudioDecoder refuses stream_idx != 0 without writing track 0 into stream_idx's cache key."""
+    mkv = tmp_path / "two_tracks.mkv"
+    subprocess.run(
+        [
+            BUNDLED_FFMPEG, "-hide_banner", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=1",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
+            "-map", "0:a", "-map", "1:a", "-c:a", "flac", str(mkv),
+        ],
+        check=True,
+    )
+    monkeypatch.setenv("PATH", "")
+    audio_stream._PROBE_CACHE.clear()
+    cache_dir = tmp_path / "shared_cache"
+
+    loader_qt = audio_stream.AudioPeakLoader()
+    qt_done: list[audio_stream.AudioPeakPyramid] = []
+    qt_errs: list[str] = []
+    loader_qt.finished.connect(qt_done.append)
+    loader_qt.failed.connect(qt_errs.append)
+    ret = loader_qt.start(mkv, ffmpeg_bin="", cache_dir=cache_dir, stream_idx=1)
+    assert ret.has_audio is False
+    assert qt_errs == ["Selecting non-default audio stream requires FFmpeg"]
+    assert not qt_done
+    assert not list(cache_dir.glob("*.bapk")) if cache_dir.exists() else True
+
+    # Subsequent bundled-FFmpeg load for stream_idx=1 decodes the 440 Hz tone cleanly
+    audio_stream._PROBE_CACHE.clear()
+    loader_ff = audio_stream.AudioPeakLoader()
+    ff_done: list[audio_stream.AudioPeakPyramid] = []
+    ff_errs: list[str] = []
+    loader_ff.finished.connect(ff_done.append)
+    loader_ff.failed.connect(ff_errs.append)
+    loader_ff.start(mkv, ffmpeg_bin=BUNDLED_FFMPEG, cache_dir=cache_dir, stream_idx=1)
+    assert _pump_until(lambda: bool(ff_done) or bool(ff_errs))
+    assert not ff_errs
+    assert ff_done[0].max_abs > 2000.0
+
+
+def test_f6_check_ffmpeg_path_is_strictly_lazy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """F6: check_ffmpeg_path never calls imageio_ffmpeg.get_ffmpeg_exe when BORIS_FFMPEG_BIN or PATH ffmpeg is valid."""
+    calls = 0
+    real_get = imageio_ffmpeg.get_ffmpeg_exe
+
+    def _spy() -> str:
+        nonlocal calls
+        calls += 1
+        return real_get()
+
+    monkeypatch.setattr(imageio_ffmpeg, "get_ffmpeg_exe", _spy)
+
+    # 1. Valid BORIS_FFMPEG_BIN -> 0 calls to imageio_ffmpeg
+    monkeypatch.setenv("BORIS_FFMPEG_BIN", BUNDLED_FFMPEG)
+    monkeypatch.setenv("PATH", "")
+    ok, resolved = util.check_ffmpeg_path()
+    assert ok is True and resolved == BUNDLED_FFMPEG
+    assert calls == 0
+
+    # 2. Valid PATH ffmpeg -> 0 calls to imageio_ffmpeg
+    fake_bin_dir = tmp_path / "bin"
+    fake_bin_dir.mkdir()
+    fake_ffmpeg = fake_bin_dir / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    fake_ffmpeg.symlink_to(BUNDLED_FFMPEG)
+    monkeypatch.delenv("BORIS_FFMPEG_BIN", raising=False)
+    monkeypatch.setenv("PATH", str(fake_bin_dir))
+    ok_sys, resolved_sys = util.check_ffmpeg_path()
+    assert ok_sys is True and Path(resolved_sys) == fake_ffmpeg
+    assert calls == 0
+
+    # 3. Empty PATH and no override -> exactly 1 lazy call to imageio_ffmpeg
+    monkeypatch.setenv("PATH", "")
+    ok_lazy, resolved_lazy = util.check_ffmpeg_path()
+    assert ok_lazy is True and Path(resolved_lazy).resolve() == Path(BUNDLED_FFMPEG).resolve()
+    assert calls == 1
+
+
+def test_f7_media_probe_queue_multiple_missing_files_emits_finished_once(qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """F7: MediaProbeQueue('') emits finished exactly once with all results when multiple missing files are probed."""
+    missing1 = tmp_path / "missing_one.mp4"
+    missing2 = tmp_path / "missing_two.mp4"
+    monkeypatch.setenv("PATH", "")
+
+    emissions: list[dict] = []
+    queue = async_workers.MediaProbeQueue("", [str(missing1), str(missing2)], max_concurrent=2, ffprobe_bin="")
+    queue.finished.connect(emissions.append)
+    queue.start()
+
+    # Pump events for 150 ms to catch any duplicate or premature finished signals
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 0.15:
+        qapp.processEvents()
+        time.sleep(0.01)
+
+    assert len(emissions) == 1
+    assert set(emissions[0].keys()) == {str(missing1), str(missing2)}
+    assert "error" in emissions[0][str(missing1)]
+    assert "error" in emissions[0][str(missing2)]

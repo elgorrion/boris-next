@@ -132,25 +132,61 @@ def _parse_probe(raw_json: bytes | str, stream_idx: int = 0, pkey: tuple[object,
 _DUR_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _START_RE = re.compile(r"start:\s*([-+]?\d+(?:\.\d+)?)")
 _AUDIO_LINE_RE = re.compile(r"Stream\s+#\d+:\d+[^\n]*?\bAudio:\s*(.+)")
+_STREAM_START_RE = re.compile(r",\s*start\s+([-+]?\d+(?:\.\d+)?)")
+_ASHOWINFO_PTS_RE = re.compile(r"\[Parsed_ashowinfo[^\n]*?\bpts_time:\s*([-+]?\d+(?:\.\d+)?)")
 _HZ_RE = re.compile(r"(\d+)\s*Hz", re.IGNORECASE)
 _CH_NUM_RE = re.compile(r"(\d+)\s+channels?", re.IGNORECASE)
+
+
+def _ffmpeg_probe_args(media_path: str | Path, stream_idx: int = 0) -> list[str]:
+    return [
+        "-hide_banner",
+        "-v",
+        "info",
+        "-i",
+        str(media_path),
+        "-map",
+        f"0:a:{int(stream_idx)}",
+        "-af",
+        "ashowinfo",
+        "-frames:a",
+        "1",
+        "-f",
+        "null",
+        "-",
+    ]
 
 
 def _parse_ffmpeg_audio_probe(raw_stderr: bytes | str, stream_idx: int = 0, pkey: tuple[object, ...] | None = None) -> AudioStreamInfo:
     text = raw_stderr.decode("utf-8", errors="replace") if isinstance(raw_stderr, (bytes, bytearray, memoryview)) else str(raw_stderr)
     if not text.strip():
         return AudioStreamInfo(48000, 0.0, has_audio=True)
-    if "Invalid data found" in text or "No such file or directory" in text:
+    input_text = text.split("Output #0", 1)[0]
+    if "Invalid data found" in input_text or "No such file or directory" in input_text:
         return AudioStreamInfo(0, 0.0, has_audio=False)
-    streams = _AUDIO_LINE_RE.findall(text)
+    streams = _AUDIO_LINE_RE.findall(input_text)
     if not streams or stream_idx >= len(streams):
-        return AudioStreamInfo(0, 0.0, has_audio=False) if ("Input #" in text or "Duration:" in text) else AudioStreamInfo(48000, 0.0, has_audio=True)
+        return (
+            AudioStreamInfo(0, 0.0, has_audio=False)
+            if ("Input #" in input_text or "Duration:" in input_text)
+            else AudioStreamInfo(48000, 0.0, has_audio=True)
+        )
     line = streams[stream_idx]
     sr = int(m.group(1)) if (m := _HZ_RE.search(line)) else 48000
     ch = max(1, int(mc.group(1))) if (mc := _CH_NUM_RE.search(line)) else (2 if re.search(r"\bstereo\b", line, re.IGNORECASE) else (6 if "5.1" in line else (8 if "7.1" in line else 1)))
-    dur = (int(md.group(1)) * 3600 + int(md.group(2)) * 60 + float(md.group(3))) if (md := _DUR_RE.search(text)) else 0.0
-    start_s = _fnum(ms.group(1), 0.0) if (ms := _START_RE.search(text)) else 0.0
-    info = AudioStreamInfo(sr or 48000, max(0.0, dur), start_s, 0.0, ch, True)
+    fmt_dur = (int(md.group(1)) * 3600 + int(md.group(2)) * 60 + float(md.group(3))) if (md := _DUR_RE.search(input_text)) else 0.0
+    fmt_start = _fnum(ms.group(1), 0.0) if (ms := _START_RE.search(input_text)) else 0.0
+    m_pts, m_st = _ASHOWINFO_PTS_RE.search(text), _STREAM_START_RE.search(line)
+    if m_pts is not None:
+        offset_s = _fnum(m_pts.group(1), 0.0)
+        st_start = _fnum(m_st.group(1), fmt_start + offset_s) if m_st is not None else (fmt_start + offset_s)
+    elif m_st is not None:
+        st_start = _fnum(m_st.group(1), fmt_start)
+        offset_s = st_start - fmt_start
+    else:
+        st_start, offset_s = fmt_start, 0.0
+    dur = max(0.0, fmt_dur - max(0.0, offset_s))
+    info = AudioStreamInfo(sr or 48000, dur, st_start, offset_s, ch, True)
     return _lru(_PROBE_CACHE, pkey, info, 64) if info.sample_rate > 0 else info
 
 
@@ -187,11 +223,10 @@ def probe_audio_async(parent: QObject, ffmpeg_bin: str, media_path: str | Path, 
         args = ["-hide_banner", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(media_path)]
         return None, start_qprocess(parent, ffprobe_bin, args, lambda p, raw, k=pkey, si=int(stream_idx): on_info(p, _parse_probe(raw, si, k if raw else None)))
     if ff_bin := _resolve_ffmpeg_bin(ffmpeg_bin):
-        args = ["-hide_banner", "-i", str(media_path)]
         return None, start_qprocess(
             parent,
             ff_bin,
-            args,
+            _ffmpeg_probe_args(media_path, int(stream_idx)),
             lambda p, raw, k=pkey, si=int(stream_idx): on_info(p, _parse_ffmpeg_audio_probe(raw, si, k if raw else None)),
             capture_stderr=True,
         )
@@ -199,7 +234,7 @@ def probe_audio_async(parent: QObject, ffmpeg_bin: str, media_path: str | Path, 
 
 
 def probe_audio_stream(ffmpeg_bin: str, media_path: str | Path, *, stream_idx: int = 0, timeout_s: float = 5.0) -> AudioStreamInfo:
-    """Probe audio stream metadata via ffprobe or ffmpeg -i fallback (shell=False) with safe defaults."""
+    """Probe audio stream metadata via ffprobe or ffmpeg ashowinfo fallback (shell=False) with safe defaults."""
     if (pkey := media_file_key(media_path, int(stream_idx))) is None:
         return AudioStreamInfo(0, 0.0, has_audio=False)
     if (hit := _lru(_PROBE_CACHE, pkey)) is not None:
@@ -214,7 +249,7 @@ def probe_audio_stream(ffmpeg_bin: str, media_path: str | Path, *, stream_idx: i
             pass
     if ff_bin := _resolve_ffmpeg_bin(ffmpeg_bin):
         try:
-            res = subprocess.run([ff_bin, "-hide_banner", "-i", str(media_path)], capture_output=True, text=True, timeout=timeout_s, check=False)
+            res = subprocess.run([ff_bin, *_ffmpeg_probe_args(media_path, stream_idx)], capture_output=True, text=True, timeout=timeout_s, check=False)
             if res.stderr.strip():
                 return _parse_ffmpeg_audio_probe(res.stderr, stream_idx, pkey)
         except (OSError, subprocess.SubprocessError):
@@ -392,6 +427,161 @@ def _audio_buffer_to_mono_int16(buf) -> tuple[int, int, bytes]:
     return sr, ch, arr.tobytes()
 
 
+def _iter_mp4_boxes(fh, end_pos: int):
+    while fh.tell() + 8 <= end_pos:
+        pos, hdr = fh.tell(), fh.read(8)
+        if len(hdr) < 8:
+            break
+        size, btype = struct.unpack(">I4s", hdr)
+        hdr_len = 8
+        if size == 1:
+            size, hdr_len = struct.unpack(">Q", fh.read(8))[0], 16
+        elif size == 0:
+            size = end_pos - pos
+        if size < hdr_len or pos + size > end_pos:
+            break
+        yield btype, pos + hdr_len, pos + size
+        fh.seek(pos + size)
+
+
+def _probe_mp4_audio_offset(path: Path, stream_idx: int = 0) -> float:
+    size = path.stat().st_size
+    with path.open("rb") as fh:
+        moov = next(((s, e) for bt, s, e in _iter_mp4_boxes(fh, size) if bt == b"moov"), None)
+        if moov is None:
+            return 0.0
+        fh.seek(moov[0])
+        mvhd_ts, tracks = 1000, []
+        for bt, ds, de in _iter_mp4_boxes(fh, moov[1]):
+            if bt == b"mvhd":
+                fh.seek(ds)
+                ver = fh.read(1)[0]
+                fh.seek(ds + (20 if ver == 1 else 12))
+                mvhd_ts = struct.unpack(">I", fh.read(4))[0] or 1000
+            elif bt == b"trak":
+                hdlr, delay_s = b"", 0.0
+                fh.seek(ds)
+                for tb, ts, te in _iter_mp4_boxes(fh, de):
+                    if tb == b"mdia":
+                        fh.seek(ts)
+                        for mb, ms, _ in _iter_mp4_boxes(fh, te):
+                            if mb == b"hdlr":
+                                fh.seek(ms + 8)
+                                hdlr = fh.read(4)
+                    elif tb == b"edts":
+                        fh.seek(ts)
+                        for eb, es, _ in _iter_mp4_boxes(fh, te):
+                            if eb == b"elst":
+                                fh.seek(es)
+                                ver = fh.read(1)[0]
+                                fh.read(3)
+                                for _ in range(struct.unpack(">I", fh.read(4))[0]):
+                                    seg_dur, media_time = struct.unpack(">Qq" if ver == 1 else ">Ii", fh.read(16 if ver == 1 else 8))
+                                    fh.read(4)
+                                    if media_time == -1:
+                                        delay_s += seg_dur / mvhd_ts
+                                    else:
+                                        break
+                if hdlr in (b"soun", b"vide"):
+                    tracks.append((hdlr, delay_s))
+    audio = [d for t, d in tracks if t == b"soun"]
+    return max(0.0, audio[stream_idx] - min(d for _, d in tracks)) if tracks and stream_idx < len(audio) else 0.0
+
+
+def _read_ebml_vint(buf: bytes, pos: int, *, mask: bool = True) -> tuple[int, int, bool]:
+    if pos >= len(buf):
+        return 0, len(buf), False
+    b0, length = buf[pos], 1
+    while length <= 8 and not (b0 & (0x80 >> (length - 1))):
+        length += 1
+    if length > 8 or pos + length > len(buf):
+        return 0, len(buf), False
+    val = (b0 & ((0x80 >> (length - 1)) - 1)) if mask else b0
+    for i in range(1, length):
+        val = (val << 8) | buf[pos + i]
+    return val, pos + length, mask and val == (1 << (7 * length)) - 1
+
+
+def _probe_mkv_audio_offset(path: Path, stream_idx: int = 0) -> float:
+    with path.open("rb") as fh:
+        data = fh.read(2_000_000)
+    if not data.startswith(b"\x1a\x45\xdf\xa3"):
+        return 0.0
+    ts_scale, tracks, audio_order, first_pts, n = 1_000_000, {}, [], {}, len(data)
+
+    def _record_block(bp: int, bend: int, ctc: int) -> None:
+        tnum, off, _ = _read_ebml_vint(data, bp, mask=True)
+        if off + 2 <= bend and tnum not in first_pts:
+            first_pts[tnum] = (ctc + struct.unpack(">h", data[off : off + 2])[0]) * (ts_scale / 1e9)
+
+    def _scan(start: int, end: int) -> None:
+        nonlocal ts_scale
+        p = start
+        while p < end - 2:
+            eid, p, _ = _read_ebml_vint(data, p, mask=False)
+            elen, p, unknown = _read_ebml_vint(data, p, mask=True)
+            eend = end if unknown else min(end, p + elen)
+            if eid in (0x18538067, 0x1549A966, 0x1654AE6B):
+                _scan(p, eend)
+            elif eid == 0x2AD7B1:
+                ts_scale = int.from_bytes(data[p:eend], "big") or 1_000_000
+            elif eid == 0xAE:
+                tnum = ttype = 0
+                tp = p
+                while tp < eend - 2:
+                    tid, tp, _ = _read_ebml_vint(data, tp, mask=False)
+                    tlen, tp, _ = _read_ebml_vint(data, tp, mask=True)
+                    if tid == 0xD7:
+                        tnum = int.from_bytes(data[tp : tp + tlen], "big")
+                    elif tid == 0x83:
+                        ttype = int.from_bytes(data[tp : tp + tlen], "big")
+                    tp += tlen
+                if tnum and ttype:
+                    tracks[tnum] = ttype
+                    if ttype == 2:
+                        audio_order.append(tnum)
+            elif eid == 0x1F43B675:
+                cp, ctc = p, 0
+                while cp < eend - 2:
+                    cid, cp, _ = _read_ebml_vint(data, cp, mask=False)
+                    clen, cp, c_unk = _read_ebml_vint(data, cp, mask=True)
+                    cend = eend if c_unk else min(eend, cp + clen)
+                    if cid == 0xE7:
+                        ctc = int.from_bytes(data[cp:cend], "big")
+                    elif cid in (0xA3, 0xA1):
+                        _record_block(cp, cend, ctc)
+                    elif cid == 0xA0:
+                        gp = cp
+                        while gp < cend - 2:
+                            gid, gp, _ = _read_ebml_vint(data, gp, mask=False)
+                            glen, gp, _ = _read_ebml_vint(data, gp, mask=True)
+                            if gid == 0xA1:
+                                _record_block(gp, min(cend, gp + glen), ctc)
+                            gp += glen
+                    cp = cend
+                if tracks and len(first_pts) >= len(tracks):
+                    return
+            p = eend
+
+    _scan(0, n)
+    if not first_pts or stream_idx >= len(audio_order) or audio_order[stream_idx] not in first_pts:
+        return 0.0
+    return max(0.0, first_pts[audio_order[stream_idx]] - min(first_pts.values()))
+
+
+def _probe_container_audio_offset(media_path: str | Path, stream_idx: int = 0) -> float:
+    """Read relative audio start-time offset directly from MP4/MOV or Matroska/WebM container headers."""
+    p = Path(media_path)
+    with contextlib.suppress(OSError, struct.error, ValueError, IndexError):
+        with p.open("rb") as fh:
+            head = fh.read(12)
+        if head.startswith(b"\x1a\x45\xdf\xa3"):
+            return _probe_mkv_audio_offset(p, stream_idx)
+        if len(head) >= 8 and head[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip"):
+            return _probe_mp4_audio_offset(p, stream_idx)
+    return 0.0
+
+
 class _QtAudioPeakDecoder(QObject):
     """Zero-ffmpeg fallback decoder using PySide6.QtMultimedia.QAudioDecoder."""
 
@@ -402,7 +592,7 @@ class _QtAudioPeakDecoder(QObject):
         from PySide6.QtCore import QUrl
         from PySide6.QtMultimedia import QAudioDecoder, QAudioFormat
 
-        self._stopped, self._decoder = False, QAudioDecoder(self)
+        self._stopped, self._decoder, self.first_start_s = False, QAudioDecoder(self), None
         fmt = QAudioFormat()
         fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
         fmt.setChannelCount(1)
@@ -433,6 +623,8 @@ class _QtAudioPeakDecoder(QObject):
     def _drain(self) -> None:
         while not self._stopped and self._decoder.bufferAvailable():
             if (buf := self._decoder.read()).isValid():
+                if self.first_start_s is None and (st_us := buf.startTime()) >= 0:
+                    self.first_start_s = st_us / 1_000_000.0
                 sr, ch, pcm = _audio_buffer_to_mono_int16(buf)
                 if sr > 0 and pcm:
                     self.chunk_ready.emit(sr, ch, pcm)
@@ -487,6 +679,9 @@ class AudioPeakLoader(QObject):
         self.finished.emit(self.pyramid)
 
     def _start_qt_decoder(self, media_str: str, cache_dir: str | Path | None, stream_idx: int, bin_sizes: tuple[int, ...], info: AudioStreamInfo | None = None) -> AudioStreamInfo:
+        if int(stream_idx) != 0:
+            self.failed.emit("Selecting non-default audio stream requires FFmpeg")
+            return AudioStreamInfo(0, 0.0, has_audio=False)
         self._qt_ctx = (media_str, cache_dir, int(stream_idx), bin_sizes, info, 1)
         if info is not None and info.sample_rate > 0:
             self._builder = _PyramidBuilder(info.sample_rate, bin_sizes, int(info.duration_s * info.sample_rate) if info.duration_s > 0 else 0, info.start_time_offset_s, media_str)
@@ -503,7 +698,10 @@ class AudioPeakLoader(QObject):
         media_str, cache_dir, stream_idx, bin_sizes, info, _prev_ch = self._qt_ctx
         self._qt_ctx = (media_str, cache_dir, stream_idx, bin_sizes, info, ch)
         if self._builder is None:
-            sinfo = AudioStreamInfo(sr, info.duration_s if info else 0.0, 0.0, info.start_time_offset_s if info else 0.0, ch, True)
+            offset_s = info.start_time_offset_s if info is not None else _probe_container_audio_offset(media_str, stream_idx)
+            if offset_s == 0.0 and dec.first_start_s and dec.first_start_s > 0.0:
+                offset_s = dec.first_start_s
+            sinfo = AudioStreamInfo(sr, info.duration_s if info else 0.0, offset_s, offset_s, ch, True)
             self.metadata_ready.emit(sinfo)
             key = cache_key_for_media(media_str, stream_idx=stream_idx, channel_policy="mono", sample_rate=sr, bin_sizes=bin_sizes)
             self._cache_path = resolve_cache_dir(cache_dir) / f"peaks_{key}.bapk"
@@ -520,7 +718,7 @@ class AudioPeakLoader(QObject):
         if builder is not None and builder.total_samples > 0 and ctx is not None:
             media_str, _cache_dir, stream_idx, _bin_sizes, _info, ch = ctx
             if (pkey := media_file_key(media_str, stream_idx)) is not None:
-                _lru(_PROBE_CACHE, pkey, AudioStreamInfo(builder.sample_rate, builder.total_samples / builder.sample_rate, 0.0, builder.start_time_offset_s, ch, True), 64)
+                _lru(_PROBE_CACHE, pkey, AudioStreamInfo(builder.sample_rate, builder.total_samples / builder.sample_rate, builder.start_time_offset_s, builder.start_time_offset_s, ch, True), 64)
         self._finalize_builder(builder, f"No audio decoded from {self.media_path}")
 
     def _on_qt_failed(self, msg: str) -> None:
@@ -563,6 +761,8 @@ class AudioPeakLoader(QObject):
         if info is not None:
             return self._start_with_info(info, media_str, ff, cache_dir, int(stream_idx), bin_sizes)
         if _resolve_ffmpeg_bin(ff) is None:
+            if int(stream_idx) != 0:
+                return self._start_qt_decoder(media_str, cache_dir, int(stream_idx), bin_sizes)
             if (pkey := media_file_key(media_str, int(stream_idx))) is not None and (hit := _lru(_PROBE_CACHE, pkey)) is not None:
                 return self._start_with_info(hit, media_str, "", cache_dir, int(stream_idx), bin_sizes)
             return self._start_qt_decoder(media_str, cache_dir, int(stream_idx), bin_sizes)

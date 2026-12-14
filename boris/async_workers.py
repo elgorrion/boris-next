@@ -127,15 +127,30 @@ class MediaProbeQueue(QObject):
         else:
             proc.start(self._ffmpeg_bin, ["-hide_banner", "-i", path])
 
+    def _schedule_qt_error(self, path: str, err_msg: str) -> None:
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        self._active[timer] = {"path": path, "phase": "qt_err"}
+
+        def _done(t: QTimer = timer, p: str = path, msg: str = err_msg) -> None:
+            if self._active.pop(t, None) is None:
+                return
+            t.deleteLater()
+            if not self._canceled:
+                self._complete_file(p, {"error": msg})
+
+        timer.timeout.connect(_done)
+        timer.start(0)
+
     def _launch_qt(self, path: str) -> None:
         if not Path(path).is_file():
-            QTimer.singleShot(0, lambda p=path: self._complete_file(p, {"error": "No such file or directory"}))
+            self._schedule_qt_error(path, "No such file or directory")
             return
         try:
             from PySide6.QtCore import QUrl
             from PySide6.QtMultimedia import QMediaPlayer
         except Exception as exc:  # noqa: BLE001
-            QTimer.singleShot(0, lambda p=path, msg=str(exc): self._complete_file(p, {"error": msg}))
+            self._schedule_qt_error(path, str(exc))
             return
         player = QMediaPlayer(self)
         timer = QTimer(self)
@@ -279,6 +294,10 @@ class MediaProbeQueue(QObject):
                 if handle.state() != QProcess.ProcessState.NotRunning:
                     handle.kill()
                     handle.waitForFinished(1000)
+                handle.deleteLater()
+            elif isinstance(handle, QTimer):
+                handle.blockSignals(True)
+                handle.stop()
                 handle.deleteLater()
             else:
                 self._release_qt_player(handle, job)

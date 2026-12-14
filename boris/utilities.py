@@ -1191,25 +1191,29 @@ def test_ffmpeg_path(FFmpegPath: str) -> tuple[bool, str]:
 
 
 def check_ffmpeg_path() -> tuple[bool, str]:
-    """Resolve an FFmpeg binary via BORIS_FFMPEG_BIN, embedded misc/, PATH, or bundled imageio-ffmpeg."""
-    candidates: list[str] = []
-    if (env_bin := os.environ.get("BORIS_FFMPEG_BIN", "").strip()) and (Path(env_bin).is_file() or which(env_bin) is not None):
-        candidates.append(env_bin)
+    """Resolve an FFmpeg binary lazily via BORIS_FFMPEG_BIN, embedded misc/, PATH, then bundled imageio-ffmpeg."""
+    seen: set[str] = set()
+
+    def _try(cand: str | None) -> str | None:
+        if not cand or cand in seen:
+            return None
+        seen.add(cand)
+        return cand if test_ffmpeg_path(cand)[0] else None
+
+    if (env_bin := os.environ.get("BORIS_FFMPEG_BIN", "").strip()) and (Path(env_bin).is_file() or which(env_bin) is not None) and (valid := _try(env_bin)):
+        return True, valid
     embedded = Path(__file__).parent / "misc" / ("ffmpeg.exe" if sys.platform.startswith("win") else "ffmpeg")
-    if embedded.is_file():
-        candidates.append(str(embedded))
-    if sys_ffmpeg := which("ffmpeg"):
-        candidates.append(sys_ffmpeg)
+    if embedded.is_file() and (valid := _try(str(embedded))):
+        return True, valid
+    if (sys_ffmpeg := which("ffmpeg")) and (valid := _try(sys_ffmpeg)):
+        return True, valid
     try:
         import imageio_ffmpeg
 
-        if (bundled := imageio_ffmpeg.get_ffmpeg_exe()) and Path(bundled).is_file():
-            candidates.append(bundled)
+        if (bundled := imageio_ffmpeg.get_ffmpeg_exe()) and Path(bundled).is_file() and (valid := _try(bundled)):
+            return True, valid
     except Exception as exc:  # noqa: BLE001
         logger.debug("imageio-ffmpeg lookup unavailable: %s", exc)
-    for cand in dict.fromkeys(candidates):
-        if test_ffmpeg_path(cand)[0]:
-            return True, cand
     return False, "FFmpeg is not available"
 
 

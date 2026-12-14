@@ -12,6 +12,7 @@ import tracemalloc
 from pathlib import Path
 from types import SimpleNamespace
 
+import imageio_ffmpeg
 import numpy as np
 import pytest
 from PySide6.QtCore import QEventLoop, QTimer
@@ -22,7 +23,7 @@ from boris.plot_waveform_rt import Plot_waveform_RT
 from boris.timeline_widget import TimelineWidget
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-FFMPEG = shutil.which("ffmpeg")
+FFMPEG = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
 
 pytestmark = pytest.mark.skipif(not FFMPEG, reason="ffmpeg not installed")
 

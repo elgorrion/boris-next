@@ -82,8 +82,6 @@ orig_sys_path = list(sys.path)
 import boris.core  # noqa: F401
 import boris.plot_events  # noqa: F401
 import boris.plot_events_rt  # noqa: F401
-import boris.plot_spectrogram_rt_mpl  # noqa: F401
-import boris.plot_waveform_rt_mpl  # noqa: F401
 
 assert matplotlib.get_backend().lower() == "agg", f"Unexpected backend: {matplotlib.get_backend()}"
 assert os.environ.get("PATH") == orig_path

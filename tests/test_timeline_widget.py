@@ -140,9 +140,12 @@ def test_timeline_widget_100k_events_paint_p95_under_8ms(qapp):
 
     img = QImage(1920, 300, QImage.Format.Format_ARGB32)
 
-    # Warm up font/Qt rasterizer once
+    # Warm up font/Qt rasterizer once and clear construction garbage before timing
+    import gc
+
     w.set_view_range(0.0, 5000.0)
     w.render(img)
+    gc.collect()
 
     # 1) Zoomed-out showing all 100,000 events (panning each frame to prevent trivial cache hits)
     times_out = []

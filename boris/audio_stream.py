@@ -306,7 +306,7 @@ class AudioPeakLoader(QObject):
         proc.finished.connect(self._on_finished)
         proc.errorOccurred.connect(self._on_error)
         proc.start(ffmpeg_bin or "ffmpeg", [
-            "-hide_banner", "-v", "error", "-threads", "0", "-i", media_str, "-map", f"0:a:{int(stream_idx)}",
+            "-hide_banner", "-v", "error", "-i", media_str, "-map", f"0:a:{int(stream_idx)}",
             "-vn", "-ac", "1", "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1",
         ])
         return sinfo
@@ -319,7 +319,7 @@ class AudioPeakLoader(QObject):
             return
         qba = self._process.readAllStandardOutput()
         if qba.size() > 0:
-            self._builder.feed(memoryview(qba.data()))
+            self._builder.feed(memoryview(qba))
             if self._builder._len0 > 0 and (not self._emitted_first or (time.monotonic() - self._last_emit_ts) >= 0.25):
                 self._emitted_first, self._last_emit_ts = True, time.monotonic()
                 self.pyramid = self._builder.snapshot(complete=False)
@@ -328,8 +328,8 @@ class AudioPeakLoader(QObject):
     def _on_finished(self, exit_code: int, exit_status: QProcess.ExitStatus) -> None:
         if (proc := self._process) is None or ((sender := self.sender()) is not None and sender is not proc):
             return
-        if self._builder is not None and (raw := bytes(proc.readAllStandardOutput())):
-            self._builder.feed(raw)
+        if self._builder is not None and (qba := proc.readAllStandardOutput()).size() > 0:
+            self._builder.feed(memoryview(qba))
         stderr = bytes(proc.readAllStandardError()).decode("utf-8", errors="replace").strip()
         self._process, builder, self._builder = None, self._builder, None
         self._release_process(proc)

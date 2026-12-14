@@ -183,6 +183,7 @@ class ProjectJournalWriter:
         self._in_flight, self._stopping = False, False
         self._queued_revision = self._acked_revision = 0
         self._last_io_error: str | None = None
+        self._chain_broken = False
         self._writer_thread: threading.Thread | None = None
         self._fsync_ms: deque[float] = deque(maxlen=256)
         self._known_obs_list_ids: dict[str, int] = {}
@@ -258,7 +259,7 @@ class ProjectJournalWriter:
             self._project_id, self._project_path, self._base_revision = project_id, project_path, base_revision
             self._base_sha256 = base_sha256
             self._queued_revision = self._acked_revision = base_revision
-            self._last_io_error = None
+            self._last_io_error, self._chain_broken = None, False
             obs_map = pj.get(cfg.OBSERVATIONS, {}) if isinstance(pj, dict) else {}
             self._known_obs_list_ids = {oid: id(obs.get(cfg.EVENTS, [])) for oid, obs in obs_map.items()}
 
@@ -289,11 +290,12 @@ class ProjectJournalWriter:
             with self._lock:
                 if ms is not None:
                     self._fsync_ms.append(ms)
-                    self._last_io_error = None
-                    if item[0] == self._project_id:
+                    if item[0] == self._project_id and not self._chain_broken:
+                        self._last_io_error = None
                         self._acked_revision = max(self._acked_revision, item[4])
                 elif item[0] == self._project_id:
                     self._last_io_error = io_err or "Journal write failed"
+                    self._chain_broken = True
                 self._in_flight = False
                 self._q_cond.notify_all()
 
@@ -361,9 +363,18 @@ class ProjectJournalWriter:
         delta: dict[str, Any] = {"top_level": {k: v for k, v in pj.items() if k != cfg.OBSERVATIONS}, "obs_order": list(obs_map), "observations_meta": obs_meta}
         return {**delta, **({"new_obs_events": new_ev} if new_ev else {}), **({"renamed_obs": renamed} if renamed else {})}
 
-    def record_precommit_hash(self, pid: str, path: str, digest: str, snap_rev: int, base_rev: int, base_sha: str | None) -> None:
+    def record_precommit_hash(
+        self, pid: str, path: str, digest: str, snap_rev: int, base_rev: int, base_sha: str | None, *, rekey_from_id: str | None = None
+    ) -> None:
         """Atomically record digest -> snap_rev in meta.json BEFORE QSaveFile.commit()."""
         with self._io_lock:
+            is_new_dest = rekey_from_id is not None and pid != rekey_from_id
+            if is_new_dest:
+                if pid == self._fp_pid:
+                    self._close_io_locked()
+                self._archive_path_locked(pid, "replaced")
+                self._update_meta_locked(pid, path, add_hashes={digest: snap_rev}, saved_rev=snap_rev, reset=True, default_rev=snap_rev)
+                return
             add = {digest: snap_rev}
             if base_sha:
                 meta = _read_meta(self.meta_path(pid))
@@ -403,6 +414,8 @@ class ProjectJournalWriter:
         with self._lock:
             if pid == self._project_id:
                 self._base_sha256 = digest
+                self._last_io_error, self._chain_broken = None, False
+                self._acked_revision = max(self._acked_revision, snap_rev)
 
     def _reset_journal_state(self, pid: str, path: str, file_sha: str | None, revision: int, *, archive_label: str | None) -> Path | None:
         self.wait_acknowledged()
@@ -417,7 +430,7 @@ class ProjectJournalWriter:
             self._meta_initialized_pid = ""
         with self._lock:
             if pid == self._project_id:
-                self._last_io_error = None
+                self._last_io_error, self._chain_broken = None, False
                 self._queued_revision = self._acked_revision = revision
         return archived
 
@@ -456,10 +469,11 @@ def inspect_recovery(project_path: str, loaded_pj: dict[str, Any] | None = None)
     pending = tuple(by_rev[r] for r in sorted(by_rev))
     if (
         not external_mod
-        and meta is not None
-        and loaded_rev < int(meta.get("saved_revision", 0))
         and pending
-        and (int(pending[0]["revision"]) > loaded_rev + 1 or int(pending[0].get("base_revision", 0)) > loaded_rev)
+        and (
+            int(pending[0].get("base_revision", 0)) > loaded_rev
+            or any(int(rec["revision"]) != loaded_rev + i + 1 for i, rec in enumerate(pending))
+        )
     ):
         external_mod = True
     if not pending and not external_mod:
@@ -546,7 +560,7 @@ class ProjectSaveCoordinator(QObject):
     """Per-window revision tracker, debounced autosave scheduler, and serialized background QSaveFile worker."""
 
     save_completed = Signal(str, int, bool)
-    save_failed = Signal(str, int, str, bool)
+    save_failed = Signal(str, int, str, bool, int)
 
     def __init__(self, window: Any, *, idle_ms: int = DEFAULT_AUTOSAVE_IDLE_MS, max_delay_ms: int = DEFAULT_AUTOSAVE_MAX_MS) -> None:
         super().__init__(window if isinstance(window, QObject) else None)
@@ -640,6 +654,7 @@ class ProjectSaveCoordinator(QObject):
         self._tracked_stores.clear()
 
     def discard_unsaved(self) -> None:
+        self._stop_autosave_timers()
         if self.project_path:
             self.journal.discard_journal(self.project_id, self.project_path, sha256_file(self.project_path))
         with self._cond:
@@ -718,11 +733,13 @@ class ProjectSaveCoordinator(QObject):
                 self._worker_thread.start()
             self._cond.notify()
         if wait or is_rekey:
-            ok, err = self.flush_and_wait()
+            ok, err = self.flush_and_wait(rekey_target=target_path if is_rekey else None)
             if not ok:
-                raise (self._last_error[3] if self._last_error else OSError)(err)
+                err_cls = self._last_error[3] if (self._last_error and self._last_error[4] == self.bind_generation) else OSError
+                raise err_cls(err)
             if is_rekey:
                 self.project_path, self.project_id, self.base_revision = target_path, new_pid, snap_rev
+                self._apply_completed_results(expected_target=target_path)
                 self.journal.configure(new_pid, target_path, base_revision=snap_rev, base_sha256=self.base_file_sha256, pj=pj)
         return 0
 
@@ -737,12 +754,12 @@ class ProjectSaveCoordinator(QObject):
             self._execute_job(job)
 
     def _finish_job(
-        self, *, completed: tuple[str, int, str, bool, int] | None = None, error: tuple[str, int, str, type[BaseException]] | None = None
+        self, *, completed: tuple[str, int, str, bool, int] | None = None, error: tuple[str, int, str, type[BaseException], int] | None = None
     ) -> None:
         with self._cond:
             if completed is not None:
                 self._completed.append(completed)
-            if error is not None:
+            if error is not None and error[4] == self.bind_generation:
                 self._last_error = error
             self._in_flight = max(0, self._in_flight - 1)
             self._cond.notify_all()
@@ -752,7 +769,7 @@ class ProjectSaveCoordinator(QObject):
         try:
             file_bytes = gzip.compress(payload_bytes, compresslevel=9) if compress_gz else payload_bytes
             digest = sha256_bytes(file_bytes)
-            self.journal.record_precommit_hash(pid, target_path, digest, snap_rev, base_rev, base_sha)
+            self.journal.record_precommit_hash(pid, target_path, digest, snap_rev, base_rev, base_sha, rekey_from_id=rekey_from_id)
             atomic_write_qsavefile(target_path, file_bytes, save_file_cls=self.save_file_cls)
             if self.after_commit_hook is not None:
                 self.after_commit_hook(snap_rev)
@@ -761,14 +778,15 @@ class ProjectSaveCoordinator(QObject):
             self.save_completed.emit(target_path, snap_rev, is_autosave)
         except Exception as exc:  # noqa: BLE001
             logger.error("Background project save failed for %s: %s", target_path, exc)
-            self._finish_job(error=(target_path, snap_rev, str(exc), type(exc)))
-            self.save_failed.emit(target_path, snap_rev, str(exc), is_autosave)
+            self._finish_job(error=(target_path, snap_rev, str(exc), type(exc), job_gen))
+            self.save_failed.emit(target_path, snap_rev, str(exc), is_autosave, job_gen)
 
-    def _apply_completed_results(self, *_args: Any) -> None:
+    def _apply_completed_results(self, *_args: Any, expected_target: str | None = None) -> None:
+        want_target = self.project_path if expected_target is None else expected_target
         with self._cond:
             drained = list(self._completed)
             self._completed.clear()
-        matched = [item for item in drained if item[4] == self.bind_generation]
+        matched = [item for item in drained if item[4] == self.bind_generation and item[0] == want_target]
         if not matched:
             return
         for _target_path, snap_rev, digest, _is_autosave, _job_gen in matched:
@@ -786,8 +804,8 @@ class ProjectSaveCoordinator(QObject):
         if getattr(win, "project", False) and getattr(win, "pj", None):
             menu_options.update_windows_title(win)
 
-    def _on_save_failed(self, target_path: str, _snapshot_revision: int, error_msg: str, is_autosave: bool) -> None:
-        if (win := self._window_ref()) is None:
+    def _on_save_failed(self, target_path: str, _snapshot_revision: int, error_msg: str, is_autosave: bool, job_gen: int) -> None:
+        if job_gen != self.bind_generation or (win := self._window_ref()) is None:
             return
         if is_autosave and hasattr(win, "statusbar"):
             win.statusbar.showMessage(f"Autosave failed: {error_msg}", 5000)
@@ -795,7 +813,7 @@ class ProjectSaveCoordinator(QObject):
             QMessageBox.critical(None, cfg.programName, f"Error saving the project file: {error_msg}", QMessageBox.StandardButton.Ok)
         logger.warning("Project save failed (%s): %s", target_path, error_msg)
 
-    def flush_and_wait(self, timeout_s: float = 30.0) -> tuple[bool, str]:
+    def flush_and_wait(self, timeout_s: float = 30.0, *, rekey_target: str | None = None) -> tuple[bool, str]:
         """Synchronously wait for all queued/in-flight saves and journal appends to commit."""
         deadline = time.monotonic() + timeout_s
         with self._cond:
@@ -803,8 +821,9 @@ class ProjectSaveCoordinator(QObject):
                 if (remaining := deadline - time.monotonic()) <= 0:
                     return False, "Timed out waiting for background project save"
                 self._cond.wait(timeout=remaining)
-            err = self._last_error
-        self._apply_completed_results()
+            err = self._last_error if (self._last_error and self._last_error[4] == self.bind_generation) else None
+        if rekey_target is None:
+            self._apply_completed_results()
         if not self.journal.wait_acknowledged(timeout_s=max(0.1, deadline - time.monotonic())):
             return False, self.journal.last_io_error or "Timed out waiting for journal acknowledgment"
         return (False, err[2]) if err is not None else (True, "")

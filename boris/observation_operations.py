@@ -93,43 +93,45 @@ def _shutdown_mpv_player(player, player_number: int, ipc_mode: bool, release_vid
         logger.warning(f"Error terminating MPV player #{player_number}: {exc}")
 
 
-def close_observation(self):
-    """
-    close current observation
-    """
-
-    logger.info(f"Close observation (player type: {self.playerType})")
-
-    # check observation state events
-
+def check_unpaired_before_close_observation(self) -> bool:
+    """Check unpaired state events before closing observation; return False to return to observation."""
     flag_ok, msg = project_functions.check_state_events_obs(
         self.observationId,
         self.pj[cfg.ETHOGRAM],
         self.pj[cfg.OBSERVATIONS][self.observationId],
         time_format=cfg.HHMMSS,
     )
+    if flag_ok:
+        return True
+    out = f"The current observation has state event(s) that are not PAIRED:<br><br>{msg}"
+    results = dialog.Results_dialog_exit_code()
+    results.setWindowTitle(f"{cfg.programName} - Check selected observations")
+    results.ptText.setReadOnly(True)
+    results.ptText.appendHtml(out)
+    results.pb1.setText("Close observation")
+    results.pb2.setText("Return to observation")
+    if self.playerType == cfg.IMAGES:
+        results.pb3.setVisible(False)
+    else:
+        results.pb3.setText("Fix unpaired state events")
+    r = results.exec()
+    if r == 2:  # Return to observation
+        return False
+    if r == 3:  # Fix unpaired state events
+        from . import state_events
 
-    if not flag_ok:
-        out = f"The current observation has state event(s) that are not PAIRED:<br><br>{msg}"
-        results = dialog.Results_dialog_exit_code()
-        results.setWindowTitle(f"{cfg.programName} - Check selected observations")
-        results.ptText.setReadOnly(True)
-        results.ptText.appendHtml(out)
+        state_events.fix_unpaired_events(self, silent_mode=True)
+    return True
 
-        results.pb1.setText("Close observation")
-        results.pb2.setText("Return to observation")
-        if self.playerType == cfg.IMAGES:
-            results.pb3.setVisible(False)
-        else:
-            results.pb3.setText("Fix unpaired state events")
 
-        r = results.exec()
-        if r == 2:  # Return to observation
-            return
-        if r == 3:  # Fix unpaired state events
-            from . import state_events
+def close_observation(self, *, check_unpaired: bool = True) -> bool:
+    """
+    close current observation
+    """
+    logger.info(f"Close observation (player type: {self.playerType})")
 
-            state_events.fix_unpaired_events(self, silent_mode=True)
+    if check_unpaired and not check_unpaired_before_close_observation(self):
+        return False
 
     self.saved_state = self.saveState()
 
@@ -232,6 +234,7 @@ def close_observation(self):
     menu_options.update_menu(self)
 
     logger.info(f"Observation {self.playerType} closed")
+    return True
 
 
 def export_observations_list_clicked(self):

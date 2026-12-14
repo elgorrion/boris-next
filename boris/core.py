@@ -2700,7 +2700,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 )
                 == "Close observation"
             ):
-                observation_operations.close_observation(self)
+                if observation_operations.close_observation(self) is False:
+                    return False
             else:
                 return False
         return self._flush_or_confirm_unsaved()
@@ -2749,9 +2750,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         triggered by Open project menu and recent projects submenu
         """
         action = self.sender()
-        if not self._confirm_close_current_project():
-            return
-
         if action.text() == "Open project":
             file_name, _ = QFileDialog.getOpenFileName(
                 self,
@@ -2759,11 +2757,12 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 "",
                 ("Project files (*.boris *.boris.gz);;All files (*)"),
             )
-
         else:  # recent project
             file_name = action.text()
 
         if not file_name:
+            return
+        if not self._confirm_close_current_project():
             return
 
         (
@@ -2859,17 +2858,15 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
         import a project from a Noldus Observer (OTX/OTB or ODX)
         """
-        if not self._confirm_close_current_project():
-            return
-
         file_name, _ = QFileDialog.getOpenFileName(
             self,
             "Import project from Noldus The Observer",
             "",
             "Noldus Observer files (*.otx *.otb *.odx);;All files (*)",
         )
-
         if not file_name:
+            return
+        if not self._confirm_close_current_project():
             return
         pj, error_list = otx_parser.otx_to_boris(file_name)
         if error_list or "fatal" in pj:
@@ -5239,6 +5236,10 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             event.ignore()
             return
 
+        if self.observationId and not observation_operations.check_unpaired_before_close_observation(self):
+            event.ignore()
+            return
+
         if not self._flush_or_confirm_unsaved():
             with contextlib.suppress(KeyError):
                 del self.config_param["refresh_preferences"]
@@ -5271,7 +5272,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 logger.warning(f"Error stopping MPV process #{idx}: {e}")
 
         if self.observationId:
-            observation_operations.close_observation(self)
+            observation_operations.close_observation(self, check_unpaired=False)
 
         self.persistence.shutdown()
 

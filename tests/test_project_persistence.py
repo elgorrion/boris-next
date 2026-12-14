@@ -15,7 +15,7 @@ import time
 import weakref
 from decimal import Decimal as dec
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from PySide6.QtCore import QEventLoop, QSaveFile, QTimer
@@ -1017,6 +1017,216 @@ def test_f13_opaque_dec_tag_metadata_and_sync_mode_bypass(qapp, tmp_path: Path, 
         with patch.object(core.dialog, "MessageDialog") as dlg:
             assert win._maybe_recover_project(str(proj_path), fresh) == (False, None, None)
             dlg.assert_not_called()
+    finally:
+        _teardown_window(qapp, win)
+
+
+def test_r2_a_subsequent_write_after_io_failure_does_not_ack_missing_predecessor(qapp, tmp_path: Path, monkeypatch):
+    proj_path = tmp_path / "r2a_gap.boris"
+    _write_initial_project(proj_path, _make_project(2))
+    win = _open_window_with_project(proj_path)
+    try:
+        store = win.get_event_store(OBS_ID)
+        orig_fsync = project_persistence.os.fsync
+        fail_once = {"fail": True}
+
+        def _flaky_fsync(fd: int) -> None:
+            if fail_once["fail"]:
+                fail_once["fail"] = False
+                raise OSError("transient disk error")
+            orig_fsync(fd)
+
+        monkeypatch.setattr(project_persistence.os, "fsync", _flaky_fsync)
+        store.insert([dec("10.000"), "Alice", "Call", "", "rev1_lost"], keep_sorted=True)
+        assert win.persistence.journal.wait_acknowledged(1, timeout_s=5.0) is False
+        assert win.persistence.journal.acknowledged_revision == 0
+
+        # Restore fsync and edit the inserted row -> chain is broken, so rev 2 must NOT be acknowledged
+        store.replace(2, [dec("10.000"), "Alice", "Call", "", "rev2_after_gap"])
+        assert win.persistence.journal.wait_acknowledged(2, timeout_s=5.0) is False
+        assert win.persistence.journal.acknowledged_revision == 0
+        assert win.persistence.flush_and_wait(timeout_s=5.0)[0] is False
+
+        # Even inspecting the partial journal with only rev 2 flags a gap instead of raising IndexError
+        _, _, fresh, _ = project_functions.open_project_json(str(proj_path))
+        plan = project_persistence.inspect_recovery(str(proj_path), fresh)
+        if plan is not None:
+            assert plan.external_modification is True
+            assert plan.has_pending is False
+            project_persistence.apply_recovery(fresh, plan)
+            assert len(fresh[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]) == 2
+    finally:
+        _teardown_window(qapp, win)
+
+
+def test_r2_b_close_event_unpaired_return_and_fix_before_save(qapp, tmp_path: Path):
+    proj_path = tmp_path / "r2b_unpaired.boris"
+    pj = _make_project(0)
+    pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS] = [[dec("1.000"), "Alice", "Rest", "", ""]]
+    _write_initial_project(proj_path, pj)
+    win = _open_window_with_project(proj_path)
+    try:
+        win.playerType = cfg.LIVE
+        store = win.get_event_store(OBS_ID)
+        with event_undo.capture_deltas(win, store, "dummy"):
+            store.insert([dec("2.000"), "Alice", "Call", "", "live_pt"], keep_sorted=True)
+
+        class _FakeResultsDialog:
+            def __init__(self, rc: int) -> None:
+                self._rc = rc
+                self.ptText = MagicMock()
+                self.pb1, self.pb2, self.pb3 = MagicMock(), MagicMock(), MagicMock()
+
+            def setWindowTitle(self, _t: str) -> None:
+                pass
+
+            def exec(self) -> int:
+                return self._rc
+
+        # (1) Return to observation (exit code 2) rejects close and keeps active observation + undo stack
+        ev_ret = QCloseEvent()
+        with patch.object(core.observation_operations.dialog, "Results_dialog_exit_code", return_value=_FakeResultsDialog(2)):
+            win.closeEvent(ev_ret)
+        assert not ev_ret.isAccepted()
+        assert win.observationId == OBS_ID
+        assert win.event_store is store
+        assert win.undo_stack.count() == 1
+
+        # (2) Fix unpaired state events (exit code 3) runs BEFORE Save so Save commits the fixed row
+        fake_ask = MagicMock()
+        fake_ask.exec_.return_value = 1
+        fake_ask.time_widget.get_time.return_value = dec("5.000")
+        ev_fix = QCloseEvent()
+        with (
+            patch.object(core.observation_operations.dialog, "Results_dialog_exit_code", return_value=_FakeResultsDialog(3)),
+            patch.object(core.dialog, "Ask_time", return_value=fake_ask),
+            patch.object(core.dialog, "MessageDialog", return_value=cfg.SAVE),
+            patch.object(core.config_file, "save"),
+            patch.object(win, "check_project_integrity_open_save"),
+        ):
+            win.closeEvent(ev_fix)
+        assert ev_fix.isAccepted()
+        _, _, saved_pj, _ = project_functions.open_project_json(str(proj_path))
+        rest_rows = [r for r in saved_pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS] if r[2] == "Rest"]
+        assert len(rest_rows) == 2
+        assert project_persistence.inspect_recovery(str(proj_path), saved_pj) is None
+    finally:
+        _teardown_window(qapp, win)
+
+
+def test_r2_c_d_e_f_discard_open_timeout_save_as_stale_error_and_precommit_archive(qapp, tmp_path: Path):
+    proj_a = tmp_path / "r2_a.boris"
+    proj_b = tmp_path / "r2_b.boris"
+    _write_initial_project(proj_a, _make_project(2))
+    _write_initial_project(proj_b, _make_project(2))
+    win = _open_window_with_project(proj_a, idle_ms=80, max_delay_ms=200)
+    try:
+        # C: Cancelling Open file chooser keeps dirty project & journal intact; Discard stops autosave
+        st_a = win.get_event_store(OBS_ID)
+        st_a.insert([dec("10.000"), "Alice", "Call", "", "discard_me"], keep_sorted=True)
+        assert win.persistence.journal.wait_acknowledged(1, timeout_s=5.0) is True
+        action_open = MagicMock()
+        action_open.text.return_value = "Open project"
+        with (
+            patch.object(win, "sender", return_value=action_open),
+            patch.object(core.QFileDialog, "getOpenFileName", return_value=("", "")),
+        ):
+            win.open_project_activated()
+        assert win.projectChanged is True
+        assert win.persistence.journal.journal_path().is_file()
+
+        win.persistence.discard_unsaved()
+        assert not win.persistence._idle_timer.isActive()
+        assert not win.persistence._max_timer.isActive()
+        loop = QEventLoop()
+        QTimer.singleShot(180, loop.quit)
+        loop.exec()
+        _, _, disk_a, _ = project_functions.open_project_json(str(proj_a))
+        assert len(disk_a[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]) == 2
+        win.persistence.idle_ms, win.persistence.max_delay_ms = 600_000, 600_000
+
+        # D: Timed-out Save As does NOT mark source clean or overwrite source digest when worker later finishes
+        st_a.insert([dec("11.000"), "Alice", "Call", "", "keep_dirty"], keep_sorted=True)
+        entered, release = threading.Event(), threading.Event()
+
+        class SlowDestSaveFile(QSaveFile):
+            def write(self, data):
+                entered.set()
+                release.wait(timeout=5.0)
+                return super().write(data)
+
+        win.persistence.save_file_cls = SlowDestSaveFile
+        orig_flush = win.persistence.flush_and_wait
+
+        def _short_timeout(*, timeout_s: float = 30.0, rekey_target: str | None = None):
+            return orig_flush(timeout_s=0.02 if rekey_target is not None else timeout_s, rekey_target=rekey_target)
+
+        with (
+            patch.object(win, "_resolve_save_path", return_value=str(proj_b)),
+            patch.object(win.persistence, "flush_and_wait", side_effect=_short_timeout),
+            patch.object(core.QMessageBox, "critical"),
+        ):
+            assert win.save_project_as_activated() == "Not saved"
+        assert entered.wait(timeout=5.0)
+        release.set()
+        assert orig_flush(timeout_s=5.0)[0] is True
+        qapp.processEvents()
+        assert win.projectFileName == str(proj_a)
+        assert win.projectChanged is True
+
+        # E: Stale failure from project A after forced rebind to project B does NOT poison B's barrier
+        win.persistence.save_file_cls = QSaveFile
+        fail_entered, fail_release = threading.Event(), threading.Event()
+
+        class FailingSaveFile(QSaveFile):
+            def write(self, data):
+                fail_entered.set()
+                fail_release.wait(timeout=5.0)
+                raise OSError("old save error")
+
+        win.persistence.save_file_cls = FailingSaveFile
+        assert win.save_project_json(str(proj_a), is_autosave=True) == 0
+        assert fail_entered.wait(timeout=5.0)
+        win.persistence.bind_project(str(proj_b), _make_project(2))
+        fail_release.set()
+        assert win.persistence.flush_and_wait(timeout_s=5.0) == (True, "")
+
+        # F: Save As over destination with unmerged journal archives destination BEFORE QSaveFile.commit()
+        win.persistence.save_file_cls = QSaveFile
+        proj_c = tmp_path / "r2_c.boris"
+        proj_d = tmp_path / "r2_d.boris"
+        _write_initial_project(proj_c, _make_project(2))
+        _write_initial_project(proj_d, _make_project(2))
+        win_d = _open_window_with_project(proj_d)
+        try:
+            st_d = win_d.get_event_store(OBS_ID)
+            for i in range(3):
+                st_d.insert([dec(f"{20 + i}.000"), "Alice", "Call", "", f"dst_{i}"], keep_sorted=True)
+            assert win_d.persistence.journal.wait_acknowledged(3, timeout_s=5.0) is True
+            win_d.persistence.journal.close()
+        finally:
+            _teardown_window(qapp, win_d)
+
+        win_c = _open_window_with_project(proj_c)
+        try:
+            st_c = win_c.get_event_store(OBS_ID)
+            st_c.insert([dec("15.000"), "Alice", "Call", "", "src_only"], keep_sorted=True)
+            assert win_c.persistence.journal.wait_acknowledged(1, timeout_s=5.0) is True
+            observed_at_hook = {}
+
+            def _check_at_hook(_rev: int) -> None:
+                _, _, committed_d, _ = project_functions.open_project_json(str(proj_d))
+                observed_at_hook["plan"] = project_persistence.inspect_recovery(str(proj_d), committed_d)
+
+            win_c.persistence.after_commit_hook = _check_at_hook
+            with (
+                patch.object(win_c, "_resolve_save_path", return_value=str(proj_d)),
+                patch.object(win_c, "check_project_integrity_open_save"),
+            ):
+                assert win_c.save_project_as_activated() is None
+            assert observed_at_hook["plan"] is None
+        finally:
+            _teardown_window(qapp, win_c)
     finally:
         _teardown_window(qapp, win)
 

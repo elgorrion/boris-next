@@ -32,18 +32,13 @@ import re
 import socket
 import subprocess
 import sys
-import urllib.parse
 import wave
 from decimal import ROUND_DOWN, getcontext
 from decimal import Decimal as dec
 from pathlib import Path
 from shutil import copyfile, which
+from typing import Any
 
-import exifread
-import numpy as np
-from hachoir.metadata import extractMetadata
-from hachoir.parser import createParser
-from PIL.ImageQt import Image
 from PySide6 import __version__ as pyside6_version
 from PySide6.QtCore import qVersion
 from PySide6.QtGui import QImage, QPixmap
@@ -101,6 +96,8 @@ def extract_exif_DateTimeOriginal(file_path: str) -> int:
 
     """
     try:
+        import exifread
+
         with open(file_path, "rb") as f_in:
             tags = exifread.process_file(f_in, details=False, stop_tag="EXIF DateTimeOriginal")
             if "EXIF DateTimeOriginal" in tags:
@@ -134,6 +131,9 @@ def extract_video_creation_date(file_path: str) -> int | None:
         logger.debug(f"{file_path} not found")
         return None
     try:
+        from hachoir.metadata import extractMetadata
+        from hachoir.parser import createParser
+
         parser = createParser(file_path)
         metadata = extractMetadata(parser)
     except Exception:  # noqa: BLE001
@@ -230,11 +230,12 @@ def error_info(exc_info: tuple) -> tuple:
     return (f"{exc_type}: {exc_obj}", fname, exc_tb.tb_lineno)
 
 
-def pil2pixmap(im: Image) -> QPixmap:
+def pil2pixmap(im: Any) -> QPixmap:
     """
     convert PIL image to pixmap
     see https://stackoverflow.com/questions/34697559/pil-image-to-qpixmap-conversion-issue
     """
+    from PIL.ImageQt import Image
 
     if im.mode == "RGB":
         r, g, b = im.split()
@@ -390,7 +391,7 @@ def count_media_file(media_files: dict) -> int:
 
 def txt2np_array(
     file_name: str, columns_str: str, substract_first_value: str, converters=None, column_converter=None
-) -> tuple[bool, str, np.array]:
+) -> tuple[bool, str, Any]:
     """
     read a txt file (tsv or csv) and return a np array with columns cited in columns_str
 
@@ -407,6 +408,7 @@ def txt2np_array(
         numpy array: data. Empty if not data failed to be loaded
 
     """
+    import numpy as np
     if converters is None:
         converters = {}
     if column_converter is None:
@@ -1120,6 +1122,8 @@ def url2path(url: str) -> str:
     convert URL in local path name
     under windows, check if path name begin with /
     """
+
+    import urllib.parse
 
     path = urllib.parse.unquote(urllib.parse.urlparse(url).path)
     # check / for windows

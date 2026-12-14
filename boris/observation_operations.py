@@ -33,8 +33,6 @@ from decimal import Decimal as dec
 from math import floor, log2
 from pathlib import Path
 
-from matplotlib import pyplot
-from PySide6 import QtTest
 from PySide6.QtCore import QDateTime, Qt, QTimer
 from PySide6.QtGui import QFont, QIcon, QTextCursor
 from PySide6.QtWidgets import (
@@ -49,20 +47,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import config as cfg
-from . import (
-    dialog,
-    gui_utilities,
-    menu_options,
-    observation,
-    player_dock_widget,
-    plot_data_module,
-    plot_spectrogram_rt,
-    plot_waveform_rt,
-    project_functions,
-    select_observations,
-    state_events,
-    video_operations,
-)
+from . import dialog, gui_utilities, menu_options, project_functions
 from . import utilities as util
 
 logger = logging.getLogger(__name__)
@@ -143,6 +128,8 @@ def close_observation(self):
         if r == 2:  # Return to observation
             return
         if r == 3:  # Fix unpaired state events
+            from . import state_events
+
             state_events.fix_unpaired_events(self, silent_mode=True)
 
     self.saved_state = self.saveState()
@@ -274,6 +261,8 @@ def export_observations_list_clicked(self):
     export the list of observations
     """
 
+    from . import select_observations
+
     resultStr, selected_observations = select_observations.select_observations2(self, cfg.MULTIPLE)
     if not resultStr or not selected_observations:
         return
@@ -322,6 +311,8 @@ def observations_list(self):
     if self.playerType in cfg.VIEWERS:
         close_observation(self)
 
+    from . import select_observations
+
     result, selected_obs = select_observations.select_observations2(self, cfg.SINGLE)
 
     if not selected_obs:
@@ -344,6 +335,8 @@ def observations_list(self):
             return ""
         else:
             close_observation(self)
+
+        from PySide6 import QtTest
 
         QtTest.QTest.qWait(1000)
 
@@ -392,6 +385,8 @@ def open_observation(self, mode: str) -> str:
             return ""
         else:
             close_observation(self)
+    from . import select_observations
+
     selected_observations = []
     if mode == cfg.OBS_START:
         _, selected_observations = select_observations.select_observations2(self, cfg.OPEN)
@@ -501,6 +496,8 @@ def edit_observation(self, edit_current_observation: bool = False) -> None:
     if edit_current_observation and mem_observationId is not None:
         selected_observations = [mem_observationId]
     else:
+        from . import select_observations
+
         _, selected_observations = select_observations.select_observations2(self, cfg.EDIT, windows_title="Edit observation")
 
     if selected_observations:
@@ -511,6 +508,8 @@ def remove_observations(self):
     """
     remove observations from project file
     """
+
+    from . import select_observations
 
     _, selected_observations = select_observations.select_observations2(self, cfg.MULTIPLE, windows_title="Remove observations")
     if not selected_observations:
@@ -835,6 +834,8 @@ def new_observation(self, mode: str = cfg.NEW, obsId: str = "") -> None:
             return
         else:
             close_observation(self)
+
+    from . import observation
 
     observationWindow = observation.Observation(
         tmp_dir=self.ffmpeg_cache_dir if (self.ffmpeg_cache_dir and Path(self.ffmpeg_cache_dir).is_dir()) else tempfile.gettempdir(),
@@ -1525,6 +1526,8 @@ def initialize_new_media_observation(self) -> bool:
     """
 
     # create dock widgets for players
+    from . import player_dock_widget
+
     for i in range(cfg.N_PLAYER):
         n_player = str(i + 1)
         if (
@@ -2171,6 +2174,8 @@ def initialize_new_media_observation(self) -> bool:
     # store state behaviors for subject current state
     self.state_behaviors_codes = tuple(util.state_behavior_codes(self.pj[cfg.ETHOGRAM]))
 
+    from . import video_operations
+
     video_operations.display_play_rate(self)
     video_operations.display_zoom_level(self)
 
@@ -2184,6 +2189,10 @@ def initialize_new_media_observation(self) -> bool:
             )
 
         if cfg.SPECTROGRAM_PLOT in display_type:
+            from matplotlib import pyplot
+
+            from . import plot_spectrogram_rt
+
             self.spectro[media_full_path] = plot_spectrogram_rt.Plot_spectrogram_RT()
             self.spectro[media_full_path].setWindowFlags(Qt.WindowType.WindowStaysOnTopHint)
             self.spectro[media_full_path].setWindowFlags(
@@ -2220,6 +2229,8 @@ def initialize_new_media_observation(self) -> bool:
             self.actionShow_spectrogram.setChecked(True)
 
         if cfg.WAVEFORM_PLOT in display_type:
+            from . import plot_waveform_rt
+
             self.waveform[media_full_path] = plot_waveform_rt.Plot_waveform_RT()
             self.waveform[media_full_path].setWindowFlags(Qt.WindowType.WindowStaysOnTopHint)
             self.waveform[media_full_path].setWindowFlags(
@@ -2250,6 +2261,8 @@ def initialize_new_media_observation(self) -> bool:
 
     # external data plot
     if cfg.PLOT_DATA in self.pj[cfg.OBSERVATIONS][self.observationId] and self.pj[cfg.OBSERVATIONS][self.observationId][cfg.PLOT_DATA]:
+        from . import plot_data_module
+
         self.plot_data = {}
         self.ext_data_timer_list = []
         count = 0
@@ -2542,6 +2555,8 @@ def initialize_new_images_observation(self):
     self.setDockOptions(QMainWindow.DockOption.AnimatedDocks | QMainWindow.DockOption.AllowNestedDocks)
     self.dw_player = []
     i = 0
+    from . import player_dock_widget
+
     self.dw_player.append(player_dock_widget.DW_player(i, self))
     self.addDockWidget(Qt.DockWidgetArea.TopDockWidgetArea, self.dw_player[i])
     self.dw_player[i].setFeatures(QDockWidget.DockWidgetFeature.DockWidgetFloatable | QDockWidget.DockWidgetFeature.DockWidgetMovable)

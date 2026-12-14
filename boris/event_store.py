@@ -74,27 +74,25 @@ def _bin_closed_spans(ts: list[Any], lo_c: int, hi_c: int, view_start: Any, view
     d_cur = d0
 
     spans: list[tuple[Any, Any, bool]] = []
-    b, cur, run_start, run_end = 0, lo_c, None, 0.0
+    b, cur, run_start, run_end, _bisect = 0, lo_c, None, 0.0, bisect_left
     while b < n_bins:
         b_start, b_end = v0 + b * bin_w, v1 if b == last_b else v0 + (b + 1) * bin_w
-        idx = cur = bisect_left(ts, d_cur if use_dec else b_start, cur, hi_c)
-        if idx & 1:
-            end_t = float(ts[idx])
-            end_b = last_b if end_t >= v1 else min(last_b, max(b, int((end_t - v0) * inv_bin_w)))
-            run_start = b_start if run_start is None else run_start
+        idx = cur = _bisect(ts, d_cur if use_dec else b_start, cur, hi_c)
+        if idx & 1 or (idx < hi_c and (next_t := float(ts[idx])) <= b_end):
+            end_t = float(ts[idx if (idx & 1) else idx + 1])
+            eb = last_b if end_t >= v1 else int((end_t - v0) * inv_bin_w)
+            end_b = b if eb < b else (last_b if eb > last_b else eb)
+            if run_start is None:
+                run_start = b_start
             run_end, nxt_b = v1 if end_b == last_b else v0 + (end_b + 1) * bin_w, end_b + 1
         elif idx >= hi_c:
             break
-        elif (next_t := float(ts[idx])) <= b_end:
-            end_t = float(ts[idx + 1])
-            end_b = last_b if end_t >= v1 else min(last_b, max(b, int((end_t - v0) * inv_bin_w)))
-            run_start = b_start if run_start is None else run_start
-            run_end, nxt_b = v1 if end_b == last_b else v0 + (end_b + 1) * bin_w, end_b + 1
         else:
             if run_start is not None:
                 spans.append((run_start, run_end, False))
                 run_start = None
-            nxt_b = max(b + 1, int((next_t - v0) * inv_bin_w))
+            nb = int((next_t - v0) * inv_bin_w)
+            nxt_b = nb if nb > b else b + 1
         if use_dec:
             d_cur = (d_cur + d_bin) if nxt_b == b + 1 else (d0 + d_bin * nxt_b)
         b = nxt_b
@@ -115,19 +113,22 @@ def _bin_point_timestamps(ts: list[Any], lo: int, hi: int, view_start: Any, view
     if use_dec and (q_bin := d_bin.quantize(dec("0.000001"))) > 0:
         d_bin = q_bin
 
-    out, cur, prev_b, d_next = [], lo, -1, d0
+    out, cur, prev_b, d_next, _bisect = [], lo, -1, d0, bisect_left
     while cur < hi:
         t = ts[cur]
         out.append(t)
-        if (b := max(0, int((float(t) - v0) * inv_bin_w))) >= last_b:
+        b = int((float(t) - v0) * inv_bin_w)
+        if b < 0:
+            b = 0
+        if b >= last_b:
             break
         next_b = b + 1
         if use_dec:
             d_next = (d_next + d_bin) if next_b == prev_b + 1 else (d0 + d_bin * next_b)
             prev_b = next_b
-            cur = bisect_left(ts, d_next, cur + 1, hi)
+            cur = _bisect(ts, d_next, cur + 1, hi)
         else:
-            cur = bisect_left(ts, v0 + next_b * bin_w, cur + 1, hi)
+            cur = _bisect(ts, v0 + next_b * bin_w, cur + 1, hi)
     return out
 
 

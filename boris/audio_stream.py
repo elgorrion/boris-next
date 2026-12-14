@@ -220,12 +220,12 @@ class _PyramidBuilder:
             self._min0, self._max0 = m0, x0
         self._min0[cur:need], self._max0[cur:need], self._len0 = new_min, new_max, need
 
-    def feed(self, raw_bytes: bytes) -> None:
-        raw_bytes = self._odd + raw_bytes if self._odd else raw_bytes
-        self._odd = raw_bytes[-1:] if (len(raw_bytes) & 1) else b""
-        if not (raw_bytes := raw_bytes[:-1] if self._odd else raw_bytes):
+    def feed(self, raw_bytes: bytes | memoryview) -> None:
+        buf_bytes = (self._odd + bytes(raw_bytes)) if self._odd else raw_bytes
+        self._odd = bytes(buf_bytes[-1:]) if (len(buf_bytes) & 1) else b""
+        if not len(buf_bytes := buf_bytes[:-1] if self._odd else buf_bytes):
             return
-        samples = np.frombuffer(raw_bytes, dtype="<i2")
+        samples = np.frombuffer(buf_bytes, dtype="<i2")
         self.total_samples += int(samples.size)
         b0, buf = self.bin_sizes[0], np.concatenate((self._tail, samples)) if self._tail.size else samples
         if (m := int(buf.size // b0)) > 0:
@@ -306,8 +306,8 @@ class AudioPeakLoader(QObject):
         proc.finished.connect(self._on_finished)
         proc.errorOccurred.connect(self._on_error)
         proc.start(ffmpeg_bin or "ffmpeg", [
-            "-hide_banner", "-v", "error", "-i", media_str, "-map", f"0:a:{int(stream_idx)}",
-            "-vn", "-ac", "1", "-ar", str(sinfo.sample_rate), "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1",
+            "-hide_banner", "-v", "error", "-threads", "0", "-i", media_str, "-map", f"0:a:{int(stream_idx)}",
+            "-vn", "-ac", "1", "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1",
         ])
         return sinfo
 
@@ -317,9 +317,10 @@ class AudioPeakLoader(QObject):
         cur = proc if proc is not None else self.sender()
         if cur is not None and cur is not self._process:
             return
-        if raw := bytes(self._process.readAllStandardOutput()):
-            self._builder.feed(raw)
-            if self._builder._len0 > 0 and (not self._emitted_first or (time.monotonic() - self._last_emit_ts) >= 0.08):
+        qba = self._process.readAllStandardOutput()
+        if qba.size() > 0:
+            self._builder.feed(memoryview(qba.data()))
+            if self._builder._len0 > 0 and (not self._emitted_first or (time.monotonic() - self._last_emit_ts) >= 0.25):
                 self._emitted_first, self._last_emit_ts = True, time.monotonic()
                 self.pyramid = self._builder.snapshot(complete=False)
                 self.peaks_updated.emit(self.pyramid)

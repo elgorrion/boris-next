@@ -275,7 +275,7 @@ class TimelineWidget(QWidget):
             return
         include_mods = self.groupby == "modifiers"
         open_end = self._current_time if self.observation_type == cfg.LIVE else self._view_end
-        max_bins = min(600, max(1, int(tracks_w // 3)))
+        max_bins = min(200, max(1, int(tracks_w // 8)))
         key = (id(store), store.revision, self._view_start, self._view_end, include_mods, self._state_codes_set, open_end, max_bins)
         if key == self._cache_key:
             return
@@ -423,15 +423,17 @@ class TimelineWidget(QWidget):
         painter.fillRect(QRectF(0.0, 0.0, width_f, float(_RULER_H)), pal.color(QPalette.ColorRole.Window))
 
         step = _nice_step(span, tw)
-        tick, guard, grid_lines = math.ceil(v0 / step) * step, 0, []
+        tick, guard, grid_lines, tick_lines = math.ceil(v0 / step) * step, 0, [], []
+        painter.setPen(tick_pen)
         while tick <= v1 + step * 0.001 and guard < 64:
             if x0 - 1.0 <= (tx := x0 + (tick - v0) * scale) <= x_right + 1.0:
                 grid_lines.append(QLineF(tx, float(_RULER_H), tx, plot_h))
-                painter.setPen(tick_pen)
-                painter.drawLine(QLineF(tx, float(_RULER_H - 5), tx, float(_RULER_H)))
+                tick_lines.append(QLineF(tx, float(_RULER_H - 5), tx, float(_RULER_H)))
                 painter.drawText(QRectF(tx + 3.0, 2.0, 76.0, float(_RULER_H - 4)), _ALIGN_L, _fmt_tick(tick, step))
             tick += step
             guard += 1
+        if tick_lines:
+            painter.drawLines(tick_lines)
         if grid_lines:
             painter.setPen(grid_pen)
             painter.drawLines(grid_lines)
@@ -445,16 +447,19 @@ class TimelineWidget(QWidget):
         if lanes:
             lane_h, fm, store, include_mods = th / len(lanes), QFontMetrics(painter.font()), self._resolve_store(), self.groupby == "modifiers"
             bar_h, alt_col = max(4.0, min(26.0, lane_h * 0.65)), pal.color(QPalette.ColorRole.AlternateBase)
+            lane_lines = []
             for idx, (subj, code, mod) in enumerate(lanes):
                 ly = ty0 + idx * lane_h
                 if idx & 1:
                     painter.fillRect(QRectF(0.0, ly, width_f, lane_h), alt_col)
-                painter.setPen(grid_pen)
-                painter.drawLine(QLineF(0.0, ly + lane_h, width_f, ly + lane_h))
+                lane_lines.append(QLineF(0.0, ly + lane_h, width_f, ly + lane_h))
                 painter.fillRect(QRectF(4.0, ly + 0.5 * (lane_h - 8.0), 8.0, 8.0), self._color_for_code(code, idx))
                 raw_label = f"{subj or 'No focal'} - {code} ({mod})" if include_mods else f"{subj or 'No focal'} - {code}"
                 painter.setPen(text_col)
                 painter.drawText(QRectF(16.0, ly, label_w - 18.0, lane_h), _ALIGN_L, fm.elidedText(raw_label, Qt.TextElideMode.ElideRight, int(label_w - 18.0)))
+            if lane_lines:
+                painter.setPen(grid_pen)
+                painter.drawLines(lane_lines)
 
             painter.save()
             painter.setClipRect(QRectF(x0, ty0, tw, th))
@@ -462,7 +467,7 @@ class TimelineWidget(QWidget):
                 ly = ty0 + idx * lane_h
                 cy, by, col = ly + 0.5 * lane_h, ly + 0.5 * (lane_h - bar_h), self._color_for_code(lane[1], idx)
                 if (spans := self._cached_state_spans.get(lane)) is not None:
-                    fill_col, dense, closed_rects, unpaired = _rgba(col, 215), len(spans) > 120, [], []
+                    fill_col, dense, closed_rects, unpaired = _rgba(col, 215), len(spans) > 60, [], []
                     for s, e, is_unpaired in spans:
                         sx, ex = x0 + (float(s) - v0) * scale, x0 + (float(e) - v0) * scale
                         cx0, cx1 = max(x0, sx), min(x_right, ex)
@@ -479,7 +484,7 @@ class TimelineWidget(QWidget):
                                     painter.drawRect(rect)
                                 if rw >= 42.0 and bar_h >= 12.0:
                                     mod_txt = lane[2]
-                                    if not mod_txt and store is not None and len(spans) <= 40 and (r_idx := store.find_row_index(s, lane[0], lane[1])) is not None:
+                                    if not mod_txt and store is not None and isinstance(s, dec) and len(spans) <= 40 and (r_idx := store.find_row_index(s, lane[0], lane[1])) is not None:
                                         mod_txt = str(store.events[r_idx][cfg.EVENT_MODIFIER_FIELD_IDX])
                                     if mod_txt:
                                         painter.setPen(_contrast_text(fill_col))
@@ -500,11 +505,11 @@ class TimelineWidget(QWidget):
                             painter.drawPolygon(_diamond(sx, cy, 5.0))
 
                 if pts := self._cached_points.get(lane):
-                    if len(pts) > 120:
+                    if len(pts) > 60:
                         rects, rx0, rx1 = [], -1.0, -1.0
                         for t in pts:
                             if x0 <= (px := x0 + (float(t) - v0) * scale) <= x_right:
-                                if rx0 >= 0.0 and px <= rx1 + 2.5:
+                                if rx0 >= 0.0 and px <= rx1 + 9.0:
                                     rx1 = px + 1.5
                                 else:
                                     if rx0 >= 0.0:

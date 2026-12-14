@@ -5227,17 +5227,17 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         logger.debug("function: closeEvent")
 
         # check if re-encoding
-        if self.processes:
-            if (
-                dialog.MessageDialog(
-                    cfg.programName,
-                    "BORIS is doing some job. What do you want to do?",
-                    ("Wait", "Quit BORIS"),
-                )
-                == "Wait"
-            ):
-                event.ignore()
-                return
+        if (
+            self.processes
+            and dialog.MessageDialog(
+                cfg.programName,
+                "BORIS is doing some job. What do you want to do?",
+                ("Wait", "Quit BORIS"),
+            )
+            == "Wait"
+        ):
+            event.ignore()
+            return
 
         if not self._flush_or_confirm_unsaved():
             with contextlib.suppress(KeyError):

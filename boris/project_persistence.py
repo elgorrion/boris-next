@@ -590,11 +590,15 @@ class ProjectSaveCoordinator(QObject):
 
     save_completed = Signal(str, int, bool)
     save_failed = Signal(str, int, str, bool, int)
+    save_state_changed = Signal(str, float)
 
     def __init__(self, window: Any, *, idle_ms: int = DEFAULT_AUTOSAVE_IDLE_MS, max_delay_ms: int = DEFAULT_AUTOSAVE_MAX_MS) -> None:
         super().__init__(window if isinstance(window, QObject) else None)
         self._window_ref, self.journal = weakref.ref(window), ProjectJournalWriter()
         self.current_revision = self.saved_revision = self.base_revision = self.bind_generation = 0
+        self.save_state: str = "idle"
+        self.last_saved_ts: float = 0.0
+        self.clean_undo_revision: int | None = None
         self.project_id, self.project_path, self.base_file_sha256 = f"unsaved_{uuid.uuid4().hex[:16]}", "", None
         self.idle_ms, self.max_delay_ms = idle_ms, max_delay_ms
         self.save_file_cls: type[QSaveFile] = QSaveFile
@@ -618,8 +622,49 @@ class ProjectSaveCoordinator(QObject):
         with self._cond:
             return self._in_flight > 0
 
+    def _emit_save_state(self, state: str, ts: float | None = None) -> None:
+        self.save_state = state
+        if ts is not None:
+            self.last_saved_ts = ts
+        with contextlib.suppress(RuntimeError):
+            self.save_state_changed.emit(state, self.last_saved_ts)
+
+    def is_display_clean(self, win: Any = None) -> bool:
+        w = self._window_ref() if win is None else win
+        if w is None or not getattr(w, "project", False):
+            return True
+        if not getattr(w, "projectChanged", False):
+            return True
+        stack = getattr(w, "undo_stack", None)
+        return bool(
+            not getattr(w, "_undo_external_dirty", False)
+            and not self.has_in_flight_save
+            and self.clean_undo_revision is not None
+            and self.clean_undo_revision == self.current_revision
+            and stack is not None
+            and stack.isClean()
+        )
+
+    def sync_undo_clean(self, is_clean: bool) -> None:
+        win = self._window_ref()
+        if win is None or not getattr(win, "project", False):
+            return
+        if is_clean and not getattr(win, "_undo_external_dirty", False) and not self.has_in_flight_save:
+            self.clean_undo_revision = self.current_revision
+            self._emit_save_state("saved")
+        else:
+            self.clean_undo_revision = None
+            if not self.has_in_flight_save and getattr(win, "projectChanged", False):
+                self._emit_save_state("unsaved")
+
     def bind_project(
-        self, project_path: str, pj: dict[str, Any] | None, *, recovered_revision: int | None = None, loaded_revision: int | None = None
+        self,
+        project_path: str,
+        pj: dict[str, Any] | None,
+        *,
+        recovered_revision: int | None = None,
+        loaded_revision: int | None = None,
+        project_changed: bool | None = None,
     ) -> None:
         self._stop_autosave_timers()
         self.detach_all_stores()
@@ -637,9 +682,21 @@ class ProjectSaveCoordinator(QObject):
         self.base_revision = self.saved_revision = base_rev
         self.current_revision = recovered_revision if recovered_revision is not None else base_rev
         self._last_error = None
+        is_recovered = recovered_revision is not None and recovered_revision > base_rev
+        self.clean_undo_revision = None if is_recovered else self.current_revision
         self.journal.configure(self.project_id, self.project_path, base_revision=base_rev, base_sha256=self.base_file_sha256, pj=pj)
-        if recovered_revision is not None and recovered_revision > base_rev:
-            self.schedule_autosave()
+        win = self._window_ref()
+        is_dirty = bool(project_changed) if project_changed is not None else bool(win and getattr(win, "projectChanged", False))
+        if win is not None and not getattr(win, "project", False) and not self.project_path:
+            self._emit_save_state("idle", 0.0)
+        elif is_recovered or is_dirty:
+            self._emit_save_state("unsaved", 0.0)
+            if is_recovered:
+                self.schedule_autosave()
+        elif self.project_path:
+            self._emit_save_state("saved", 0.0)
+        else:
+            self._emit_save_state("idle", 0.0)
 
     def _make_listener(self, store: event_store_mod.EventStore, obs_id: str) -> event_store_mod.EventListener:
         store_ref = weakref.ref(store)
@@ -648,10 +705,13 @@ class ProjectSaveCoordinator(QObject):
             if (cur := store_ref()) is None:
                 return
             self.current_revision += 1
+            self.clean_undo_revision = None
             kind, delta = _change_to_journal_record(cur, change)
             self.journal.append(self.current_revision, kind, delta, obs_id=obs_id)
             if (win := self._window_ref()) is not None and getattr(win, "project", False):
                 win.projectChanged = True
+                if not self.has_in_flight_save:
+                    self._emit_save_state("unsaved")
             self.schedule_autosave()
 
         return _listener
@@ -684,15 +744,19 @@ class ProjectSaveCoordinator(QObject):
 
     def discard_unsaved(self) -> None:
         self._stop_autosave_timers()
+        self.clean_undo_revision = None
         if self.project_path:
             self.journal.discard_journal(self.project_id, self.project_path, sha256_file(self.project_path))
         with self._cond:
             if self._in_flight == 0:
                 self._last_error = None
+        self._emit_save_state("saved" if self.project_path else "idle")
 
     def record_metadata_change(self, pj: dict[str, Any]) -> int:
         self.current_revision += 1
+        self.clean_undo_revision = None
         self.journal.append(self.current_revision, "metadata", self.journal.build_metadata_delta(pj))
+        self._emit_save_state("unsaved")
         self.schedule_autosave()
         return self.current_revision
 
@@ -730,11 +794,13 @@ class ProjectSaveCoordinator(QObject):
             atomic_write_qsavefile(target_path, file_bytes, save_file_cls=self.save_file_cls)
             self.project_path, self.project_id = target_path, project_id_for_path(target_path)
             self.base_file_sha256, self.saved_revision = sha256_bytes(file_bytes), self.current_revision
+            self.clean_undo_revision = self.current_revision
             self._stop_autosave_timers()
             if (win := self._window_ref()) is not None:
                 win.projectChanged = False
                 event_undo.mark_undo_clean(win)
                 menu_options.update_windows_title(win)
+            self._emit_save_state("saved", time.time())
             return 0
         new_pid = project_id_for_path(target_path)
         is_rekey = bool(self.project_path and target_path != self.project_path) or not self.project_path
@@ -761,6 +827,7 @@ class ProjectSaveCoordinator(QObject):
                 self._worker_thread = threading.Thread(target=self._worker_loop, name="boris-project-save", daemon=True)
                 self._worker_thread.start()
             self._cond.notify()
+        self._emit_save_state("saving")
         if wait or is_rekey:
             ok, err = self.flush_and_wait(rekey_target=target_path if is_rekey else None)
             if not ok:
@@ -836,10 +903,13 @@ class ProjectSaveCoordinator(QObject):
             return
         if self.saved_revision == self.current_revision and not self.has_in_flight_save:
             self._stop_autosave_timers()
+            self.clean_undo_revision = self.current_revision
             win.projectChanged = False
             event_undo.mark_undo_clean(win)
+            self._emit_save_state("saved", time.time())
         else:
             win.projectChanged = True
+            self._emit_save_state("unsaved")
             self.schedule_autosave()
         if getattr(win, "project", False) and getattr(win, "pj", None):
             menu_options.update_windows_title(win)
@@ -847,6 +917,7 @@ class ProjectSaveCoordinator(QObject):
     def _on_save_failed(self, target_path: str, _snapshot_revision: int, error_msg: str, is_autosave: bool, job_gen: int) -> None:
         if job_gen != self.bind_generation or (win := self._window_ref()) is None:
             return
+        self._emit_save_state("failed")
         if is_autosave and hasattr(win, "statusbar"):
             win.statusbar.showMessage(f"Autosave failed: {error_msg}", 5000)
         elif not is_autosave:

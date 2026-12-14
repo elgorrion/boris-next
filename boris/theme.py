@@ -30,7 +30,8 @@ _QSS = (
     "QMainWindow,QDialog,QWidget{{background-color:{bg};color:{text};}}QLabel{{background-color:transparent;color:{text};}}"
     "QDockWidget::title{{background-color:{surface_alt};color:{text};padding:4px 8px;border-bottom:{bw} solid {border};}}"
     "QToolBar,QMenuBar{{background-color:{surface};color:{text};border-bottom:{bw} solid {border};spacing:4px;padding:2px 4px;}}QMenuBar::item{{padding:4px 8px;background:transparent;}}"
-    "QMenuBar::item:selected,QMenu::item:selected{{background-color:{selection_bg};color:{selection_fg};}}QMenu{{background-color:{surface};color:{text};border:{bw} solid {border};padding:2px;}}QMenu::item{{padding:4px 16px;}}"
+    "QMenuBar::item:selected,QMenu::item:selected{{background-color:{selection_bg};color:{selection_fg};}}QMenu{{background-color:{surface};color:{text};border:{bw} solid {border};padding:2px;}}QMenu::item{{padding:4px 16px;}}QMenu::item:disabled{{color:{text_muted};background-color:transparent;}}"
+    "QToolButton:disabled{{color:{text_muted};}}"
     "QTableView,QTableWidget,QListWidget,QPlainTextEdit,QTextEdit{{background-color:{surface};alternate-background-color:{surface_alt};color:{text};gridline-color:{border};border:{bw} solid {border};selection-background-color:{selection_bg};selection-color:{selection_fg};}}"
     "QHeaderView::section{{background-color:{surface_alt};color:{text};padding:3px 6px;border:none;border-right:{bw} solid {border};border-bottom:{bw} solid {border};}}"
     "QLineEdit,QComboBox,QSpinBox,QDoubleSpinBox{{background-color:{surface};color:{text};border:{bw} solid {border};border-radius:3px;padding:2px 6px;selection-background-color:{selection_bg};selection-color:{selection_fg};}}"
@@ -39,6 +40,22 @@ _QSS = (
     "QTabWidget::pane{{border:{bw} solid {border};background-color:{bg};}}QTabBar::tab{{background-color:{surface_alt};color:{text_muted};border:{bw} solid {border};padding:4px 10px;margin-right:2px;}}QTabBar::tab:selected{{background-color:{surface};color:{text};border-bottom:2px solid {accent};}}"
     "QScrollBar:vertical{{background:{bg};width:12px;margin:0;}}QScrollBar:horizontal{{background:{bg};height:12px;margin:0;}}QScrollBar::handle:vertical,QScrollBar::handle:horizontal{{background:{border};border-radius:4px;min-height:24px;min-width:24px;}}QScrollBar::handle:hover{{background:{text_muted};}}QScrollBar::add-line,QScrollBar::sub-line{{width:0;height:0;}}"
     "QStatusBar{{background-color:{surface};color:{text};border-top:{bw} solid {border};}}QSplitter::handle{{background-color:{border};width:4px;height:4px;}}"
+    "#studioWelcome,#studioHub{{background-color:{bg};}}"
+    "#studioWelcomeCard,#studioLiveStage{{background-color:{surface};border:{bw} solid {border};border-radius:10px;}}"
+    "#studioWelcomePrimary{{background-color:{accent};color:{accent_fg};border:{bw} solid {accent};border-radius:5px;padding:7px 16px;font-weight:600;}}"
+    "#studioWelcomeSecondary{{background-color:{surface_alt};color:{text};border:{bw} solid {border};border-radius:5px;padding:7px 16px;font-weight:600;}}"
+    "#studioHubBanner{{background-color:{stop_badge_bg};color:{stop_badge_fg};border:{bw} solid {border};border-radius:6px;padding:6px 10px;}}"
+    "#studioMediaStage,#studioImageStage{{background-color:#0c0f0e;border:1px solid #1f2937;border-radius:4px;}}"
+    "#studioTransportBar,#studioImagesBar{{background-color:{surface};border-top:{bw} solid {border};}}"
+    "#studioTransportBar QToolButton,#studioTransportBar QPushButton,#studioImagesBar QPushButton{{background-color:{surface_alt};color:{text};border:{bw} solid {border};border-radius:4px;padding:3px 7px;}}"
+    "#studioTransportBar QToolButton:hover,#studioTransportBar QPushButton:hover,#studioImagesBar QPushButton:hover{{border-color:{accent};}}"
+    "#studioTransportBar QToolButton:checked,#studioTransportBar QPushButton:checked{{background-color:{accent};color:{accent_fg};border-color:{accent};}}"
+    "#studioSavePill{{background-color:{surface_alt};color:{text_muted};border:{bw} solid {border};border-radius:10px;padding:2px 10px;font-size:11px;font-weight:600;}}"
+    '#studioSavePill[saveState="saved"]{{background-color:{start_badge_bg};color:{start_badge_fg};}}'
+    '#studioSavePill[saveState="unsaved"]{{background-color:{surface_alt};color:{text};border-color:{accent};}}'
+    '#studioSavePill[saveState="saving"]{{background-color:{surface_alt};color:{accent};border-color:{accent};}}'
+    '#studioSavePill[saveState="failed"]{{background-color:{stop_badge_bg};color:{stop_badge_fg};border-color:{stop_badge_fg};}}'
+    "#studioBlindPill{{background-color:{accent};color:{accent_fg};border-radius:10px;padding:2px 10px;font-size:11px;font-weight:600;}}"
 )
 def contrast_ratio(fg_hex: str, bg_hex: str) -> float:
     """Return WCAG 2.1 contrast ratio between two #RRGGBB colors."""
@@ -104,7 +121,8 @@ def format_state_badges_html(states: list[str] | tuple[str, ...], resolved_mode:
         return "Observed behaviors: "
     t = THEME_TOKENS[resolved_mode if resolved_mode in THEME_TOKENS else active_theme()]
     st = f"background-color:{t['start_badge_bg']};color:{t['start_badge_fg']};padding:1px 6px;border-radius:3px;font-weight:600;"
-    return "Observed behaviors: " + " ".join(f'<span style="{st}">{html.escape(str(s))}</span>' for s in states)
+    cleaned = [s[:-3] if (s := str(raw)).endswith(" ()") else s for raw in states]
+    return "Observed behaviors: " + " ".join(f'<span style="{st}">{html.escape(label)}</span>' for label in cleaned)
 
 def refresh_window_theme(win: Any, resolved_mode: str) -> None:
     """Refresh icons, player mute buttons, state badges, events view, and timeline on a MainWindow."""
@@ -119,9 +137,18 @@ def refresh_window_theme(win: Any, resolved_mode: str) -> None:
     if hasattr(win, "lbCurrentStates") and getattr(win, "observationId", ""):
         subj = getattr(win, "currentSubject", "")
         win.lbCurrentStates.setText(format_state_badges_html(getattr(win, "currentStates", {}).get(getattr(win, "subject_name_index", {}).get(subj, "") if subj else "", ()), resolved_mode))
-    for w in (getattr(getattr(win, "tv_events", None), "viewport", lambda: None)(), getattr(win, "plot_events", None)):
+    stage = getattr(win, "studio_stage", None)
+    for w in (
+        getattr(getattr(win, "tv_events", None), "viewport", lambda: None)(),
+        getattr(win, "plot_events", None),
+        getattr(stage, "live_timeline", None),
+    ):
         if w is not None and hasattr(w, "update"):
             w.update()
+    if stage is not None:
+        stage.sync_play_state()
+        stage.sync_active_player()
+        stage.relayout()
 def apply_theme(app_or_win: Any, preference: str = "system", *, palette: QPalette | None = None) -> str:
     """Apply resolved theme palette, QSS, and window icon/widget refreshes with re-entrancy guard."""
     global _ACTIVE_MODE, _APPLYING_THEME, _SYSTEM_FALLBACK

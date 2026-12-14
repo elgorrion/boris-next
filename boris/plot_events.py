@@ -195,7 +195,7 @@ def create_behaviors_bar_plot(
             axs2[0] = ax2
 
         fig.suptitle("Durations of behaviors")
-        fig2.suptitle("Number of occurences of behaviors")
+        fig2.suptitle("Number of occurrences of behaviors")
 
         # if modifiers not to be included set modifiers to ""
         cursor.execute("UPDATE aggregated_events SET modifiers = ''")
@@ -353,7 +353,7 @@ def create_behaviors_bar_plot(
             axs[ax_idx].set_xticklabels(x_labels_duration, rotation="vertical", fontsize=8)
 
             if ax_idx == 0:
-                axs2[ax_idx].set_ylabel("Number of occurences")
+                axs2[ax_idx].set_ylabel("Number of occurrences")
             axs2[ax_idx].set_xlabel("Behaviors")
             axs2[ax_idx].set_title(f"{subject}")
 

@@ -78,7 +78,7 @@ class Advanced_event_filtering_dialog(QDialog):
 
     summary_header: tuple = (
         "Observation id",
-        "Number of occurences",
+        "Number of occurrences",
         "Total duration (s)",
         "Duration mean (s)",
         "Std Dev",

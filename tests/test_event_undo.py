@@ -684,7 +684,8 @@ def test_f9_undo_and_redo_refresh_active_state_display(qapp):
         ev_state = {cfg.TYPE: cfg.STATE_EVENT, cfg.BEHAVIOR_CODE: "Rest", cfg.SUBJECT: "Alice", cfg.MODIFIERS: {}, cfg.EXCLUDED: "", cfg.COMMENT: ""}
         assert write_event.write_event(win, ev_state, dec("1.000")) == 0
         assert win.currentStates["0"] == ["Rest ()"]
-        assert "Rest ()" in win.lbCurrentStates.text()
+        assert "Rest" in win.lbCurrentStates.text()
+        assert "Rest ()" not in win.lbCurrentStates.text()
 
         event_operations.undo_event_operation(win)
         assert win.currentStates["0"] == []
@@ -692,7 +693,8 @@ def test_f9_undo_and_redo_refresh_active_state_display(qapp):
 
         event_operations.redo_event_operation(win)
         assert win.currentStates["0"] == ["Rest ()"]
-        assert "Rest ()" in win.lbCurrentStates.text()
+        assert "Rest" in win.lbCurrentStates.text()
+        assert "Rest ()" not in win.lbCurrentStates.text()
     finally:
         _teardown_window(qapp, win)
 
@@ -849,7 +851,8 @@ def test_r210_undo_redo_refresh_media_offset_and_untimed_images(qapp):
             store.insert([dec("14.000"), "Alice", "Call", "", "", cfg.NA], keep_sorted=True)
         event_operations.undo_event_operation(win)
         assert win.currentStates["0"] == ["Rest ()"]
-        assert "Rest ()" in win.lbCurrentStates.text()
+        assert "Rest" in win.lbCurrentStates.text()
+        assert "Rest ()" not in win.lbCurrentStates.text()
         store.detach()
     finally:
         _teardown_window(qapp, win)
@@ -873,7 +876,8 @@ def test_r210_undo_redo_refresh_media_offset_and_untimed_images(qapp):
         assert win_img.currentStates["0"] == []
         event_operations.redo_event_operation(win_img)
         assert win_img.currentStates["0"] == ["Rest ()"]
-        assert "Rest ()" in win_img.lbCurrentStates.text()
+        assert "Rest" in win_img.lbCurrentStates.text()
+        assert "Rest ()" not in win_img.lbCurrentStates.text()
         store.detach()
     finally:
         _teardown_window(qapp, win_img)
@@ -918,7 +922,8 @@ def test_r38_direct_write_and_redo_display_same_active_states_with_media_offset(
         ev = {cfg.TYPE: cfg.POINT_EVENT, cfg.BEHAVIOR_CODE: "Call", cfg.SUBJECT: "Alice", cfg.MODIFIERS: {}, cfg.EXCLUDED: "", cfg.COMMENT: ""}
         assert write_event.write_event(win, ev, dec("10.000")) == 0
         assert win.currentStates["0"] == ["Rest ()"]
-        assert "Rest ()" in win.lbCurrentStates.text()
+        assert "Rest" in win.lbCurrentStates.text()
+        assert "Rest ()" not in win.lbCurrentStates.text()
 
         event_operations.undo_event_operation(win)
         assert win.currentStates["0"] == ["Rest ()"]

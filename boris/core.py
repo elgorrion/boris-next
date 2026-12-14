@@ -75,6 +75,7 @@ from . import (
     menu_options,
     playback_sync,
     project_persistence,
+    studio_stage,
     theme,
     version,
     workspace_ux,
@@ -200,7 +201,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     """
 
     # check first launch dialog
-    no_first_launch_dialog: bool = False
+    no_first_launch_dialog: bool = True
 
     pj: dict = dict(cfg.EMPTY_PROJECT)
     project: bool = False  # project is loaded?
@@ -299,7 +300,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     data: list = []
     not_paired: list = []
 
-    def __init__(self, ffmpeg_bin, parent=None, no_first_launch_dialog: bool = False):
+    def __init__(self, ffmpeg_bin, parent=None, no_first_launch_dialog: bool = True):
         super(MainWindow, self).__init__(parent)
         self.no_first_launch_dialog = no_first_launch_dialog
         self.setupUi(self)
@@ -382,21 +383,32 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         self.config_param = dict(cfg.INIT_PARAM)
         config_file.read(self)
+        self.horizontalLayout_2.setContentsMargins(0, 0, 0, 0)
+        self.horizontalLayout.setContentsMargins(0, 0, 0, 0)
+        self.verticalLayout_3.setContentsMargins(0, 0, 0, 0)
+        self.w_logo.setVisible(False)
+        self.studio_stage = studio_stage.StudioStage(self)
+        self.verticalLayout_3.addWidget(self.studio_stage)
         self._applying_theme = False
         self._active_theme = theme.apply_theme(self, self.config_param.get(cfg.UI_THEME, cfg.UI_THEME_DEFAULT))
         self._disconnect_theme_cb = theme.install_os_theme_tracker(self)
         connections.connections(self)
         menu_options.update_menu(self)
         workspace_ux.install_workspace_ux(self)
+        self.studio_stage.sync_state(self)
 
         # bring back on screen the floating dock widgets (video players included) when a monitor is disconnected.
         # Delayed: the windows of the removed screen are moved by the system after the signal
-        QApplication.instance().screenRemoved.connect(
-            lambda screen: QTimer.singleShot(1000, lambda: gui_utilities.fit_floating_dock_widgets(self))
-        )
+        QApplication.instance().screenRemoved.connect(self._on_screen_removed)
 
         self._plugins_loaded = False
         self.menu_plugins.aboutToShow.connect(self._ensure_plugins_loaded)
+
+    def _on_screen_removed(self, _screen=None) -> None:
+        QTimer.singleShot(1000, self, self._fit_floating_docks_safe)
+
+    def _fit_floating_docks_safe(self) -> None:
+        gui_utilities.fit_floating_dock_widgets(self)
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
@@ -1441,6 +1453,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if self.playerType == cfg.MEDIA:
             logger.debug(f"set volume to {new_volume}")
             self.dw_player[nplayer].player.volume = new_volume
+            if (stage := getattr(self, "studio_stage", None)) is not None and nplayer == self.current_player:
+                stage.sync_active_player()
 
     def set_mute(self, nplayer):
         """
@@ -1458,6 +1472,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 dw.player.mute = new_mute
                 dw._mute_forced_by_disable = False
             logger.debug(f"{nplayer} set mute {'ON' if dw.player.mute else 'OFF'}")
+            if (stage := getattr(self, "studio_stage", None)) is not None and nplayer == self.current_player:
+                stage.sync_active_player()
 
     def automatic_backup(self):
         """
@@ -1544,8 +1560,12 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 msg += f"<br>Time from 1st image: <b>{seconds_from_1st_formated}</b>"
 
             # image path
-            msg += f"<br><br>Directory: <b>{Path(self.images_list[self.image_idx]).parent}</b>"
-            msg += f"<br>File name: <b>{Path(self.images_list[self.image_idx]).name}</b>"
+            if getattr(self, "blind_mode_enabled", False):
+                msg += "<br><br>Directory: <b>Masked</b>"
+                msg += "<br>File name: <b>Masked</b>"
+            else:
+                msg += f"<br><br>Directory: <b>{Path(self.images_list[self.image_idx]).parent}</b>"
+                msg += f"<br>File name: <b>{Path(self.images_list[self.image_idx]).name}</b>"
             msg += f"<br><small>Image resolution: <b>{pixmap.size().width()}x{pixmap.size().height()}</b></small>"
 
             self.lb_current_media_time.setText(msg)
@@ -1568,6 +1588,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.lbCurrentStates.setText(theme.format_state_badges_html(self.currentStates[subject_idx], getattr(self, "_active_theme", None)))
         # show current states in subjects table
         self.show_current_states_in_subjects_table()
+        if (stage := getattr(self, "studio_stage", None)) is not None and self.playerType == cfg.IMAGES:
+            stage.sync_images_state()
 
     def frame_image_clicked(self, n_player, event) -> None:
         geometric_measurement.image_clicked(self, n_player, event)
@@ -1960,6 +1982,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if cmd == "MBTN_LEFT":
             logger.debug(f"set player #{player_id} active")
             self.current_player = player_id
+            if (stage := getattr(self, "studio_stage", None)) is not None:
+                stage.sync_active_player()
 
         if cmd == "MBTN_LEFT_DBL":
             logger.debug("MBTN_LEFT_DBL")
@@ -2089,6 +2113,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             observation_type=self.playerType,
             state_codes=util.state_behavior_codes(self.pj[cfg.ETHOGRAM]),
         )
+        source_model.set_mask_image_paths(bool(getattr(self, "blind_mode_enabled", False)))
 
         beh_filter = () if behaviors_filter is tuple or not behaviors_filter else behaviors_filter
         subj_filter = () if subjects_filter is tuple or not subjects_filter else subjects_filter
@@ -2289,6 +2314,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 action.setText(project_file_path)
                 action.setVisible(True)
                 self.menuRecent_projects.addAction(action)
+        if (stage := getattr(self, "studio_stage", None)) is not None:
+            stage.refresh_recent_projects()
 
     def edit_project_activated(self):
         """
@@ -2696,6 +2723,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 self.pj,
                 recovered_revision=recovered_revision,
                 loaded_revision=loaded_revision,
+                project_changed=bool(project_changed),
             )
             if project_changed:
                 event_undo.mark_external_dirty(self)
@@ -2705,11 +2733,22 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.recent_projects = self.recent_projects[:10]
             self.set_recent_projects_menu()
         menu_options.update_menu(self)
+        if (stage := getattr(self, "studio_stage", None)) is not None:
+            stage.sync_state(self)
+
+    def new_project_activated(self):
+        """Create a new project."""
+        self.edit_project(cfg.NEW)
 
     def open_project_activated(self):
-        """Open a project from File menu or recent projects submenu."""
+        """Open a project from File menu, Welcome screen, or recent projects submenu."""
         action = self.sender()
-        file_name = QFileDialog.getOpenFileName(self, "Open project", "", "Project files (*.boris *.boris.gz);;All files (*)")[0] if action.text() == "Open project" else action.text()
+        is_open_dialog = action is None or not hasattr(action, "text") or action.text().strip().lower() == "open project"
+        file_name = (
+            QFileDialog.getOpenFileName(self, "Open project", "", "Project files (*.boris *.boris.gz);;All files (*)")[0]
+            if is_open_dialog
+            else action.text()
+        )
         if file_name:
             self.open_project_file(file_name)
 
@@ -2837,9 +2876,14 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         self.detach_event_store()
         event_undo.reset_undo_stack(self)
-        self.w_logo.setVisible(not flag_new)
-        self.dwEthogram.setVisible(flag_new)
-        self.dwSubjects.setVisible(flag_new)
+        if getattr(self, "studio_stage", None) is not None:
+            self.w_logo.setVisible(False)
+            self.dwEthogram.setVisible(False)
+            self.dwSubjects.setVisible(False)
+        else:
+            self.w_logo.setVisible(not flag_new)
+            self.dwEthogram.setVisible(flag_new)
+            self.dwSubjects.setVisible(flag_new)
 
     def close_project(self):
         """
@@ -2864,6 +2908,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.clear_interface(flag_new=False)
 
         self.w_obs_info.setVisible(False)
+        if (stage := getattr(self, "studio_stage", None)) is not None:
+            stage.sync_state(self)
 
     def not_editable_column_color(self):
         """
@@ -2913,7 +2959,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         gui_utilities.restore_geometry(newProjectWindow, "project window", (800, 400))
 
-        newProjectWindow.setWindowTitle(f"{mode} project")
+        newProjectWindow.setWindowTitle(f"{mode.capitalize()} project")
         newProjectWindow.tabProject.setCurrentIndex(0)  # project information
 
         newProjectWindow.obs = newProjectWindow.pj[cfg.ETHOGRAM]
@@ -3038,21 +3084,22 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             newProjectWindow.pj = copy.deepcopy(cfg.EMPTY_PROJECT)
 
         # warning
-        if mode == cfg.EDIT and self.pj[cfg.OBSERVATIONS]:
-            if (
-                dialog.MessageDialog(
-                    cfg.programName,
-                    (
-                        "Please note that editing the project may interfere with the coded events in your previous observations.<br>"
-                        "For example modifying a behavior code, renaming a subject or modifying the modifiers sets "
-                        "can unvalidate your previous observations.<br>"
-                        "Remember to make a backup of your project."
-                    ),
-                    (cfg.CANCEL, "Edit"),
-                )
-                == cfg.CANCEL
-            ):
-                return
+        if (
+            mode == cfg.EDIT
+            and self.pj[cfg.OBSERVATIONS]
+            and dialog.MessageDialog(
+                cfg.programName,
+                (
+                    "Please note that editing the project may interfere with the coded events in your previous observations.<br>"
+                    "For example modifying a behavior code, renaming a subject or modifying the modifiers sets "
+                    "can invalidate your previous observations.<br>"
+                    "Remember to make a backup of your project."
+                ),
+                (cfg.CANCEL, "Edit"),
+            )
+            == cfg.CANCEL
+        ):
+            return
 
         if newProjectWindow.exec_():  # button OK returns True
             changed = mode == cfg.NEW or (self.pj != newProjectWindow.pj)
@@ -3088,6 +3135,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.clear_interface()
 
             menu_options.update_menu(self)
+            if (stage := getattr(self, "studio_stage", None)) is not None:
+                stage.sync_state(self)
 
         gui_utilities.save_geometry(newProjectWindow, "project window")
 
@@ -3268,6 +3317,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 self.live_timer.stop()
                 self.pb_live_obs.setText("Live observation stopped (scan sampling)")
 
+        if (stage := getattr(self, "studio_stage", None)) is not None:
+            stage.sync_live_state(current_time)
+
     def start_live_observation(self):
         """
         activate the live observation mode
@@ -3276,6 +3328,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if "scan sampling" in self.pb_live_obs.text():
             self.pb_live_obs.setText("Stop live observation")
             self.live_timer.start(50)
+            if (stage := getattr(self, "studio_stage", None)) is not None:
+                stage.sync_live_state()
             return
 
         if self.liveObservationStarted:
@@ -3317,6 +3371,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.live_timer.start(50)
 
         self.liveObservationStarted = not self.liveObservationStarted
+        if (stage := getattr(self, "studio_stage", None)) is not None:
+            stage.sync_live_state()
 
     def create_subtitles(self):
         """
@@ -3952,7 +4008,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 self.video_slider.setValue(round(current_media_time_pos / current_media_duration * (cfg.SLIDER_MAXIMUM - 1)))
 
             if self._observer_coalescer.should_update_status(now, force=force or paused_pos_changed):
-                self.dw_player[0].setWindowTitle(f"Player #{1} ({current_media_name})")
+                display_media = "Masked" if getattr(self, "blind_mode_enabled", False) else current_media_name
+                self.dw_player[0].setWindowTitle(f"Player #{1} ({display_media})")
                 frame_idx = self.get_frame_index()
                 playlist_length = len(player0.playlist) if player0.playlist else 0
                 msg = ""
@@ -3960,7 +4017,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 fmt = self.config_param["time_format"]
                 if playlist_pos is not None:
                     msg = (
-                        f"Current media name: <b>{current_media_name}</b> (#{playlist_pos + 1} / {playlist_length})<br>"
+                        f"Current media name: <b>{display_media}</b> (#{playlist_pos + 1} / {playlist_length})<br>"
                         f"Media position: <b>{util.convertTime(fmt, current_media_time_pos)}</b> / "
                         f"{util.convertTime(fmt, current_media_duration)} frame: <b>{frame_idx}</b>"
                     )
@@ -3975,6 +4032,12 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                     msg += f"<br>Total: <b>{util.convertTime(fmt, cumulative_time_pos)} / {util.convertTime(fmt, all_media_duration)}</b>"
                 if msg:
                     self.lb_current_media_time.setText(msg)
+                if (stage := getattr(self, "studio_stage", None)) is not None:
+                    stage.sync_media_time(
+                        cumulative_time_pos if player0.playlist_count > 1 else current_media_time_pos,
+                        all_media_duration if player0.playlist_count > 1 else current_media_duration,
+                        frame_idx,
+                    )
         finally:
             self._in_mpv_timer_out = False
 
@@ -4379,7 +4442,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             bool: True if playing else False
         """
 
-        if self.playerType != cfg.MEDIA:
+        if self.playerType != cfg.MEDIA or not self.dw_player:
             return False
         if self.dw_player[0].player.pause:
             return False
@@ -4392,6 +4455,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
         update values of video zoom and video pan in project
         """
+        if not self.dw_player:
+            return
+        self.current_player = min(max(0, int(getattr(self, "current_player", 0))), len(self.dw_player) - 1)
         for k in (cfg.ZOOM_LEVEL, cfg.PAN_X, cfg.PAN_Y):
             if k not in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO]:
                 self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO][k] = {}
@@ -4522,11 +4588,31 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 self.jumpForward_activated()
                 return
 
+            # ±1s fine jump (Shift+Left / Shift+Right) unless assigned in ethogram/subjects
+            if (
+                seq in (QKeySequence("Shift+Left"), QKeySequence("Shift+Right"))
+                and (stage := getattr(self, "studio_stage", None)) is not None
+                and not stage.has_assigned_coding_shortcut(seq=seq, text=text_shortcut)
+            ):
+                stage.seek_relative(-1.0 if seq == QKeySequence("Shift+Left") else 1.0)
+                return
+
+            # Q slow-motion 0.5x / 1x toggle (only when Q/Shift+Q is not assigned in ethogram/subjects)
+            if (
+                text_shortcut in ("q", "Q")
+                and not has_non_shift_modifier
+                and (stage := getattr(self, "studio_stage", None)) is not None
+                and stage.can_use_slowmo_key(text_shortcut, seq)
+            ):
+                stage.toggle_slowmo()
+                return
+
             # check if Ctrl or (Ctrl and KeypadModifier)
-            if event.modifiers() in (
+            if self.dw_player and event.modifiers() in (
                 Qt.KeyboardModifier.ControlModifier,
                 Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.KeypadModifier,
             ):
+                self.current_player = min(max(0, int(getattr(self, "current_player", 0))), len(self.dw_player) - 1)
                 # video zoom
                 if ek == Qt.Key.Key_0:  # no zoom Ctrl + 0
                     self.dw_player[self.current_player].player.video_zoom = 0
@@ -5244,6 +5330,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         self.actionPlay.setIcon(QIcon(f":/pause_{gui_utilities.theme_mode()}"))
         self.actionPlay.setText("Pause")
+        if (stage := getattr(self, "studio_stage", None)) is not None:
+            stage.sync_play_state()
 
         return True
 
@@ -5286,6 +5374,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         self.actionPlay.setIcon(QIcon(f":/play_{gui_utilities.theme_mode()}"))
         self.actionPlay.setText("Play")
+        if (stage := getattr(self, "studio_stage", None)) is not None:
+            stage.sync_play_state()
 
     def play_activated(self):
         """

@@ -41,7 +41,7 @@ def parse_arguments(argv=None):
         "-f",
         "--no-first-launch-dialog",
         action="store_true",
-        default=False,
+        default=True,
         dest="no_first_launch_dialog",
         help="No first launch dialog (for new version automatic check)",
     )

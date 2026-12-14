@@ -34,8 +34,12 @@ def update_windows_title(self):
     update the main window title
     """
 
+    blind_on = bool(getattr(self, "blind_mode_enabled", False))
+    stage = getattr(self, "studio_stage", None)
     if not self.project:
         project_name = ""
+    elif blind_on:
+        project_name = "Blind Session"
     else:
         if self.pj[cfg.PROJECT_NAME]:
             project_name = self.pj[cfg.PROJECT_NAME]
@@ -44,9 +48,74 @@ def update_windows_title(self):
             if self.projectFileName:
                 project_name += f" ({self.projectFileName})"
 
-    self.setWindowTitle(
-        f"{self.observationId + ' - ' * (self.observationId != '')}{project_name}{'*' * self.projectChanged}{(' - ' * (project_name != ''))}{cfg.programName}"
-    )
+    obs_label = self.observationId
+    if obs_label and blind_on and stage is not None and hasattr(stage, "blind_label_for"):
+        obs_label = stage.blind_label_for(obs_label)
+
+    pers = getattr(self, "persistence", None)
+    show_dirty = bool(self.projectChanged) and not (pers.is_display_clean(self) if (pers is not None and hasattr(pers, "is_display_clean")) else False)
+    if blind_on and obs_label:
+        self.setWindowTitle(f"{obs_label}{'*' * show_dirty} - {cfg.programName}")
+    else:
+        self.setWindowTitle(
+            f"{obs_label + ' - ' * (obs_label != '')}{project_name}{'*' * show_dirty}{(' - ' * (project_name != ''))}{cfg.programName}"
+        )
+    if obs_label and hasattr(self, "dwEvents") and hasattr(self.dwEvents, "setWindowTitle"):
+        self.dwEvents.setWindowTitle(f"Events — {obs_label}" if blind_on else f"Events for “{obs_label}” observation")
+
+
+_DISABLED_ACTION_TIPS: dict[str, str] = {
+    "actionShow_the_sound_waveform": "Open a media observation with audio to view the waveform",
+    "actionShow_spectrogram": "Open a media observation with audio to view the spectrogram",
+    "actionPlot_events_in_real_time": "Open a media or live observation to plot events in real time",
+    "actionShow_data_files": "Open a media observation with external data files",
+    "action_change_time_offset_of_players": "Open a media observation to adjust player time offsets",
+    "actionMedia_file_information": "Open a media observation to inspect media information",
+    "actionZoom_level": "Open a media observation to adjust video zoom",
+    "actionRotate_current_video": "Open a media observation to rotate the video",
+    "actionDisplay_subtitles": "Open a media observation to toggle subtitles",
+    "actionVideo_equalizer": "Open a media observation to adjust video equalizer",
+    "actionAdd_frame_indexes": "Open a media observation to add frame indexes",
+    "actionPlay": "Open a media observation to control playback",
+    "actionReset": "Open a media or images observation to navigate",
+    "actionFaster": "Open a media observation to change playback speed",
+    "actionSlower": "Open a media observation to change playback speed",
+    "actionNormalSpeed": "Open a media observation to reset playback speed",
+    "actionJumpForward": "Open a media or images observation to jump forward",
+    "actionJumpBackward": "Open a media or images observation to jump backward",
+    "actionJumpTo": "Open a media or images observation to jump to a time",
+    "actionPrevious": "Open a media or images observation to go to previous media",
+    "actionNext": "Open a media or images observation to go to next media",
+    "actionSnapshot": "Open a media or images observation to capture a snapshot",
+    "actionFrame_backward": "Open a media or images observation to step backward",
+    "actionFrame_forward": "Open a media or images observation to step forward",
+    "action_geometric_measurements": "Open an observation to take geometric measurements",
+    "actionCoding_pad": "Open an observation to use the coding pad",
+    "actionSubjects_pad": "Open an observation to use the subjects pad",
+    "actionBehaviors_coding_map": "Open an observation to use a behaviors coding map",
+    "actionTime_budget": "Create or open an observation to run time budget analysis",
+    "actionTime_budget_by_behaviors_category": "Create or open an observation to run category time budget",
+    "actionTime_budget_report": "Create or open an observation to create a time budget report",
+    "actionSynthetic_binned_time_budget": "Create or open an observation to run binned time budget",
+    "action_cooccurence": "Create or open an observation to run co-occurrence analysis",
+    "action_latency": "Create or open an observation to run latency analysis",
+    "action_advanced_event_filtering": "Create or open an observation to filter events",
+    "action_behavior_binary_table": "Create or open an observation to export a binary table",
+}
+
+
+def _apply_disabled_tooltips(self) -> None:
+    for menu_attr in ("menuFile", "menuObservations", "menuPlayback", "menuTools", "menuAnalyze"):
+        if (menu := getattr(self, menu_attr, None)) is not None and hasattr(menu, "setToolTipsVisible"):
+            menu.setToolTipsVisible(True)
+    for attr, reason in _DISABLED_ACTION_TIPS.items():
+        if (act := getattr(self, attr, None)) is None:
+            continue
+        tip = act.text().replace("&", "") if act.isEnabled() else reason
+        if hasattr(act, "setToolTip"):
+            act.setToolTip(tip)
+        if hasattr(act, "setStatusTip"):
+            act.setStatusTip(tip)
 
 
 def update_menu(self):
@@ -166,7 +235,6 @@ def update_menu(self):
         self.actionVideo_equalizer,
         self.actionShow_spectrogram,
         self.actionShow_the_sound_waveform,
-        self.actionPlot_events_in_real_time,
         self.actionShow_data_files,
         self.menuImage_overlay_on_video_2,
         self.actionAdd_image_overlay_on_video,
@@ -174,6 +242,8 @@ def update_menu(self):
         self.actionAdd_frame_indexes,
     ):
         action.setEnabled(self.playerType == cfg.MEDIA)
+
+    self.actionPlot_events_in_real_time.setEnabled(self.playerType in (cfg.MEDIA, cfg.LIVE))
 
     # geometric measurements
     self.action_geometric_measurements.setEnabled(observation_is_active and self.geometric_measurements_mode is False)
@@ -214,5 +284,7 @@ def update_menu(self):
     # statusbar labels
     for w in (self.lbTimeOffset, self.lb_obs_time_interval):
         w.setVisible(self.playerType == cfg.MEDIA)
+
+    _apply_disabled_tooltips(self)
 
     logger.debug("function: menu_options finished")

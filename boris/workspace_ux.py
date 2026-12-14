@@ -50,7 +50,11 @@ def apply_workspace_preset(window, preset: str) -> bool:
     """Apply a named native Qt6 QDockWidget workspace preset to MainWindow."""
     if preset not in WORKSPACE_PRESET_LABELS:
         raise ValueError(f"Unknown workspace preset: {preset!r}")
-    players = [d for d in getattr(window, "dw_player", ()) if isinstance(d, qtw.QDockWidget)]
+    stage = getattr(window, "studio_stage", None)
+    players = [
+        d for d in getattr(window, "dw_player", ())
+        if isinstance(d, qtw.QDockWidget) and not (stage is not None and stage.is_player_mounted(d))
+    ]
     for i, p in enumerate(players):
         _dock(window, p, _T, True)
         if i > 0:
@@ -376,6 +380,8 @@ def handle_dropped_paths(window, paths: list[str], *, auto_load: bool = True) ->
         from . import observation_operations
         result["loaded_observation"] = observation_operations.load_observation(window, obs_id, cfg.OBS_START) == ""
     else:
+        if (stage := getattr(window, "studio_stage", None)) is not None and not getattr(window, "observationId", ""):
+            stage.refresh_hub()
         window.statusbar.showMessage(f"Added media observation '{obs_id}'", 5000)
     return result
 

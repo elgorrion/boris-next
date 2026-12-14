@@ -39,8 +39,8 @@ from decimal import ROUND_DOWN
 from decimal import Decimal as dec
 from pathlib import Path
 
-from PySide6.QtCore import QDateTime, QElapsedTimer, QEvent, QPoint, QSettings, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QColor, QCursor, QDesktopServices, QFont, QIcon, QKeyEvent, QKeySequence, QPainter, QPixmap, QPolygon
+from PySide6.QtCore import QDateTime, QElapsedTimer, QEvent, QRectF, QSettings, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QColor, QCursor, QDesktopServices, QFont, QIcon, QKeyEvent, QKeySequence, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -1620,7 +1620,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         if self.playerType == cfg.MEDIA:
             for dw in self.dw_player:
-                self.extract_frame(dw)
+                if not hasattr(dw.videoframe, "set_geometric_overlay"):
+                    self.extract_frame(dw)
 
         geometric_measurement.redraw_measurements(self)
 
@@ -1629,42 +1630,12 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         receive signal to save picture from geometric measurements
         """
 
+        from .video_render_widget import paint_geometric_vectors
+
         def draw_element(painter, element):
-            RADIUS = 6
-
-            def draw_point(x, y, RADIUS):
-                painter.drawEllipse(QPoint(x, y), RADIUS, RADIUS)
-                # cross inside circle
-                painter.drawLine(x - RADIUS, y, x + RADIUS, y)
-                painter.drawLine(x, y - RADIUS, x, y + RADIUS)
-
-            painter.setPen(QColor(element["color"]))
-
-            if element["object_type"] == cfg.POINT_OBJECT:
-                x, y = element["coordinates"][0]
-                draw_point(x, y, RADIUS)
-
-            if element["object_type"] in (cfg.ANGLE_OBJECT, cfg.ORIENTED_ANGLE_OBJECT):
-                x1, y1 = element["coordinates"][0]
-                x2, y2 = element["coordinates"][1]
-                x3, y3 = element["coordinates"][2]
-                painter.drawLine(x1, y1, x2, y2)
-                painter.drawLine(x1, y1, x3, y3)
-                draw_point(x1, y1, RADIUS)
-
-            if element["object_type"] == cfg.POLYGON_OBJECT:
-                polygon = QPolygon()
-                for x, y in element["coordinates"]:
-                    x, y = [x, y]
-                    polygon.append(QPoint(x, y))
-                painter.drawPolygon(polygon)
-
-            if element["object_type"] == cfg.POLYLINE_OBJECT:
-                for idx1, p1 in enumerate(element["coordinates"][:-1]):
-                    x1, y1 = p1
-                    x2, y2 = element["coordinates"][idx1 + 1]
-                    painter.drawLine(x1, y1, x2, y2)
-
+            dev = painter.device()
+            w, h = float(dev.width()), float(dev.height())
+            paint_geometric_vectors(painter, QRectF(0.0, 0.0, w, h), w, h, [element])
             return painter
 
         output_dir = QFileDialog.getExistingDirectory(
@@ -1767,9 +1738,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 for frame_idx in d:
                     for n_player in d[frame_idx]:
                         media_path = Path(
-                            self.dw_player[n_player - 1].player.playlist[self.dw_player[n_player - 1].player.playlist_pos]["filename"]
+                            self.dw_player[n_player].player.playlist[self.dw_player[n_player].player.playlist_pos]["filename"]
                         )
-                        file_name = Path(f"{media_path.stem}_{element['player']}_{frame_idx:06}")
+                        file_name = Path(f"{media_path.stem}_{n_player}_{frame_idx:06}")
 
                         ffmpeg_command = [
                             self.ffmpeg_bin,
@@ -1831,8 +1802,10 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             im.putalpha(alpha)
             return im
 
-        if self.geometric_measurements_mode:
-            pass
+        if self.geometric_measurements_mode and 0 <= dw_id < len(self.dw_player):
+            dw = self.dw_player[dw_id]
+            if geometric_measurement._uses_opengl_overlay(self, dw):
+                dw.videoframe.update()
 
         if self.playerType not in (cfg.MEDIA):
             return
@@ -1855,10 +1828,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         fw = self.dw_player[dw_id].videoframe.size().width()
         fh = self.dw_player[dw_id].videoframe.size().height()
-        if sys.platform.startswith("darwin"):
-            # the mpv OSD (overlay) uses physical pixels (Retina display)
-            fw = round(fw * self.dw_player[dw_id].videoframe.devicePixelRatioF())
-            fh = round(fh * self.dw_player[dw_id].videoframe.devicePixelRatioF())
+        if sys.platform.startswith("darwin") or hasattr(self.dw_player[dw_id].videoframe, "set_geometric_overlay"):
+            # the mpv OSD (overlay) uses physical pixels
+            dpr = self.dw_player[dw_id].videoframe.devicePixelRatioF()
+            fw = round(fw * dpr)
+            fh = round(fh * dpr)
 
         if fw / fh <= w / h:
             w_r = fw
@@ -3498,7 +3472,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.mpv_timer_out(force=True)
         if self.geometric_measurements_mode:
             for dw in self.dw_player:
-                self.extract_frame(dw)
+                if not hasattr(dw.videoframe, "set_geometric_overlay"):
+                    self.extract_frame(dw)
             geometric_measurement.redraw_measurements(self)
         self.plot_timer_out()
         for idx in self.plot_data:

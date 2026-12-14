@@ -20,6 +20,7 @@ IMPORT_HYGIENE_PROBE = r"""
 import builtins
 import ctypes
 import ctypes.util
+import os
 import subprocess
 import sys
 import urllib.request
@@ -28,6 +29,8 @@ sys.argv = ["prog", "--unknown-flag-from-pytest", "--not-a-boris-option"]
 
 original_excepthook = sys.excepthook
 original_import = builtins.__import__
+original_path = os.environ.get("PATH")
+original_sys_path = list(sys.path)
 
 
 def fail_call(label):
@@ -59,7 +62,32 @@ assert "boris.mpv2" not in sys.modules
 assert "boris.ipc_mpv" not in sys.modules
 assert "boris.video_render_widget" not in sys.modules
 assert sys.excepthook is original_excepthook
+assert os.environ.get("PATH") == original_path
+assert sys.path == original_sys_path
 assert boris.core.MainWindow.no_first_launch_dialog is False
+"""
+
+AGG_IMPORT_PROBE = r"""
+import os
+import sys
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: F401
+
+orig_path = os.environ.get("PATH")
+orig_sys_path = list(sys.path)
+
+import boris.core  # noqa: F401
+import boris.plot_events  # noqa: F401
+import boris.plot_events_rt  # noqa: F401
+import boris.plot_spectrogram_rt_mpl  # noqa: F401
+import boris.plot_waveform_rt_mpl  # noqa: F401
+
+assert matplotlib.get_backend().lower() == "agg", f"Unexpected backend: {matplotlib.get_backend()}"
+assert os.environ.get("PATH") == orig_path
+assert sys.path == orig_sys_path
 """
 
 
@@ -83,6 +111,45 @@ def test_fresh_subprocess_imports_have_zero_side_effects_without_libmpv():
         check=False,
     )
     assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+
+
+def test_fresh_subprocess_import_preserves_agg_backend_and_process_paths():
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(PROJECT_ROOT)
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    env.pop("DISPLAY", None)
+    env.pop("WAYLAND_DISPLAY", None)
+    result = subprocess.run(
+        [sys.executable, "-c", AGG_IMPORT_PROBE],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+
+
+def test_ensure_misc_on_path_idempotent_and_called_before_probe_mpv(monkeypatch):
+    misc_str = str(Path(media_backend.__file__).parent / "misc")
+    monkeypatch.setenv("PATH", f"/usr/bin{os.pathsep}/bin")
+
+    seen_paths: list[str] = []
+
+    def fake_import_mpv2():
+        seen_paths.append(os.environ.get("PATH", ""))
+        raise OSError("No libmpv")
+
+    monkeypatch.setattr(media_backend, "_import_mpv2", fake_import_mpv2)
+
+    assert media_backend.probe_mpv(allow_interactive_recovery=False) is None
+    assert len(seen_paths) == 1
+    assert seen_paths[0].split(os.pathsep)[0] == misc_str
+
+    path_after_first = os.environ["PATH"]
+    media_backend.ensure_misc_on_path()
+    assert os.environ["PATH"] == path_after_first
+    assert os.environ["PATH"].split(os.pathsep).count(misc_str) == 1
 
 
 @pytest.mark.parametrize(
@@ -193,6 +260,8 @@ def test_probe_mpv_interactive_windows_downloads_and_reloads(monkeypatch, tmp_pa
 
 def test_core_bootstrap_version_and_mainwindow_default(monkeypatch, capsys):
     original_excepthook = sys.excepthook
+    original_path = os.environ.get("PATH")
+    original_sys_path = list(sys.path)
     assert core.MainWindow.no_first_launch_dialog is False
 
     with pytest.raises(SystemExit) as exc_info:
@@ -202,11 +271,15 @@ def test_core_bootstrap_version_and_mainwindow_default(monkeypatch, capsys):
     captured = capsys.readouterr()
     assert f"version {core.__version__} release date: {core.__version_date__}" in captured.out
     assert sys.excepthook is original_excepthook
+    assert os.environ.get("PATH") == original_path
+    assert sys.path == original_sys_path
 
 
 def test_core_bootstrap_parses_explicit_argv_and_installs_excepthook(monkeypatch):
     monkeypatch.setattr(sys, "excepthook", sys.excepthook)
     monkeypatch.setattr(sys, "argv", ["pytest", "--unrelated-flag"])
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setenv("PATH", f"/usr/bin{os.pathsep}/bin")
     monkeypatch.setattr(media_backend, "_import_mpv2", Mock(side_effect=OSError("No libmpv")))
 
     options, args = core.bootstrap(["--no-first-launch-dialog", "--ipc", "extra.boris"])
@@ -215,3 +288,5 @@ def test_core_bootstrap_parses_explicit_argv_and_installs_excepthook(monkeypatch
     assert options.ipc is True
     assert args == ["extra.boris"]
     assert sys.excepthook is core.excepthook
+    assert os.environ["PATH"].split(os.pathsep)[0] == str(Path(media_backend.__file__).parent / "misc")
+    assert str(Path(core.__file__).resolve().parent) in sys.path

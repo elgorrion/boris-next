@@ -24,9 +24,6 @@ import os
 import sys
 from pathlib import Path
 
-os.environ["PATH"] = str(Path(__file__).parent / "misc") + os.pathsep + os.environ["PATH"]
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), ".")))
-
 import datetime
 import json
 import locale
@@ -48,8 +45,6 @@ import matplotlib
 import PIL.Image
 import PIL.ImageEnhance
 from PIL.ImageQt import Image
-
-matplotlib.use("QtAgg")
 
 from PySide6.QtCore import QAbstractTableModel, QDateTime, QElapsedTimer, QEvent, QPoint, QSettings, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QCursor, QDesktopServices, QFont, QIcon, QKeyEvent, QKeySequence, QPainter, QPixmap, QPolygon
@@ -156,6 +151,11 @@ def bootstrap(argv=None):
     if options.version:
         print(f"version {__version__} release date: {__version_date__}")
         sys.exit(0)
+
+    media_backend.ensure_misc_on_path()
+    package_dir = str(Path(__file__).resolve().parent)
+    if package_dir not in sys.path:
+        sys.path.insert(0, package_dir)
 
     logger.debug("BORIS started")
     logger.info(util.get_systeminfo(argv))
@@ -5813,6 +5813,8 @@ def main(argv=None):
 
     qt_argv = sys.argv if argv is None else [sys.argv[0], *argv]
     app = QApplication(qt_argv)
+    if matplotlib.get_backend().lower() != "qtagg":
+        matplotlib.use("QtAgg")
     app.setStyle("Fusion")
 
     locale.setlocale(locale.LC_NUMERIC, "C")

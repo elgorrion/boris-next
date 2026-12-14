@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import os
 import shutil
 import subprocess
 import sys
@@ -42,7 +43,18 @@ def is_ipc_requested(argv: Sequence[str] | None = None) -> bool:
     return ("-i" in args) or ("--ipc" in args)
 
 
+def ensure_misc_on_path() -> Path:
+    """Prepend boris/misc to PATH idempotently for bundled libmpv and ffmpeg discovery."""
+    misc_dir = Path(__file__).parent / "misc"
+    misc_str = str(misc_dir)
+    current = os.environ.get("PATH", "")
+    if misc_str not in current.split(os.pathsep):
+        os.environ["PATH"] = f"{misc_str}{os.pathsep}{current}" if current else misc_str
+    return misc_dir
+
+
 def _import_mpv2() -> Any:
+    ensure_misc_on_path()
     return importlib.import_module(".mpv2", __package__)
 
 
@@ -55,13 +67,10 @@ def _recover_windows_mpv() -> Any:
     msg_box_timeout(
         None,
         "The MPV library was not found.\nIt will be downloaded from the BORIS GitHub repository.",
-        "MPV library",
-        0,
-        0,
-        10000,
+        "MPV library", 0, 0, 10000,
     )
 
-    external_files_dir = Path(__file__).parent / "misc"
+    external_files_dir = ensure_misc_on_path()
     external_files_dir.mkdir(parents=True, exist_ok=True)
     local_filename = external_files_dir / "libmpv-2.dll"
     logger.info("Downloading libmpv-2.dll into %s...", external_files_dir)
@@ -101,6 +110,7 @@ def probe_mpv(allow_interactive_recovery: bool = False) -> Any:
     if _cached_mpv is not _UNSET and (_cached_mpv is not None or not allow_interactive_recovery):
         return _cached_mpv
 
+    ensure_misc_on_path()
     try:
         _cached_mpv = _import_mpv2()
         return _cached_mpv

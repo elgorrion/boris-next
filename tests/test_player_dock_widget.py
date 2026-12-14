@@ -56,13 +56,12 @@ def test_left_click_command_selects_player():
     assert window.current_player == 3
 
 
-def test_video_render_widget_single_click_emits_mbtn_left_once(monkeypatch):
-    """VideoRenderWidget exposes left_clicked_signal and emits MBTN_LEFT exactly once per click."""
-    from boris import observation_operations, video_render_widget
+def test_qt_video_canvas_single_click_emits_mbtn_left_once():
+    """QtVideoCanvas exposes left_clicked_signal and emits MBTN_LEFT exactly once per click."""
+    from boris import observation_operations, qt_media_player
 
     app = application()
-    widget = video_render_widget.VideoRenderWidget(id_=2)
-    monkeypatch.setattr(widget, "_create_render_context", lambda: None)
+    widget = qt_media_player.QtVideoCanvas(id_=2)
     widget.resize(100, 100)
     widget.show()
 
@@ -95,7 +94,6 @@ def test_video_render_widget_single_click_emits_mbtn_left_once(monkeypatch):
         def _on_key(idx=2, cmd=key):
             click_events.append((idx, cmd))
 
-    # Mirror observation_operations.py Windows connection guard: VideoRenderWidget must NOT double-wire left_clicked_signal
     if not getattr(widget, "_forwards_mouse_to_mpv", False):
         widget.left_clicked_signal.connect(lambda player_id: click_events.append((player_id, "MBTN_LEFT")))
 

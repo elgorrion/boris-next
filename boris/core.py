@@ -1392,9 +1392,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
             playlist_pos = self.dw_player[0].player.playlist_pos
             playlist_count = self.dw_player[0].player.playlist_count
-            if self.MPV_IPC_MODE:
-                if playlist_pos is None or playlist_count is None:
-                    return
+            if playlist_pos is None or playlist_count is None:
+                return
 
             # check if media not first media
             if playlist_pos > 0:
@@ -1438,9 +1437,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             if len(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE][cfg.PLAYER1]) == 1:
                 return
 
-            if self.MPV_IPC_MODE:
-                if self.dw_player[0].player.playlist_pos is None:
-                    return
+            if self.dw_player[0].player.playlist_pos is None:
+                return
 
             # check if media not last media
             if self.dw_player[0].player.playlist_pos < self.dw_player[0].player.playlist_count - 1:
@@ -1639,7 +1637,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         receive signal to save picture from geometric measurements
         """
 
-        from .video_render_widget import paint_geometric_vectors
+        from .qt_media_player import paint_geometric_vectors
 
         def draw_element(painter, element):
             dev = painter.device()
@@ -5217,20 +5215,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._cancel_active_async_task()
         self.finish_async_task()
 
-        # close MPV in IPC mode
-        if getattr(self, "MPV_IPC_MODE", False):
-            try:
-                for idx, p in enumerate(self.dw_player):
-                    if hasattr(p.player, "close"):
-                        p.player.close()
-                    p.player.process.terminate()
-                    try:
-                        p.player.process.wait(timeout=3)  # wait up to 3s
-                    except subprocess.TimeoutExpired:
-                        p.player.process.kill()  # force if still alive
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"Error stopping MPV process #{idx}: {e}")
-
         if self.observationId:
             observation_operations.close_observation(self, check_unpaired=False)
 
@@ -5285,9 +5269,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         self.statusbar.showMessage("", 0)
 
-        if self.ipc_mpv_timer is not None:
-            self.ipc_mpv_timer.start()
-
         self.plot_timer.start()
 
         # start all timer for plotting data
@@ -5318,9 +5299,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                     # stop all timer for plotting data
                     for data_timer in self.ext_data_timer_list:
                         data_timer.stop()
-
-                    if self.ipc_mpv_timer is not None:
-                        self.ipc_mpv_timer.stop()
 
                     player.player.pause = True
 
@@ -5482,16 +5460,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
 def main(argv=None):
     options, args = bootstrap(argv)
-
-    ipc_mode = bool(options.ipc) or util.mpv_ipc_mode_required(argv)
-    if not ipc_mode and not sys.platform.startswith("darwin"):
-        media_backend.probe_mpv(allow_interactive_recovery=True)
-
-    video_render_widget = None
-    if media_backend.uses_opengl_renderer(ipc_mode=ipc_mode):
-        from . import video_render_widget
-
-        video_render_widget.set_opengl_defaults()
+    if options.ipc:
+        logger.warning("The -i/--ipc flag is deprecated and ignored; BORIS uses native QtMultimedia.")
 
     qt_argv = sys.argv if argv is None else [sys.argv[0], *argv]
     app = QApplication(qt_argv)
@@ -5653,23 +5623,6 @@ def main(argv=None):
                 window.results_objects[-1].ptText.appendHtml(f"Some issues were found in the project<br><br>{msg}")
                 window.results_objects[-1].show()
 
-    # check mpv IPC mode
-    window.MPV_IPC_MODE = False
-    # on macOS the IPC mode is used only if libmpv is not available
-    if ipc_mode:
-        window.MPV_IPC_MODE = True
-        # check if mpv is available
-        if not shutil.which("mpv"):
-            logger.critical("The mpv command is not available on the path")
-            QMessageBox.critical(
-                None,
-                cfg.programName,
-                ("The mpv command is not available on the path"),
-                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
-                QMessageBox.StandardButton.NoButton,
-            )
-            sys.exit()
-
     window.show()
     window.raise_()  # for overlapping widget (?)
 
@@ -5692,10 +5645,6 @@ def main(argv=None):
         sys.exit()
 
     return_code = app.exec()
-
-    if video_render_widget is not None and not window.MPV_IPC_MODE:
-        # the mpv players must be terminated after their render context and before the widgets
-        video_render_widget.release_all()
 
     del window
 

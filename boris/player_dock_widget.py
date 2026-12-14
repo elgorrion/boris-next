@@ -20,9 +20,9 @@ This file is part of BORIS.
 
 """
 
-import functools
+from __future__ import annotations
+
 import logging
-import sys
 
 from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QAction, QIcon
@@ -38,34 +38,23 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import config as cfg
-from . import gui_utilities, media_backend
+from . import gui_utilities
+from .qt_media_player import QtMediaPlayerAdapter, QtVideoCanvas
+
+logger = logging.getLogger(__name__)
 
 
 class Clickable_label(QLabel):
-    """
-    QLabel class for visualiziong frames for geometric measurments
-    Label emits a signal when clicked
-    """
+    """QLabel subclass for visualizing frames for geometric measurements; emits a signal when clicked."""
 
     mouse_pressed_signal = Signal(int, QEvent)
 
     def __init__(self, id_, parent=None):
-        QLabel.__init__(self, parent)
+        super().__init__(parent)
         self.id_ = id_
 
     def mousePressEvent(self, event):
-        """
-        label clicked
-        """
-        logging.debug(f"mousepress event: label {self.id_} clicked {event.pos()}")
-
-        """
-        super().mousePressEvent(event)
-        x, y = event.pos().x(), event.pos().y()
-        draw_on_pixmap(self, x, y)  # Example usage
-        """
-
+        logger.debug("mousepress event: label %s clicked %s", self.id_, event.pos())
         self.mouse_pressed_signal.emit(self.id_, event)
 
 
@@ -79,25 +68,14 @@ class Clickable_video_frame(QWidget):
         self.id_ = id_
 
     def mousePressEvent(self, event):
-        """Emit the player identifier when the frame is left-clicked."""
         if event.button() == Qt.MouseButton.LeftButton:
-            logging.debug(f"mousepress event: video frame {self.id_} clicked {event.position()}")
+            logger.debug("mousepress event: video frame %s clicked %s", self.id_, event.position())
             self.left_clicked_signal.emit(self.id_)
         super().mousePressEvent(event)
 
 
-def mpv_logger(player_id, loglevel, component, message):
-    """
-    redirect MPV log messages to general logging system
-    """
-
-    logging.debug(f"MPV player #{player_id}: [{loglevel}] {component}: {message}")
-
-
 class DW_player(QDockWidget):
-    """
-    Define the player class
-    """
+    """Dockable media player backed by native PySide6 QtMultimedia."""
 
     key_pressed_signal = Signal(QEvent)
     volume_slider_moved_signal = Signal(int, int)
@@ -107,125 +85,100 @@ class DW_player(QDockWidget):
 
     def __init__(self, id_, parent=None):
         super().__init__(parent)
-        # print("ipc", parent.MPV_IPC_MODE)
         self.id_ = id_
         self._media_enabled: bool = True
         self._user_muted: bool = False
         self._mute_forced_by_disable: bool = False
+        self.media_durations: list[int] = []
+        self.fps: dict[str, float] = {}
         self.setWindowTitle(f"Player #{id_ + 1}")
         self.setObjectName(f"player{id_ + 1}")
 
         self.stack1 = QWidget()
         self.hlayout = QHBoxLayout()
 
-        backend = media_backend.resolve_video_backend(ipc_mode=bool(getattr(parent, "MPV_IPC_MODE", False)))
-        if backend == "ipc":
-            from . import ipc_mpv
-
-            self.videoframe = Clickable_video_frame(self.id_, self)
-            self.player = ipc_mpv.IPC_MPV(socket_path=f"{cfg.MPV_SOCKET}{self.id_}")
-        elif backend == "opengl":
-            from . import video_render_widget
-
-            self.videoframe = video_render_widget.VideoRenderWidget(self, id_=self.id_)
-            self.player = video_render_widget.EmbeddedMPV(
-                self.videoframe,
-                log_handler=functools.partial(mpv_logger, self.id_),
-                loglevel="debug",
-            )
-            self.player.screenshot_format = "png"
-        else:
-            mpv = media_backend.load_mpv(allow_interactive_recovery=True)
-            self.videoframe = Clickable_video_frame(self.id_, self)
-            self.player = mpv.MPV(
-                wid=str(int(self.videoframe.winId())),
-                vo="x11" if sys.platform.startswith("linux") else "",
-                log_handler=functools.partial(mpv_logger, self.id_),
-                loglevel="debug",
-            )
-
-            self.player.screenshot_format = "png"
+        self.videoframe = QtVideoCanvas(self, id_=self.id_)
+        self.player = QtMediaPlayerAdapter(self.videoframe, parent=self)
+        self.player.screenshot_format = "png"
         self.hlayout.addWidget(self.videoframe)
 
         # layout volume slider and mute button
         self.vlayout = QVBoxLayout()
 
         # volume slider
-        self.volume_slider = QSlider(Qt.Vertical, self)
-        self.volume_slider.setFocusPolicy(Qt.NoFocus)
+        self.volume_slider = QSlider(Qt.Orientation.Vertical, self)
+        self.volume_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.volume_slider.setMaximum(100)
         self.volume_slider.setValue(50)
         self.volume_slider.sliderMoved.connect(self.volume_slider_moved)
-
         self.vlayout.addWidget(self.volume_slider)
 
         # mute button
         self.mute_button = QToolButton()
-        self.mute_button.setFocusPolicy(Qt.NoFocus)
+        self.mute_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.mute_button.setAutoRaise(True)
         self.mute_action = QAction()
 
         theme_mode = gui_utilities.theme_mode()
-
         self.mute_action.setIcon(QIcon(f":/volume_xmark_{theme_mode}"))
         self.mute_action.triggered.connect(self.mute_action_triggered)
         self.mute_button.setDefaultAction(self.mute_action)
-
         self.vlayout.addWidget(self.mute_button)
 
         self.hlayout.addLayout(self.vlayout)
-
         self.stack1.setLayout(self.hlayout)
 
         self.stack2 = QWidget()
         self.hlayout2 = QHBoxLayout()
         self.frame_viewer = Clickable_label(id_)
-
-        self.frame_viewer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.frame_viewer.setAlignment(Qt.AlignCenter)
+        self.frame_viewer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.frame_viewer.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.frame_viewer.setStyleSheet("QLabel {background-color: black;}")
-
         self.hlayout2.addWidget(self.frame_viewer)
         self.stack2.setLayout(self.hlayout2)
 
         self.stack = QStackedWidget(self)
         self.stack.addWidget(self.stack1)
         self.stack.addWidget(self.stack2)
-
         self.setWidget(self.stack)
-
         self.stack.setCurrentIndex(0)
 
-    def wait_for_video_output(self) -> bool:
-        """
-        Wait until the video widget can display the video before loading a media file.
+    def set_geometric_overlay(self, *args, **kwargs) -> None:
+        self.videoframe.set_geometric_overlay(*args, **kwargs)
 
-        Returns:
-            bool: True when ready to load media (always True for non-OpenGL widgets).
-        """
+    def clear_geometric_overlay(self) -> None:
+        self.videoframe.clear_geometric_overlay()
+
+    def set_video_transform(self, *args, **kwargs) -> None:
+        self.videoframe.set_video_transform(*args, **kwargs)
+
+    def wait_for_video_output(self) -> bool:
+        """Return True when the video canvas is ready to display media."""
         if hasattr(self.videoframe, "wait_until_ready"):
             return bool(self.videoframe.wait_until_ready())
         return True
 
-    def release_video_output(self) -> None:
-        """
-        Free OpenGL render resources used for displaying the video.
-        """
-        if hasattr(self.videoframe, "release_render_context"):
+    def release(self) -> None:
+        """Release video canvas resources and detach the player cleanly."""
+        if hasattr(self.videoframe, "release"):
+            self.videoframe.release()
+        elif hasattr(self.videoframe, "release_render_context"):
             self.videoframe.release_render_context()
-            # Application shutdown must not terminate a player already closed with its observation.
             self.videoframe.player = None
 
+    release_video_output = release
+
+    def closeEvent(self, event) -> None:
+        if self.parent() is None:
+            if hasattr(self.player, "terminate"):
+                self.player.terminate()
+            self.release()
+        super().closeEvent(event)
+
     def volume_slider_moved(self):
-        """
-        emit signal when volume slider moved
-        """
         self.volume_slider_moved_signal.emit(self.id_, self.volume_slider.value())
 
     def mute_action_triggered(self):
-        """
-        emit signal when mute action is triggered
-        """
         theme_mode = gui_utilities.theme_mode()
         if self.player.mute:
             self.mute_action.setIcon(QIcon(f":/volume_xmark_{theme_mode}"))
@@ -234,14 +187,8 @@ class DW_player(QDockWidget):
         self.mute_action_triggered_signal.emit(self.id_)
 
     def keyPressEvent(self, event):
-        """
-        emit signal when key pressed on dock widget
-        """
         self.key_pressed_signal.emit(event)
 
-    def resizeEvent(self, _):
-        """
-        emits signal when dockwidget resized
-        """
-
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
         self.resize_signal.emit(self.id_)

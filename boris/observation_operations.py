@@ -23,7 +23,6 @@ This file is part of BORIS.
 import contextlib
 import datetime as dt
 import functools
-import html
 import logging
 import os
 import subprocess
@@ -133,44 +132,43 @@ def _disconnect_media_signals(self) -> None:
 
 
 def _create_and_register_player(self, player_idx: int):
-    """Create a player dock widget and register its mpv observers and mouse/wheel bindings."""
+    """Create a player dock widget and register its property observers and mouse/wheel bindings."""
     from . import player_dock_widget
 
     dw = player_dock_widget.DW_player(player_idx, self)
-    if not self.MPV_IPC_MODE:
-        if player_idx == 0:
+    if player_idx == 0:
 
-            @dw.player.property_observer("time-pos")
-            def _time_observer(_name, value):
-                if value is not None:
-                    self.time_observer_signal.emit(value)
+        @dw.player.property_observer("time-pos")
+        def _time_observer(_name, value):
+            if value is not None:
+                self.time_observer_signal.emit(value)
 
-            @dw.player.property_observer("eof-reached")
-            def _eof_reached(_name, value):
-                if value is not None:
-                    self.mpv_eof_reached_signal.emit(value)
+        @dw.player.property_observer("eof-reached")
+        def _eof_reached(_name, value):
+            if value is not None:
+                self.mpv_eof_reached_signal.emit(value)
 
-            @dw.player.property_observer("core-idle")
-            def _core_idle(_name, value):
-                if value and getattr(dw.player, "eof_reached", False):
-                    self.mpv_eof_reached_signal.emit(True)
-        else:
-            for prop_name in ("playlist-pos", "time-pos"):
+        @dw.player.property_observer("core-idle")
+        def _core_idle(_name, value):
+            if value and getattr(dw.player, "eof_reached", False):
+                self.mpv_eof_reached_signal.emit(True)
+    else:
+        for prop_name in ("playlist-pos", "time-pos"):
 
-                @dw.player.property_observer(prop_name)
-                def _secondary_seek_ready(_name, value, idx=player_idx):
-                    if value is not None and (
-                        idx in getattr(self, "_pending_playlist_seek", ()) or getattr(self, "geometric_measurements_mode", False)
-                    ):
-                        sig = getattr(self, "secondary_playlist_seek_signal", None)
-                        if sig is not None:
-                            sig.emit(idx)
+            @dw.player.property_observer(prop_name)
+            def _secondary_seek_ready(_name, value, idx=player_idx):
+                if value is not None and (
+                    idx in getattr(self, "_pending_playlist_seek", ()) or getattr(self, "geometric_measurements_mode", False)
+                ):
+                    sig = getattr(self, "secondary_playlist_seek_signal", None)
+                    if sig is not None:
+                        sig.emit(idx)
 
-        for key in _PLAYER_KEY_BINDINGS:
+    for key in _PLAYER_KEY_BINDINGS:
 
-            @dw.player.on_key_press(key)
-            def _on_key(idx=player_idx, cmd=key):
-                self.video_click_signal.emit(idx, cmd)
+        @dw.player.on_key_press(key)
+        def _on_key(idx=player_idx, cmd=key):
+            self.video_click_signal.emit(idx, cmd)
 
     return dw
 
@@ -178,10 +176,8 @@ def _create_and_register_player(self, player_idx: int):
 def _cleanup_media_docks(self) -> None:
     """Shut down and detach all created media player docks."""
     _disconnect_media_signals(self)
-    if getattr(self, "MPV_IPC_MODE", False) and getattr(self, "main_window_activation_timer", None) is not None:
-        self.main_window_activation_timer.stop()
     for idx, dock in enumerate(self.dw_player):
-        _shutdown_mpv_player(dock.player, idx + 1, bool(getattr(self, "MPV_IPC_MODE", False)), getattr(dock, "release_video_output", None))
+        _shutdown_mpv_player(dock.player, idx + 1, release_video_output=getattr(dock, "release_video_output", None))
         if hasattr(dock, "setObjectName"):
             dock.setObjectName("")
         self.removeDockWidget(dock)
@@ -189,30 +185,12 @@ def _cleanup_media_docks(self) -> None:
     self.dw_player = []
 
 
-def _shutdown_mpv_player(player, player_number: int, ipc_mode: bool, release_video_output=None) -> None:
-    """Stop playback, release the render context, and terminate the player.
-
-    Function written by Codex - ChatGPT 6.
-    """
+def _shutdown_mpv_player(player, player_number: int, release_video_output=None) -> None:
+    """Stop playback, release the video output, and terminate the player."""
     try:
         player.stop()
     except Exception as exc:
-        logger.warning(f"Error stopping MPV player #{player_number}: {exc}")
-
-    if ipc_mode:
-        process = getattr(player, "process", None)
-        if process is None:
-            return
-
-        try:
-            process.terminate()
-            try:
-                process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                process.kill()
-        except Exception as exc:
-            logger.warning(f"Error stopping MPV process #{player_number}: {exc}")
-        return
+        logger.warning(f"Error stopping media player #{player_number}: {exc}")
 
     if hasattr(player, "_log_handler"):
         player._log_handler = None
@@ -227,7 +205,7 @@ def _shutdown_mpv_player(player, player_number: int, ipc_mode: bool, release_vid
     try:
         terminate()
     except Exception as exc:
-        logger.warning(f"Error terminating MPV player #{player_number}: {exc}")
+        logger.warning(f"Error terminating media player #{player_number}: {exc}")
 
 
 def check_unpaired_before_close_observation(self) -> bool:
@@ -281,34 +259,16 @@ def close_observation(self, *, check_unpaired: bool = True) -> bool:
         logger.info("Stop plot timer")
         self.plot_timer.stop()
 
-        if self.MPV_IPC_MODE:
-            self.main_window_activation_timer.stop()
-
         observation_files = self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE]
         for i, player_dock in enumerate(self.dw_player):
             player_number = str(i + 1)
             if observation_files.get(player_number, None):
                 logging.info(f"Stop player #{player_number}")
-
-                if self.MPV_IPC_MODE:
-                    player_dock.player.stop()
-                    try:
-                        if hasattr(player_dock.player, "close"):
-                            player_dock.player.close()
-                        player_dock.player.process.terminate()
-                        try:
-                            player_dock.player.process.wait(timeout=3)  # wait up to 3s
-                        except subprocess.TimeoutExpired:
-                            player_dock.player.process.kill()  # force if still alive
-                    except Exception as e:
-                        logging.warning(f"Error stopping MPV process #{i}: {e}")
-                else:
-                    _shutdown_mpv_player(
-                        player_dock.player,
-                        i + 1,
-                        self.MPV_IPC_MODE,
-                        release_video_output=getattr(player_dock, "release_video_output", None),
-                    )
+                _shutdown_mpv_player(
+                    player_dock.player,
+                    i + 1,
+                    release_video_output=getattr(player_dock, "release_video_output", None),
+                )
 
         self.verticalLayout_9.removeWidget(self.video_slider)
 
@@ -1670,12 +1630,6 @@ def initialize_new_media_observation(self) -> bool:
         # for receiving mouse event from frame viewer
         dw.frame_viewer.mouse_pressed_signal.connect(self.frame_image_clicked)
 
-        # On Windows the --wid embedded MPV child window does not forward mouse
-        # button events through MPV, so receive the click from its Qt parent.
-        # VideoRenderWidget already forwards clicks to mpv keypresses directly.
-        if sys.platform.startswith("win") and not self.MPV_IPC_MODE and not getattr(dw.videoframe, "_forwards_mouse_to_mpv", False):
-            dw.videoframe.left_clicked_signal.connect(lambda player_id: self.video_click_signal.emit(player_id, "MBTN_LEFT"))
-
         # for receiving key event from dock widget
         dw.key_pressed_signal.connect(self.signal_from_widget)
 
@@ -1695,34 +1649,6 @@ def initialize_new_media_observation(self) -> bool:
         # add fps list
         dw.fps = {}
 
-        if self.MPV_IPC_MODE:
-            # wait for the mpv IPC server (stop if mpv exited or did not start in 10 s)
-            start_time = time.monotonic()
-            while not util.test_mpv_ipc(f"{cfg.MPV_SOCKET}{i}"):
-                if dw.player.process.poll() is not None or time.monotonic() - start_time > 10:
-                    logger.critical(f"The mpv process #{i + 1} did not start")
-                    QMessageBox.critical(
-                        self,
-                        cfg.programName,
-                        (
-                            "The mpv player could not be started.<br><br>"
-                            f"<pre>{html.escape(dw.player.log_tail())}</pre>"
-                            f"mpv messages: {dw.player.log_path}"
-                        ),
-                        QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
-                        QMessageBox.StandardButton.NoButton,
-                    )
-                    return False
-                time.sleep(0.05)
-            logger.debug("MPV IPC started")
-
-            # start timer for activating the main window
-            self.main_window_activation_timer = QTimer()
-            self.main_window_activation_timer.setInterval(500)
-            self.main_window_activation_timer.timeout.connect(self.activate_main_window)
-            self.main_window_activation_timer.start()
-
-        # OpenGL video widget must initialize its render context before loading media files
         if not dw.wait_for_video_output():
             logger.critical(f"Video output for player #{i + 1} was not ready before loading media")
             _cleanup_media_docks(self)
@@ -1764,8 +1690,7 @@ def initialize_new_media_observation(self) -> bool:
         # media duration cumuled in seconds
         self.dw_player[i].cumul_media_durations_sec = [round(dec(x / 1000), 3) for x in self.dw_player[i].cumul_media_durations]
 
-        if not self.MPV_IPC_MODE:
-            _apply_player_hwdec(self, dw.player, i)
+        _apply_player_hwdec(self, dw.player, i)
 
         self.dw_player[i].player.playlist_pos = 0
         self.dw_player[i].player.wait_until_playing()
@@ -1804,17 +1729,9 @@ def initialize_new_media_observation(self) -> bool:
 
     _disconnect_media_signals(self)
 
-    if self.MPV_IPC_MODE:
-        # activate timer
-        self.ipc_mpv_timer = QTimer()
-        self.ipc_mpv_timer.setInterval(500)
-        self.ipc_mpv_timer.timeout.connect(self.mpv_timer_out)
-
-    else:
-        self.ipc_mpv_timer = None
-        self.time_observer_signal.connect(self.mpv_timer_out)
-        if hasattr(self, "secondary_playlist_seek_signal"):
-            self.secondary_playlist_seek_signal.connect(self._apply_pending_playlist_seek)
+    self.time_observer_signal.connect(self.mpv_timer_out)
+    if hasattr(self, "secondary_playlist_seek_signal"):
+        self.secondary_playlist_seek_signal.connect(self._apply_pending_playlist_seek)
 
     self.mpv_eof_reached_signal.connect(self.mpv_eof_reached)
     self.video_click_signal.connect(self.player_clicked)
@@ -2024,9 +1941,8 @@ def initialize_new_media_observation(self) -> bool:
 
     # initial synchro
     start_time = self.pj[cfg.OBSERVATIONS][self.observationId].get(cfg.OBSERVATION_TIME_INTERVAL, [0, 0])[0]
-    if not self.MPV_IPC_MODE:
-        for n_player in range(1, len(self.dw_player)):
-            self.sync_time(n_player, start_time)
+    for n_player in range(1, len(self.dw_player)):
+        self.sync_time(n_player, start_time)
 
     self.mpv_timer_out(value=None, force=True)
 

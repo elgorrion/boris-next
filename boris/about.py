@@ -37,16 +37,11 @@ def actionAbout_activated(self):
     About dialog
     """
 
-    programs_versions: list[str] = ["MPV media player"]
-
-    mpv_lib_version, mpv_lib_file_path, mpv_api_version = util.mpv_lib_version()
-    programs_versions.append(
-        (
-            f"Library version: {mpv_lib_version} file: {mpv_lib_file_path}\n"
-            f"MPV API version: {mpv_api_version}\n"
-            f"python-mpv version: {util.python_mpv_script_version()}"
-        )
-    )
+    backend_name, qt_media_backend, backend_versions = util.mpv_lib_version()
+    programs_versions: list[str] = [
+        backend_name,
+        f"Backend: {qt_media_backend}\nRuntime: {backend_versions}",
+    ]
 
     # ffmpeg
     if self.ffmpeg_bin == "ffmpeg" and sys.platform.startswith("linux"):

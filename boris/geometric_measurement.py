@@ -50,7 +50,7 @@ from PySide6.QtWidgets import (
 from . import config as cfg
 from . import dialog, menu_options
 from . import utilities as util
-from .video_render_widget import paint_geometric_vectors, widget_to_video_px
+from .qt_media_player import paint_geometric_vectors, widget_to_video_px
 
 logger = logging.getLogger(__name__)
 

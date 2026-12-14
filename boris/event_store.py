@@ -130,6 +130,7 @@ class EventStore:
 
     __slots__ = (
         "__weakref__",
+        "_before_listeners",
         "_dirty",
         "_events",
         "_has_image_index",
@@ -160,6 +161,7 @@ class EventStore:
         self._is_images = obs_type in _IMAGES_TYPES
         self._pos_col = _IMAGE_IDX_COL if self._is_images else _TIME_COL
         self._listeners: list[EventListener] = []
+        self._before_listeners: list[Callable[[str, tuple[int, ...]], None]] = []
         self._revision = 0
         self._dirty = True
         self._sig: tuple[Any, ...] | None = None
@@ -203,6 +205,7 @@ class EventStore:
         self._registered_id = None
         self._weak_self = None
         self._listeners.clear()
+        self._before_listeners.clear()
 
     @classmethod
     def for_observation(cls, pj: dict[str, Any], obs_id: str) -> EventStore:
@@ -243,6 +246,18 @@ class EventStore:
         if listener in self._listeners:
             self._listeners.remove(listener)
 
+    def add_before_listener(self, listener: Callable[[str, tuple[int, ...]], None]) -> None:
+        if listener not in self._before_listeners:
+            self._before_listeners.append(listener)
+
+    def remove_before_listener(self, listener: Callable[[str, tuple[int, ...]], None]) -> None:
+        if listener in self._before_listeners:
+            self._before_listeners.remove(listener)
+
+    def _notify_before(self, op: str, indices: tuple[int, ...] = ()) -> None:
+        for listener in tuple(self._before_listeners):
+            listener(op, indices)
+
     def _finish_mutation(self, change: EventChange) -> None:
         self._revision += 1
         self._sig = self._snapshot_sig()
@@ -257,6 +272,43 @@ class EventStore:
     def _ensure_fresh(self) -> None:
         if self._dirty or self._snapshot_sig() != self._sig:
             self.rebuild_indices()
+
+    def has_external_mutation(self) -> bool:
+        """Return True when the underlying events list changed outside EventStore."""
+        return self._dirty or self._snapshot_sig() != self._sig
+
+    def state_occurrence_parity(self, row_idx: int) -> int | None:
+        """Return 0 (START) or 1 (STOP) parity for row_idx in O(log K), or None if unindexed/unsorted."""
+        self._ensure_fresh()
+        if not (self._index_valid and self._state_sorted) or row_idx < 0 or row_idx >= len(self._events):
+            return None
+        row = self._events[row_idx]
+        subj, code, mod = row[_SUBJECT_COL], row[_CODE_COL], row[_MODIFIER_COL]
+        ts = self._subj_code_mod_times.get(subj, {}).get(code, {}).get(mod)
+        if not ts:
+            return None
+        key_val = self._state_keys[row_idx]
+        before = bisect_left(ts, key_val)
+        lo = bisect_left(self._state_keys, key_val)
+        if lo < row_idx:
+            events = self._events
+            for i in range(lo, row_idx):
+                r = events[i]
+                if r[_SUBJECT_COL] == subj and r[_CODE_COL] == code and r[_MODIFIER_COL] == mod:
+                    before += 1
+        return before & 1
+
+    def last_state_row_index(self, subject: str, code: str, modifier: str) -> int:
+        """Return an upper-bound row index for the last occurrence of (subject, code, modifier), or -1 if none."""
+        self._ensure_fresh()
+        if not self._events:
+            return -1
+        if not (self._index_valid and self._state_sorted):
+            return len(self._events) - 1
+        ts = self._subj_code_mod_times.get(subject, {}).get(code, {}).get(modifier)
+        if not ts:
+            return -1
+        return bisect_right(self._state_keys, ts[-1]) - 1
 
     def rebuild_indices(self) -> None:
         """Rebuild all compact search and state-transition indices from self._events."""
@@ -478,6 +530,7 @@ class EventStore:
         if keep_sorted:
             idx = self._find_sorted_insert_idx(row)
             if idx is None:
+                self._notify_before("begin_reset")
                 self._events.append(row)
                 self._sort_in_place(by_image_index=self._is_images)
                 self.rebuild_indices()
@@ -490,6 +543,7 @@ class EventStore:
             n = len(self._events)
             idx = max(0, n + index) if index < 0 else min(index, n)
 
+        self._notify_before("begin_insert", (idx, idx))
         self._events.insert(idx, row)
         self._incremental_insert(idx, row)
         self._finish_mutation(EventChange("insert", (idx,), (), (row,)))
@@ -506,6 +560,8 @@ class EventStore:
         self._ensure_fresh()
         if not keep_sorted:
             start = len(self._events)
+            end = start + len(rows_list) - 1
+            self._notify_before("begin_insert", (start, end))
             self._events.extend(rows_list)
             indices = list(range(start, start + len(rows_list)))
             if not self._dirty and self._index_valid and len(rows_list) <= 32:
@@ -516,6 +572,7 @@ class EventStore:
             self._finish_mutation(EventChange("insert", tuple(indices), (), tuple(rows_list)))
             return indices
 
+        self._notify_before("begin_reset")
         orderable_rows = (
             all(isinstance(r, list) and len(r) > _IMAGE_IDX_COL and _is_orderable_number(r[_IMAGE_IDX_COL]) for r in rows_list)
             if self._is_images
@@ -568,18 +625,45 @@ class EventStore:
 
         if keep_sorted:
             if self._index_valid and self._pos_sorted:
-                self._events.pop(index)
-                self._incremental_remove(index, old_row)
-                new_idx = self._find_sorted_insert_idx(row)
-                if new_idx is None:
-                    self._events.insert(index, row)
+                target = self._find_sorted_insert_idx(row)
+                if target is None:
+                    self._notify_before("begin_reset")
+                    self._events[index] = row
                     self._sort_in_place(by_image_index=self._is_images)
                     self.rebuild_indices()
                     new_idx = next((i for i, r in enumerate(self._events) if r is row), index)
                 else:
-                    self._events.insert(new_idx, row)
-                    self._incremental_insert(new_idx, row)
+                    new_idx = target - 1 if target > index else target
+                    if new_idx == index:
+                        self._events[index] = row
+                        same_indexed = (
+                            isinstance(old_row, list)
+                            and isinstance(row, list)
+                            and len(old_row) >= 4
+                            and len(row) >= 4
+                            and old_row[:4] == row[:4]
+                            and (
+                                not self._is_images
+                                or (
+                                    len(old_row) > _IMAGE_IDX_COL
+                                    and len(row) > _IMAGE_IDX_COL
+                                    and old_row[_IMAGE_IDX_COL] == row[_IMAGE_IDX_COL]
+                                )
+                            )
+                        )
+                        if not same_indexed:
+                            self._incremental_remove(index, old_row)
+                            self._incremental_insert(index, row)
+                    else:
+                        self._notify_before("begin_remove", (index, index))
+                        self._events.pop(index)
+                        self._incremental_remove(index, old_row)
+                        self._notify_before("end_remove")
+                        self._notify_before("begin_insert", (new_idx, new_idx))
+                        self._events.insert(new_idx, row)
+                        self._incremental_insert(new_idx, row)
             else:
+                self._notify_before("begin_reset")
                 self._events[index] = row
                 self._sort_in_place(by_image_index=self._is_images)
                 self.rebuild_indices()
@@ -629,6 +713,15 @@ class EventStore:
         self._ensure_fresh()
         idx_list = sorted(normalized)
         removed = [(idx, self._events[idx]) for idx in idx_list]
+        is_small_contiguous = (
+            len(idx_list) <= 64
+            and len(idx_list) < n
+            and (idx_list[-1] - idx_list[0] + 1 == len(idx_list))
+        )
+        if is_small_contiguous:
+            self._notify_before("begin_remove", (idx_list[0], idx_list[-1]))
+        else:
+            self._notify_before("begin_reset")
 
         if not self._dirty and self._index_valid and len(idx_list) <= 8:
             for idx in reversed(idx_list):
@@ -642,6 +735,7 @@ class EventStore:
 
     def replace_all(self, rows: Sequence[list[Any]], *, sort: bool = False) -> None:
         """Replace all events in-place while preserving list identity in pj[OBSERVATIONS][obs_id][EVENTS]."""
+        self._notify_before("begin_reset")
         self._events[:] = list(rows)
         if sort:
             self._sort_in_place(by_image_index=False)
@@ -650,6 +744,7 @@ class EventStore:
 
     def sort(self, *, by_image_index: bool = False) -> None:
         """Sort events in-place (x[:3] for MEDIA/LIVE; untouched for IMAGES unless by_image_index=True)."""
+        self._notify_before("begin_reset")
         self._sort_in_place(by_image_index=by_image_index)
         self.rebuild_indices()
         self._finish_mutation(EventChange("sort", (), (), ()))

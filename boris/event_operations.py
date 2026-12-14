@@ -362,9 +362,11 @@ def delete_selected_events(self):
         # fill the undo list
         fill_events_undo_list(self, "Undo 'Delete selected events'")
 
-        rows_to_delete: list = []
-        for row in set([item.row() for item in self.tv_events.selectedIndexes()]):
-            rows_to_delete.append(self.tv_idx2events_idx[row])
+        rows_to_delete = (
+            self.selected_event_indices()
+            if hasattr(self, "selected_event_indices")
+            else [self.tv_idx2events_idx[row] for row in {item.row() for item in self.tv_events.selectedIndexes()}]
+        )
 
         event_store.for_window(self).delete_indices(rows_to_delete)
 
@@ -777,8 +779,10 @@ def edit_event(self):
                         r = write_event.write_event(self, event, new_time)
 
                         # scroll tv events
-                        index = self.tv_events.model().index(pj_event_idx, 0)
-                        self.tv_events.scrollTo(index, QAbstractItemView.ScrollHint.EnsureVisible)
+                        tv_row = self.map_event_idx_to_tv_row(pj_event_idx) if hasattr(self, "map_event_idx_to_tv_row") else pj_event_idx
+                        if tv_row >= 0 and self.tv_events.model() is not None:
+                            index = self.tv_events.model().index(tv_row, 0)
+                            self.tv_events.scrollTo(index, QAbstractItemView.ScrollHint.EnsureVisible)
 
                         if r == 1:  # same event already present
                             continue

@@ -39,7 +39,7 @@ from decimal import ROUND_DOWN
 from decimal import Decimal as dec
 from pathlib import Path
 
-from PySide6.QtCore import QAbstractTableModel, QDateTime, QElapsedTimer, QEvent, QPoint, QSettings, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QDateTime, QElapsedTimer, QEvent, QPoint, QSettings, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QCursor, QDesktopServices, QFont, QIcon, QKeyEvent, QKeySequence, QPainter, QPixmap, QPolygon
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -66,6 +66,7 @@ from . import (
     dialog,
     event_store as event_store_mod,
     events_cursor,
+    events_table_model,
     gui_utilities,
     media_backend,
     menu_options,
@@ -182,45 +183,7 @@ def bootstrap(argv=None):
     return options, args
 
 
-class TableModel(QAbstractTableModel):
-    """
-    class for populating table view with events
-    """
-
-    def __init__(self, data, header: list, time_format: str, observation_type: str, parent=None):
-        super(TableModel, self).__init__(parent)
-        self._data = data
-        self.header = header
-        self.time_format = time_format
-        self.observation_type = observation_type
-
-    def headerData(self, section: int, orientation: Qt.Orientation, role: int):
-        if role == Qt.ItemDataRole.DisplayRole:
-            if orientation == Qt.Orientation.Horizontal:
-                return self.header[section]
-            else:
-                return str(section + 1)
-
-    def rowCount(self, parent=None):
-        return len(self._data)
-
-    def columnCount(self, parent=None):
-        return len(self._data[0]) if self.rowCount() else 0
-
-    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
-        if role == Qt.ItemDataRole.DisplayRole:
-            row = index.row()
-            if 0 <= row < self.rowCount():
-                column = index.column()
-
-                if cfg.TW_EVENTS_FIELDS[self.observation_type][column] == "type":
-                    return self._data[row][-1]
-                else:
-                    event_idx = cfg.PJ_OBS_FIELDS[self.observation_type][cfg.TW_EVENTS_FIELDS[self.observation_type][column]]
-                    if column == 0:  # time
-                        return util.convertTime(self.time_format, self._data[row][event_idx])
-                    elif column < self.columnCount():
-                        return self._data[row][event_idx]
+TableModel = events_table_model.EventsTableModel
 
 
 class MainWindow(QMainWindow, Ui_MainWindow):
@@ -2264,78 +2227,95 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
         column_visibility.show_columns_menu(self.tv_events, column_visibility.EVENTS, QCursor.pos())
 
-    def populate_tv_events(self, obs_id: str, header: list, time_format: str, behaviors_filter=tuple, subjects_filter=tuple) -> None:
+    def _events_proxy(self) -> events_table_model.EventsFilterProxyModel | None:
+        model = self.tv_events.model() if hasattr(self, "tv_events") else None
+        return model if isinstance(model, events_table_model.EventsFilterProxyModel) else None
+
+    def _events_source_model(self) -> events_table_model.EventsTableModel | None:
+        proxy = self._events_proxy()
+        source = proxy.sourceModel() if proxy is not None else None
+        return source if isinstance(source, events_table_model.EventsTableModel) else None
+
+    def map_tv_row_to_event_idx(self, tv_row: int) -> int:
+        """Map a visible tv_events proxy row to its authoritative EventStore source row index."""
+        proxy = self._events_proxy()
+        if proxy is not None:
+            return proxy.map_proxy_to_source(tv_row)
+        return self.tv_idx2events_idx[tv_row] if 0 <= tv_row < len(self.tv_idx2events_idx) else -1
+
+    def map_event_idx_to_tv_row(self, event_idx: int) -> int:
+        """Map an authoritative EventStore source row index to its visible tv_events proxy row (-1 if filtered out)."""
+        proxy = self._events_proxy()
+        if proxy is not None:
+            return proxy.map_source_to_proxy(event_idx)
+        try:
+            return self.tv_idx2events_idx.index(event_idx)
+        except ValueError:
+            return -1
+
+    def selected_event_indices(self) -> list[int]:
+        """Return sorted unique authoritative EventStore row indices for the current tv_events selection."""
+        tv_rows = {item.row() for item in self.tv_events.selectedIndexes()}
+        proxy = self._events_proxy()
+        if proxy is not None:
+            return sorted(src for row in tv_rows if (src := proxy.map_proxy_to_source(row)) >= 0)
+        return sorted(self.tv_idx2events_idx[row] for row in tv_rows)
+
+    def populate_tv_events(self, obs_id: str, header: list, time_format: str, behaviors_filter=(), subjects_filter=()) -> None:
         """
-        populate table view with events
+        populate table view with events using one persistent incremental model and filter proxy
         """
+        if hasattr(self, "get_event_store"):
+            store = self.get_event_store(obs_id)
+        else:
+            obs = self.pj[cfg.OBSERVATIONS][obs_id]
+            obs_type = obs.get(cfg.TYPE, getattr(self, "playerType", cfg.LIVE))
+            store = event_store_mod.lookup_store(obs[cfg.EVENTS])
+            if store is None or store.obs_type != obs_type:
+                store = event_store_mod.EventStore(obs[cfg.EVENTS], obs_type)
 
-        model = self.tv_events.model()
-        widths = []
-        if model is not None:
-            # memory of header width
-            # header = self.tv_events.horizontalHeader()
-            widths = [self.tv_events.columnWidth(i) for i in range(self.tv_events.model().columnCount())]
+        proxy = self.tv_events.model()
+        created_model = False
+        if isinstance(proxy, events_table_model.EventsFilterProxyModel) and isinstance(
+            proxy.sourceModel(), events_table_model.EventsTableModel
+        ):
+            source_model = proxy.sourceModel()
+        else:
+            created_model = True
+            if proxy is not None:
+                self.tv_events.setModel(None)
+                proxy.deleteLater()
+            proxy = events_table_model.EventsFilterProxyModel(self.tv_events)
+            source_model = events_table_model.EventsTableModel(proxy)
+            proxy.setSourceModel(source_model)
+            self.tv_events.setSortingEnabled(False)
+            self.tv_events.setModel(proxy)
+            self.tv_events.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
 
-            self.tv_events.setModel(None)
-            model.deleteLater()
-
-        # add behavior type (POINT, START, STOP)
-        mem_behav: dict = {}
-        state_events_codes = set(util.state_behavior_codes(self.pj[cfg.ETHOGRAM]))
-        events = self.pj[cfg.OBSERVATIONS][obs_id][cfg.EVENTS]
-        fields = cfg.PJ_OBS_FIELDS[self.playerType]
-        code_idx = fields[cfg.BEHAVIOR_CODE]
-        subject_idx = fields[cfg.SUBJECT]
-        modifier_idx = fields[cfg.MODIFIER]
-
-        state = [""] * len(events)
-
-        for idx, row in enumerate(events):
-            code = row[code_idx]
-
-            # check if code is state
-            if code in state_events_codes:
-                key = (row[subject_idx], code, row[modifier_idx])
-                was_active = mem_behav.get(key, False)
-                state[idx] = cfg.STOP if was_active else cfg.START
-                mem_behav[key] = not was_active
-
-        self.event_state: list = []
-        self.tv_idx2events_idx: list = []
-        for idx, row in enumerate(self.pj[cfg.OBSERVATIONS][obs_id][cfg.EVENTS]):
-            # filter
-            if subjects_filter and row[cfg.PJ_OBS_FIELDS[self.playerType][cfg.SUBJECT]] not in subjects_filter:
-                continue
-            if behaviors_filter and row[cfg.PJ_OBS_FIELDS[self.playerType][cfg.BEHAVIOR_CODE]] not in behaviors_filter:
-                continue
-
-            if self.playerType in (cfg.MEDIA, cfg.VIEWER_MEDIA) and len(row) == 5:
-                # add frame index if not present
-                self.event_state.append(row[:] + [dec("NaN")] + [state[idx]])
-            else:
-                self.event_state.append(row[:] + [state[idx]])
-            self.tv_idx2events_idx.append(idx)
-
-        self.tv_events.setSortingEnabled(False)
-        model = TableModel(
-            self.event_state,
-            header,
-            time_format,
-            self.playerType,
-            self.tv_events,
+        prev_cols = source_model.columnCount()
+        reset_occurred = source_model.bind(
+            store,
+            header=header,
+            time_format=time_format,
+            observation_type=self.playerType,
+            state_codes=util.state_behavior_codes(self.pj[cfg.ETHOGRAM]),
         )
-        self.tv_events.setModel(model)
 
-        # column width
-        self.tv_events.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        if widths:
-            for i, width in enumerate(widths):
-                self.tv_events.setColumnWidth(i, width)
+        beh_filter = () if behaviors_filter is tuple or not behaviors_filter else behaviors_filter
+        subj_filter = () if subjects_filter is tuple or not subjects_filter else subjects_filter
+        proxy.set_filters(subjects=subj_filter, behaviors=beh_filter)
 
-        # self.tv_events.horizontalHeader().setSectionsMovable(True)
+        if not isinstance(getattr(self, "tv_idx2events_idx", None), events_table_model.ProxyIndexMap) or (
+            self.tv_idx2events_idx._proxy() is not proxy
+        ):
+            self.tv_idx2events_idx = events_table_model.ProxyIndexMap(proxy)
+        if not isinstance(getattr(self, "event_state", None), events_table_model.EventStateView) or (
+            self.event_state._proxy_ref() is not proxy
+        ):
+            self.event_state = events_table_model.EventStateView(source_model, proxy)
 
-        # the hidden columns are reset by the new model
-        column_visibility.apply_hidden_columns(self.tv_events, column_visibility.EVENTS)
+        if created_model or (reset_occurred and source_model.columnCount() != prev_cols):
+            column_visibility.apply_hidden_columns(self.tv_events, column_visibility.EVENTS)
 
     def get_event_store(self, obs_id: str | None = None) -> event_store_mod.EventStore:
         """Return the authoritative EventStore for obs_id, rebinding if observation or events list changed."""
@@ -2351,7 +2331,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         ):
             return self.event_store
         if target_obs_id == self.observationId:
-            self.detach_event_store()
+            if self.event_store is not None:
+                self.event_store.detach()
             store = event_store_mod.EventStore(events, obs_type)
             self.event_store = store
             self._event_store_obs_id = target_obs_id
@@ -2360,10 +2341,15 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
     def detach_event_store(self) -> None:
         """Detach and release the active observation EventStore."""
+        source_model = self._events_source_model()
+        if source_model is not None:
+            source_model.detach()
         if self.event_store is not None:
             self.event_store.detach()
             self.event_store = None
             self._event_store_obs_id = ""
+        self.event_state = []
+        self.tv_idx2events_idx = []
 
     def load_tw_events(self, obs_id) -> None:
         """
@@ -4096,7 +4082,14 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         self.events_current_row = row
         at_end = row == len(store.events)
-        delegate_row = len(self.tv_idx2events_idx) if at_end else self.events_current_row
+        proxy = self._events_proxy()
+        visible_count = len(self.tv_idx2events_idx)
+        if at_end:
+            delegate_row = visible_count
+        elif proxy is not None and proxy.is_filtered:
+            delegate_row = proxy.nearest_proxy_row_for_source(row)
+        else:
+            delegate_row = row
 
         delegate = self.tv_events.itemDelegate()
         if isinstance(delegate, events_cursor.StyledItemDelegateTriangle):
@@ -4106,12 +4099,13 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         else:
             self.tv_events.setItemDelegate(events_cursor.StyledItemDelegateTriangle(delegate_row, self.tv_events))
 
-        if at_end:
+        if at_end or (visible_count > 0 and delegate_row >= visible_count):
             self.tv_events.scrollToBottom()
             return
 
-        index = self.tv_events.model().index(self.events_current_row, 0)
-        self.tv_events.scrollTo(index, QAbstractItemView.EnsureVisible)
+        if delegate_row >= 0 and self.tv_events.model() is not None:
+            index = self.tv_events.model().index(delegate_row, 0)
+            self.tv_events.scrollTo(index, QAbstractItemView.EnsureVisible)
 
     def show_current_states_in_subjects_table(self):
         """
@@ -5389,9 +5383,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                     ):
                         self.find_dialog.currentIdx = event_idx
 
-                        index = self.tv_events.model().index(event_idx, 0)
-                        self.tv_events.scrollTo(index, QAbstractItemView.EnsureVisible)
-                        self.tv_events.selectRow(event_idx)
+                        tv_row = self.map_event_idx_to_tv_row(event_idx)
+                        if tv_row >= 0:
+                            index = self.tv_events.model().index(tv_row, 0)
+                            self.tv_events.scrollTo(index, QAbstractItemView.EnsureVisible)
+                            self.tv_events.selectRow(tv_row)
                         return
 
         if msg != "FIND_FROM_BEGINING":
@@ -5514,9 +5510,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                         # self.twEvents.scrollToItem(self.twEvents.item(event_idx, 0))
                         # self.twEvents.selectRow(event_idx)
 
-                        index = self.tv_events.model().index(event_idx, 0)
-                        self.tv_events.scrollTo(index, QAbstractItemView.EnsureVisible)
-                        self.tv_events.selectRow(event_idx)
+                        tv_row = self.map_event_idx_to_tv_row(event_idx)
+                        if tv_row >= 0:
+                            index = self.tv_events.model().index(tv_row, 0)
+                            self.tv_events.scrollTo(index, QAbstractItemView.EnsureVisible)
+                            self.tv_events.selectRow(tv_row)
 
                         self.project_changed()
 

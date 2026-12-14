@@ -390,6 +390,8 @@ def test_f4_delayed_audio_offset_both_fallbacks_empty_path(qapp, tmp_path: Path,
     assert skew_info.has_audio and skew_info.sample_rate == 48000
     assert skew_info.start_time_s == pytest.approx(11.0, abs=0.05)
     assert skew_info.start_time_offset_s == pytest.approx(1.0, abs=0.05)
+    assert skew_info.duration_s == pytest.approx(9.0, abs=0.05)
+    assert skew_info.timeline_end_s == pytest.approx(10.0, abs=0.05)
 
     delay_info = audio_stream.probe_audio_stream(BUNDLED_FFMPEG, delay)
     assert delay_info.has_audio and delay_info.sample_rate == 48000
@@ -423,6 +425,12 @@ def test_f4_delayed_audio_offset_both_fallbacks_empty_path(qapp, tmp_path: Path,
                 _, _, max_tone = pyr.slice_window(5.1, 5.9)
                 assert (float(np.max(max_early)) < 100.0) if max_early.size else True
                 assert max_tone.size > 0 and float(np.max(max_tone)) > 2000.0
+                assert pyr.duration_s == pytest.approx(10.0, abs=0.1)
+                cached_skew = audio_stream.probe_audio_stream(BUNDLED_FFMPEG, skew)
+                assert cached_skew.start_time_s == pytest.approx(11.0, abs=0.05)
+                assert cached_skew.start_time_offset_s == pytest.approx(1.0, abs=0.05)
+                assert cached_skew.duration_s == pytest.approx(9.0, abs=0.05)
+                assert cached_skew.timeline_end_s == pytest.approx(10.0, abs=0.05)
             else:
                 assert pyr.duration_s == pytest.approx(4.0, abs=0.1)
 

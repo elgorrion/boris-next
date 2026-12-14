@@ -124,7 +124,9 @@ def _parse_probe(raw_json: bytes | str, stream_idx: int = 0, pkey: tuple[object,
     sr, fmt_start = int(_fnum(st.get("sample_rate"), 48000.0)) or 48000, _fnum(fmt.get("start_time"), 0.0)
     st_start = _fnum(st.get("start_time"), fmt_start)
     offset_s, st_dur, fmt_dur = st_start - fmt_start, _fnum(st.get("duration"), 0.0), _fnum(fmt.get("duration"), 0.0)
-    dur = st_dur if st_dur > 0.0 else max(0.0, fmt_dur - max(0.0, offset_s))
+    is_mkv = any(k in str(fmt.get("format_name", "")).lower() for k in ("matroska", "webm"))
+    base_dur = (fmt_dur - fmt_start) if (is_mkv and fmt_start > 0.0 and fmt_dur > fmt_start) else fmt_dur
+    dur = st_dur if st_dur > 0.0 else max(0.0, base_dur - max(0.0, offset_s))
     info = AudioStreamInfo(sr, max(0.0, dur), st_start, offset_s, max(1, int(_fnum(st.get("channels"), 1.0))), True)
     return _lru(_PROBE_CACHE, pkey, info, 64) if info.sample_rate > 0 else info
 
@@ -185,7 +187,9 @@ def _parse_ffmpeg_audio_probe(raw_stderr: bytes | str, stream_idx: int = 0, pkey
         offset_s = st_start - fmt_start
     else:
         st_start, offset_s = fmt_start, 0.0
-    dur = max(0.0, fmt_dur - max(0.0, offset_s))
+    is_mkv = "matroska" in input_text.lower() or "webm" in input_text.lower()
+    base_dur = (fmt_dur - fmt_start) if (is_mkv and fmt_start > 0.0 and fmt_dur > fmt_start) else fmt_dur
+    dur = max(0.0, base_dur - max(0.0, offset_s))
     info = AudioStreamInfo(sr or 48000, dur, st_start, offset_s, ch, True)
     return _lru(_PROBE_CACHE, pkey, info, 64) if info.sample_rate > 0 else info
 
@@ -444,12 +448,12 @@ def _iter_mp4_boxes(fh, end_pos: int):
         fh.seek(pos + size)
 
 
-def _probe_mp4_audio_offset(path: Path, stream_idx: int = 0) -> float:
+def _probe_mp4_audio_timing(path: Path, stream_idx: int = 0) -> tuple[float, float]:
     size = path.stat().st_size
     with path.open("rb") as fh:
         moov = next(((s, e) for bt, s, e in _iter_mp4_boxes(fh, size) if bt == b"moov"), None)
         if moov is None:
-            return 0.0
+            return 0.0, 0.0
         fh.seek(moov[0])
         mvhd_ts, tracks = 1000, []
         for bt, ds, de in _iter_mp4_boxes(fh, moov[1]):
@@ -485,7 +489,10 @@ def _probe_mp4_audio_offset(path: Path, stream_idx: int = 0) -> float:
                 if hdlr in (b"soun", b"vide"):
                     tracks.append((hdlr, delay_s))
     audio = [d for t, d in tracks if t == b"soun"]
-    return max(0.0, audio[stream_idx] - min(d for _, d in tracks)) if tracks and stream_idx < len(audio) else 0.0
+    if not tracks or stream_idx >= len(audio):
+        return 0.0, 0.0
+    abs_s = audio[stream_idx]
+    return abs_s, max(0.0, abs_s - min(d for _, d in tracks))
 
 
 def _read_ebml_vint(buf: bytes, pos: int, *, mask: bool = True) -> tuple[int, int, bool]:
@@ -502,11 +509,11 @@ def _read_ebml_vint(buf: bytes, pos: int, *, mask: bool = True) -> tuple[int, in
     return val, pos + length, mask and val == (1 << (7 * length)) - 1
 
 
-def _probe_mkv_audio_offset(path: Path, stream_idx: int = 0) -> float:
+def _probe_mkv_audio_timing(path: Path, stream_idx: int = 0) -> tuple[float, float]:
     with path.open("rb") as fh:
         data = fh.read(2_000_000)
     if not data.startswith(b"\x1a\x45\xdf\xa3"):
-        return 0.0
+        return 0.0, 0.0
     ts_scale, tracks, audio_order, first_pts, n = 1_000_000, {}, [], {}, len(data)
 
     def _record_block(bp: int, bend: int, ctc: int) -> None:
@@ -565,21 +572,22 @@ def _probe_mkv_audio_offset(path: Path, stream_idx: int = 0) -> float:
 
     _scan(0, n)
     if not first_pts or stream_idx >= len(audio_order) or audio_order[stream_idx] not in first_pts:
-        return 0.0
-    return max(0.0, first_pts[audio_order[stream_idx]] - min(first_pts.values()))
+        return 0.0, 0.0
+    abs_s = first_pts[audio_order[stream_idx]]
+    return abs_s, max(0.0, abs_s - min(first_pts.values()))
 
 
-def _probe_container_audio_offset(media_path: str | Path, stream_idx: int = 0) -> float:
-    """Read relative audio start-time offset directly from MP4/MOV or Matroska/WebM container headers."""
+def _probe_container_audio_timing(media_path: str | Path, stream_idx: int = 0) -> tuple[float, float]:
+    """Read (absolute_start_s, relative_offset_s) directly from MP4/MOV or Matroska/WebM container headers."""
     p = Path(media_path)
     with contextlib.suppress(OSError, struct.error, ValueError, IndexError):
         with p.open("rb") as fh:
             head = fh.read(12)
         if head.startswith(b"\x1a\x45\xdf\xa3"):
-            return _probe_mkv_audio_offset(p, stream_idx)
+            return _probe_mkv_audio_timing(p, stream_idx)
         if len(head) >= 8 and head[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip"):
-            return _probe_mp4_audio_offset(p, stream_idx)
-    return 0.0
+            return _probe_mp4_audio_timing(p, stream_idx)
+    return 0.0, 0.0
 
 
 class _QtAudioPeakDecoder(QObject):
@@ -682,7 +690,7 @@ class AudioPeakLoader(QObject):
         if int(stream_idx) != 0:
             self.failed.emit("Selecting non-default audio stream requires FFmpeg")
             return AudioStreamInfo(0, 0.0, has_audio=False)
-        self._qt_ctx = (media_str, cache_dir, int(stream_idx), bin_sizes, info, 1)
+        self._qt_ctx = (media_str, cache_dir, int(stream_idx), bin_sizes, info, 1, info.start_time_s if info is not None else 0.0)
         if info is not None and info.sample_rate > 0:
             self._builder = _PyramidBuilder(info.sample_rate, bin_sizes, int(info.duration_s * info.sample_rate) if info.duration_s > 0 else 0, info.start_time_offset_s, media_str)
         dec = self._qt_decoder = _QtAudioPeakDecoder(media_str, self)
@@ -695,17 +703,20 @@ class AudioPeakLoader(QObject):
     def _on_qt_chunk(self, sr: int, ch: int, pcm: bytes) -> None:
         if (dec := self._qt_decoder) is None or ((sender := self.sender()) is not None and sender is not dec) or self._qt_ctx is None:
             return
-        media_str, cache_dir, stream_idx, bin_sizes, info, _prev_ch = self._qt_ctx
-        self._qt_ctx = (media_str, cache_dir, stream_idx, bin_sizes, info, ch)
+        media_str, cache_dir, stream_idx, bin_sizes, info, _prev_ch, abs_start_s = self._qt_ctx
         if self._builder is None:
-            offset_s = info.start_time_offset_s if info is not None else _probe_container_audio_offset(media_str, stream_idx)
-            if offset_s == 0.0 and dec.first_start_s and dec.first_start_s > 0.0:
-                offset_s = dec.first_start_s
-            sinfo = AudioStreamInfo(sr, info.duration_s if info else 0.0, offset_s, offset_s, ch, True)
+            if info is not None:
+                abs_start_s, offset_s = info.start_time_s, info.start_time_offset_s
+            else:
+                abs_start_s, offset_s = _probe_container_audio_timing(media_str, stream_idx)
+                if offset_s == 0.0 and dec.first_start_s and dec.first_start_s > 0.0:
+                    abs_start_s = offset_s = dec.first_start_s
+            sinfo = AudioStreamInfo(sr, info.duration_s if info else 0.0, abs_start_s, offset_s, ch, True)
             self.metadata_ready.emit(sinfo)
             key = cache_key_for_media(media_str, stream_idx=stream_idx, channel_policy="mono", sample_rate=sr, bin_sizes=bin_sizes)
             self._cache_path = resolve_cache_dir(cache_dir) / f"peaks_{key}.bapk"
             self._builder = _PyramidBuilder(sr, bin_sizes, 0, sinfo.start_time_offset_s, media_str)
+        self._qt_ctx = (media_str, cache_dir, stream_idx, bin_sizes, info, ch, abs_start_s)
         self._builder.feed(pcm)
         self._emit_progress_if_due()
 
@@ -716,9 +727,9 @@ class AudioPeakLoader(QObject):
         self._qt_decoder, self._qt_ctx, self._builder = None, None, None
         self._release_qt(dec)
         if builder is not None and builder.total_samples > 0 and ctx is not None:
-            media_str, _cache_dir, stream_idx, _bin_sizes, _info, ch = ctx
+            media_str, _cache_dir, stream_idx, _bin_sizes, _info, ch, abs_start_s = ctx
             if (pkey := media_file_key(media_str, stream_idx)) is not None:
-                _lru(_PROBE_CACHE, pkey, AudioStreamInfo(builder.sample_rate, builder.total_samples / builder.sample_rate, builder.start_time_offset_s, builder.start_time_offset_s, ch, True), 64)
+                _lru(_PROBE_CACHE, pkey, AudioStreamInfo(builder.sample_rate, builder.total_samples / builder.sample_rate, abs_start_s, builder.start_time_offset_s, ch, True), 64)
         self._finalize_builder(builder, f"No audio decoded from {self.media_path}")
 
     def _on_qt_failed(self, msg: str) -> None:

@@ -4069,22 +4069,26 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         logger.info("Media end reached")
 
-        if self.pj[cfg.OBSERVATIONS][self.observationId].get(
-            cfg.CLOSE_BEHAVIORS_BETWEEN_VIDEOS, cfg.CLOSE_BEHAVIORS_BETWEEN_VIDEOS_DEFAULT_VALUE
+        if (
+            self.pj[cfg.OBSERVATIONS][self.observationId].get(
+                cfg.CLOSE_BEHAVIORS_BETWEEN_VIDEOS, cfg.CLOSE_BEHAVIORS_BETWEEN_VIDEOS_DEFAULT_VALUE
+            )
+            and player0.eof_reached
+            and player0.core_idle
+            and player0.playlist_pos == len(player0.playlist) - 1
         ):
-            if player0.eof_reached and player0.core_idle and player0.playlist_pos == len(player0.playlist) - 1:
-                logger.debug("End of playlist reached")
+            logger.debug("End of playlist reached")
 
-                self.pause_video()
+            self.pause_video()
 
-                self.lb_player_status.setText("End of playlist reached")
+            self.lb_player_status.setText("End of playlist reached")
 
-                min_ = self.dw_player[0].cumul_media_durations_sec[player0.playlist_pos]
-                time_to_stop = self.dw_player[0].cumul_media_durations_sec[-1]
-                if self._auto_stop_unpaired_states(
-                    min_, None, time_to_stop, "The playlist has finished. Some ongoing state events were stopped automatically"
-                ):
-                    self.update_visualizations()
+            min_ = self.dw_player[0].cumul_media_durations_sec[player0.playlist_pos]
+            time_to_stop = self.dw_player[0].cumul_media_durations_sec[-1]
+            if self._auto_stop_unpaired_states(
+                min_, None, time_to_stop, "The playlist has finished. Some ongoing state events were stopped automatically"
+            ):
+                self.update_visualizations()
 
     def load_behaviors_in_twEthogram(self, behaviors_to_show: list) -> None:
         """

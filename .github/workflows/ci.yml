@@ -39,6 +39,7 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
           python-version: "3.13"
 
       - name: Sync project dependencies

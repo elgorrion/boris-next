@@ -20,19 +20,17 @@ This file is part of BORIS.
 
 """
 
-import os
-import sys
-from pathlib import Path
-
 import datetime
 import json
 import locale
 import logging
 import math
+import os
 import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -40,12 +38,12 @@ import zipfile
 from collections import deque
 from decimal import ROUND_DOWN
 from decimal import Decimal as dec
+from pathlib import Path
 
 import matplotlib
 import PIL.Image
 import PIL.ImageEnhance
 from PIL.ImageQt import Image
-
 from PySide6.QtCore import QAbstractTableModel, QDateTime, QElapsedTimer, QEvent, QPoint, QSettings, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QCursor, QDesktopServices, QFont, QIcon, QKeyEvent, QKeySequence, QPainter, QPixmap, QPolygon
 from PySide6.QtMultimedia import QSoundEffect

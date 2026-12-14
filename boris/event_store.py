@@ -81,7 +81,7 @@ def _bin_closed_spans(ts: list[Any], lo_c: int, hi_c: int, view_start: Any, view
         if idx & 1 or (idx < hi_c and (next_t := float(ts[idx])) <= b_end):
             end_t = float(ts[idx if (idx & 1) else idx + 1])
             eb = last_b if end_t >= v1 else int((end_t - v0) * inv_bin_w)
-            end_b = b if eb < b else (last_b if eb > last_b else eb)
+            end_b = b if eb < b else min(eb, last_b)
             if run_start is None:
                 run_start = b_start
             run_end, nxt_b = v1 if end_b == last_b else v0 + (end_b + 1) * bin_w, end_b + 1
@@ -117,9 +117,7 @@ def _bin_point_timestamps(ts: list[Any], lo: int, hi: int, view_start: Any, view
     while cur < hi:
         t = ts[cur]
         out.append(t)
-        b = int((float(t) - v0) * inv_bin_w)
-        if b < 0:
-            b = 0
+        b = max(int((float(t) - v0) * inv_bin_w), 0)
         if b >= last_b:
             break
         next_b = b + 1

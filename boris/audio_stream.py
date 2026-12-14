@@ -1,0 +1,466 @@
+"""Streaming ffmpeg audio peak pyramid cache, windowed PCM reader, and pure-NumPy STFT."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import shutil
+import struct
+import subprocess
+import tempfile
+import time
+import zlib
+from collections import OrderedDict
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from PySide6.QtCore import QObject, QProcess, Signal
+
+try:
+    from compression import zstd as _zstd  # Python 3.14+ (PEP 784)
+except ImportError:
+    _zstd = None
+
+DEFAULT_BIN_SIZES: tuple[int, ...] = (512, 4096, 32768)
+_CACHE_MAGIC, _CACHE_VER, _ZSTD, _ZLIB = b"BAPK", 1, 1, 2
+_MAX_WINDOW_CACHE, _MAX_PREALLOC_SAMPLES = 8, 24 * 3600 * 192_000
+_WINDOW_CACHE: OrderedDict[tuple[object, ...], tuple[int, np.ndarray]] = OrderedDict()
+_PROBE_CACHE: OrderedDict[tuple[object, ...], AudioStreamInfo] = OrderedDict()
+
+
+@dataclass(slots=True)
+class AudioStreamInfo:
+    sample_rate: int
+    duration_s: float
+    start_time_s: float = 0.0
+    start_time_offset_s: float = 0.0
+    channels: int = 1
+    has_audio: bool = True
+
+    timeline_end_s = property(lambda self: max(self.duration_s, self.start_time_offset_s + self.duration_s))
+
+
+def resolve_cache_dir(cache_dir: str | Path | None = None) -> Path:
+    for cand in ((Path(cache_dir),) if cache_dir else ()) + (Path(tempfile.gettempdir()) / "boris_audio_peaks",):
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            return cand
+        except OSError:
+            continue
+    raise OSError("Unable to create audio peak cache directory")
+
+
+def ffprobe_for_ffmpeg(ffmpeg_bin: str) -> str:
+    if ffmpeg_bin and "ffmpeg" in (name := Path(ffmpeg_bin).name).lower():
+        cand = Path(ffmpeg_bin).with_name(name.replace("ffmpeg", "ffprobe").replace("FFMPEG", "FFPROBE"))
+        if cand.is_file() or shutil.which(str(cand)):
+            return str(cand)
+    return shutil.which("ffprobe") or "ffprobe"
+
+
+def cache_key_for_media(
+    media_path: str | Path, *, stream_idx: int = 0, channel_policy: str = "mono", sample_rate: int = 0, bin_sizes: tuple[int, ...] = DEFAULT_BIN_SIZES
+) -> str:
+    p, st = Path(media_path), Path(media_path).stat()
+    with p.open("rb") as fh:
+        head = hashlib.sha256(fh.read(65536)).hexdigest()
+    key = (st.st_size, st.st_mtime_ns, head, int(stream_idx), str(channel_policy), int(sample_rate), tuple(int(b) for b in bin_sizes))
+    return hashlib.sha256(json.dumps(key, separators=(",", ":")).encode("utf-8")).hexdigest()[:32]
+
+
+def _fnum(value: object, default: float = 0.0) -> float:
+    try:
+        return v if math.isfinite(v := float(value)) else default  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+def _lru(cache: OrderedDict, key: tuple[object, ...] | None, val=None, limit: int = 0):
+    if key is None:
+        return val
+    if limit > 0:
+        cache[key] = val
+        while len(cache) > limit:
+            cache.popitem(last=False)
+        return val
+    if key in cache:
+        cache.move_to_end(key)
+        return cache[key]
+    return None
+
+
+def media_file_key(media_path: str | Path, *extra: object) -> tuple[object, ...] | None:
+    if not (p := Path(media_path)).is_file():
+        return None
+    st = p.stat()
+    return (str(p), st.st_size, st.st_mtime_ns, *extra)
+
+
+def _parse_probe(raw_json: bytes | str, stream_idx: int = 0, pkey: tuple[object, ...] | None = None) -> AudioStreamInfo:
+    try:
+        text = raw_json.decode("utf-8", errors="replace") if isinstance(raw_json, (bytes, bytearray, memoryview)) else raw_json
+        data = json.loads(text) if text.strip() else None
+    except (ValueError, json.JSONDecodeError):
+        data = None
+    if not data:
+        return AudioStreamInfo(48000, 0.0, has_audio=True)
+    streams = [s for s in data.get("streams", []) if s.get("codec_type") == "audio"]
+    if not streams or stream_idx >= len(streams):
+        return AudioStreamInfo(0, 0.0, has_audio=False)
+    st, fmt = streams[stream_idx], data.get("format") or {}
+    sr, fmt_start = int(_fnum(st.get("sample_rate"), 48000.0)) or 48000, _fnum(fmt.get("start_time"), 0.0)
+    st_start = _fnum(st.get("start_time"), fmt_start)
+    offset_s, st_dur, fmt_dur = st_start - fmt_start, _fnum(st.get("duration"), 0.0), _fnum(fmt.get("duration"), 0.0)
+    dur = st_dur if st_dur > 0.0 else max(0.0, fmt_dur - max(0.0, offset_s))
+    info = AudioStreamInfo(sr, max(0.0, dur), st_start, offset_s, max(1, int(_fnum(st.get("channels"), 1.0))), True)
+    return _lru(_PROBE_CACHE, pkey, info, 64) if info.sample_rate > 0 else info
+
+
+def release_qprocess(proc: QProcess | None, *, kill: bool = False) -> None:
+    if proc is None:
+        return
+    try:
+        proc.blockSignals(True)
+        if kill and proc.state() != QProcess.ProcessState.NotRunning:
+            proc.kill()
+            proc.waitForFinished(200)
+        proc.deleteLater()
+    except RuntimeError:
+        pass
+
+
+def start_qprocess(parent: QObject, program: str, args: list[str], on_done) -> QProcess:
+    proc = QProcess(parent)
+    proc.finished.connect(lambda c, s, p=proc: on_done(p, bytes(p.readAllStandardOutput()) if (c == 0 and s == QProcess.ExitStatus.NormalExit) else b""))
+    proc.errorOccurred.connect(lambda e, p=proc: on_done(p, b"") if e == QProcess.ProcessError.FailedToStart else None)
+    proc.start(program, args)
+    return proc
+
+
+def probe_audio_async(parent: QObject, ffmpeg_bin: str, media_path: str | Path, stream_idx: int, on_info) -> tuple[AudioStreamInfo | None, QProcess | None]:
+    if (pkey := media_file_key(media_path, int(stream_idx))) is None:
+        return AudioStreamInfo(0, 0.0, has_audio=False), None
+    if (hit := _lru(_PROBE_CACHE, pkey)) is not None:
+        return hit, None
+    args = ["-hide_banner", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(media_path)]
+    return None, start_qprocess(parent, ffprobe_for_ffmpeg(ffmpeg_bin), args, lambda p, raw, k=pkey, si=int(stream_idx): on_info(p, _parse_probe(raw, si, k if raw else None)))
+
+
+def probe_audio_stream(ffmpeg_bin: str, media_path: str | Path, *, stream_idx: int = 0, timeout_s: float = 5.0) -> AudioStreamInfo:
+    """Probe audio stream metadata via ffprobe (shell=False) with safe defaults."""
+    if (pkey := media_file_key(media_path, int(stream_idx))) is None:
+        return AudioStreamInfo(0, 0.0, has_audio=False)
+    if (hit := _lru(_PROBE_CACHE, pkey)) is not None:
+        return hit
+    cmd = [ffprobe_for_ffmpeg(ffmpeg_bin), "-hide_banner", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(media_path)]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+        raw = res.stdout if res.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        raw = ""
+    return _parse_probe(raw, stream_idx, pkey if raw.strip() else None)
+
+
+def _downsample_peaks(mins: np.ndarray, maxs: np.ndarray, factor: int) -> tuple[np.ndarray, np.ndarray]:
+    if factor <= 1 or mins.size == 0:
+        return mins, maxs
+    if (nf := (mins.size // factor) * factor) == 0:
+        return np.array([mins.min()], dtype=np.int16), np.array([maxs.max()], dtype=np.int16)
+    o_min, o_max = mins[:nf].reshape(-1, factor).min(axis=1), maxs[:nf].reshape(-1, factor).max(axis=1)
+    return (np.append(o_min, mins[nf:].min()), np.append(o_max, maxs[nf:].max())) if nf < mins.size else (o_min, o_max)
+
+
+@dataclass(slots=True)
+class AudioPeakPyramid:
+    """Compact multi-resolution int16 min/max audio peak pyramid."""
+
+    sample_rate: int
+    bin_sizes: tuple[int, ...]
+    levels: tuple[tuple[np.ndarray, np.ndarray], ...]
+    total_samples: int
+    start_time_offset_s: float = 0.0
+    media_path: str = ""
+    complete: bool = False
+
+    duration_s = property(lambda self: max(0.0, self.start_time_offset_s + self.total_samples / self.sample_rate) if self.sample_rate > 0 else 0.0)
+    max_abs = property(lambda self: next((float(max(1, abs(int(m.min())), abs(int(x.max())))) for m, x in reversed(self.levels) if m.size), 1.0))
+
+    def select_level(self, window_s: float, width_px: int = 800) -> int:
+        target = max(1.0, (max(1e-3, window_s) * self.sample_rate) / max(1, width_px))
+        valid = [i for i, (b, (m, _)) in enumerate(zip(self.bin_sizes, self.levels)) if m.size and b <= target]
+        return valid[-1] if valid else next((i for i, (m, _) in enumerate(self.levels) if m.size), 0)
+
+    def slice_window(self, start_s: float, end_s: float, width_px: int = 800) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        e64, e32 = np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float32)
+        if self.sample_rate <= 0 or end_s <= start_s:
+            return e64, e32, e32
+        idx = self.select_level(end_s - start_s, width_px)
+        mins, maxs, bin_dt = *self.levels[idx], self.bin_sizes[idx] / self.sample_rate
+        i0, i1 = max(0, math.floor((start_s - self.start_time_offset_s) / bin_dt)), min(int(mins.size), math.ceil((end_s - self.start_time_offset_s) / bin_dt))
+        if i1 <= i0:
+            return e64, e32, e32
+        return (np.arange(i0, i1, dtype=np.float64) + 0.5) * bin_dt + self.start_time_offset_s, mins[i0:i1].astype(np.float32, copy=False), maxs[i0:i1].astype(np.float32, copy=False)
+
+    def normalized_overview(self, max_bins: int = 4096) -> tuple[np.ndarray, np.ndarray, float]:
+        if (idx := next((i for i in range(len(self.levels) - 1, -1, -1) if self.levels[i][0].size), -1)) < 0 or self.sample_rate <= 0:
+            return (e := np.empty(0, dtype=np.float32)), e, 0.0
+        mins, maxs = self.levels[idx]
+        if self.start_time_offset_s > 0.0 and (pad := round(self.start_time_offset_s * self.sample_rate / self.bin_sizes[idx])) > 0:
+            z = np.zeros(pad, dtype=np.int16)
+            mins, maxs = np.concatenate((z, mins)), np.concatenate((z, maxs))
+        if max_bins > 0 and mins.size > max_bins:
+            mins, maxs = _downsample_peaks(mins, maxs, math.ceil(mins.size / max_bins))
+        inv = np.float32(1.0 / 32768.0)
+        return mins.astype(np.float32) * inv, maxs.astype(np.float32) * inv, self.duration_s
+
+    def save_cache(self, path: Path) -> None:
+        meta = json.dumps({"sr": self.sample_rate, "bins": list(self.bin_sizes), "n": self.total_samples, "off": self.start_time_offset_s, "cnt": [int(m.size) for m, _ in self.levels]}, separators=(",", ":")).encode("utf-8")
+        raw = b"".join(np.ascontiguousarray(a, dtype="<i2").tobytes() for pair in self.levels for a in pair)
+        codec, comp = (_ZSTD, _zstd.compress(raw)) if _zstd is not None else (_ZLIB, zlib.compress(raw, level=1))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
+        try:
+            tmp.write_bytes(_CACHE_MAGIC + struct.pack("<BBH", _CACHE_VER, codec, len(meta)) + meta + comp)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    @classmethod
+    def load_cache(cls, path: Path, media_path: str = "", *, expected_sr: int | None = None, expected_bin_sizes: tuple[int, ...] | None = None) -> AudioPeakPyramid | None:
+        if not path.is_file():
+            return None
+        ze = getattr(_zstd, "ZstdError", None) if _zstd is not None else None
+        errs = (OSError, ValueError, TypeError, OverflowError, KeyError, struct.error, zlib.error) + ((ze,) if ze is not None else ())
+        try:
+            if len(blob := path.read_bytes()) < 8 or blob[:4] != _CACHE_MAGIC:
+                return None
+            ver, codec, mlen = struct.unpack("<BBH", blob[4:8])
+            if ver != _CACHE_VER or len(blob) < 8 + mlen or not isinstance(meta := json.loads(blob[8 : 8 + mlen].decode("utf-8")), dict):
+                return None
+            sr, n, bins_r, cnt_r, off = meta["sr"], meta["n"], meta["bins"], meta["cnt"], float(meta.get("off", 0.0))
+            if (not (isinstance(bins_r, list) and isinstance(cnt_r, list) and bins_r and len(cnt_r) == len(bins_r))
+                or any(type(v) is not int for v in (sr, n, *bins_r, *cnt_r))
+                or sr <= 0 or n < 0 or not math.isfinite(off) or any(b <= 0 for b in bins_r)
+                or any(bins_r[i] >= bins_r[i + 1] for i in range(len(bins_r) - 1))
+                or (expected_sr is not None and sr != expected_sr)
+                or (expected_bin_sizes is not None and tuple(bins_r) != tuple(sorted({max(1, int(b)) for b in expected_bin_sizes})))):
+                return None
+            exp_c = math.ceil(n / bins_r[0]) if n > 0 else 0
+            for i, c in enumerate(cnt_r):
+                if i > 0:
+                    exp_c = math.ceil(exp_c / max(1, bins_r[i] // bins_r[i - 1])) if exp_c > 0 else 0
+                if c != exp_c:
+                    return None
+            raw = _zstd.decompress(blob[8 + mlen :]) if (codec == _ZSTD and _zstd is not None) else (zlib.decompress(blob[8 + mlen :]) if codec == _ZLIB else None)
+            if raw is None or len(raw) != sum(cnt_r) * 4:
+                return None
+            levels, pos = [], 0
+            for c in cnt_r:
+                levels.append((np.frombuffer(raw, "<i2", c, pos).copy(), np.frombuffer(raw, "<i2", c, pos + c * 2).copy()))
+                pos += c * 4
+            return cls(sr, tuple(bins_r), tuple(levels), n, off, media_path, True)
+        except errs:
+            return None
+
+
+class _PyramidBuilder:
+    def __init__(self, sample_rate: int, bin_sizes: tuple[int, ...], expected_samples: int = 0, start_time_offset_s: float = 0.0, media_path: str = "") -> None:
+        self.sample_rate, self.bin_sizes = int(sample_rate), tuple(sorted({max(1, int(b)) for b in bin_sizes}))
+        self.start_time_offset_s, self.media_path, self.total_samples = float(start_time_offset_s), media_path, 0
+        self._odd, self._tail, self._len0 = b"", np.empty(0, dtype=np.int16), 0
+        cap0 = max(256, (min(max(0, expected_samples), _MAX_PREALLOC_SAMPLES) // self.bin_sizes[0]) + 8) if expected_samples > 0 else 4096
+        self._min0, self._max0 = np.empty(cap0, dtype=np.int16), np.empty(cap0, dtype=np.int16)
+
+    def _append0(self, new_min: np.ndarray, new_max: np.ndarray) -> None:
+        if not (n := int(new_min.size)):
+            return
+        cur, need = self._len0, self._len0 + n
+        if need > self._min0.size:
+            cap = max(need, self._min0.size * 2)
+            m0, x0 = np.empty(cap, dtype=np.int16), np.empty(cap, dtype=np.int16)
+            m0[:cur], x0[:cur] = self._min0[:cur], self._max0[:cur]
+            self._min0, self._max0 = m0, x0
+        self._min0[cur:need], self._max0[cur:need], self._len0 = new_min, new_max, need
+
+    def feed(self, raw_bytes: bytes | memoryview) -> None:
+        buf_bytes = (self._odd + bytes(raw_bytes)) if self._odd else raw_bytes
+        self._odd = bytes(buf_bytes[-1:]) if (len(buf_bytes) & 1) else b""
+        if not len(buf_bytes := buf_bytes[:-1] if self._odd else buf_bytes):
+            return
+        samples = np.frombuffer(buf_bytes, dtype="<i2")
+        self.total_samples += int(samples.size)
+        b0, buf = self.bin_sizes[0], np.concatenate((self._tail, samples)) if self._tail.size else samples
+        if (m := int(buf.size // b0)) > 0:
+            blk = buf[: m * b0].reshape(m, b0)
+            self._append0(blk.min(axis=1), blk.max(axis=1))
+        self._tail = buf[m * b0 :].copy() if buf.size > m * b0 else np.empty(0, dtype=np.int16)
+
+    def snapshot(self, *, complete: bool = False) -> AudioPeakPyramid:
+        if complete and self._tail.size:
+            self._append0(np.array([self._tail.min()], dtype=np.int16), np.array([self._tail.max()], dtype=np.int16))
+            self._tail = np.empty(0, dtype=np.int16)
+        m0, x0 = (self._min0[: self._len0].copy(), self._max0[: self._len0].copy()) if complete else (self._min0[: self._len0], self._max0[: self._len0])
+        levels, prev_b, pm, px = [(m0, x0)], self.bin_sizes[0], m0, x0
+        for b in self.bin_sizes[1:]:
+            pm, px = _downsample_peaks(pm, px, max(1, b // prev_b))
+            levels.append((pm, px))
+            prev_b = b
+        return AudioPeakPyramid(self.sample_rate, self.bin_sizes, tuple(levels), self.total_samples, self.start_time_offset_s, self.media_path, complete)
+
+
+class AudioPeakLoader(QObject):
+    """Progressive async QProcess ffmpeg peak pyramid builder with generation-safe cancellation."""
+
+    peaks_updated, finished, failed, metadata_ready = Signal(object), Signal(object), Signal(str), Signal(object)
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._generation, self._process, self._builder, self._cache_path = 0, None, None, None
+        self._last_emit_ts, self._emitted_first, self.pyramid, self.media_path = 0.0, False, None, ""
+
+    def cancel(self) -> None:
+        self._generation += 1
+        proc, self._process, self._builder = self._process, None, None
+        release_qprocess(proc, kill=True)
+
+    def _start_with_info(self, sinfo: AudioStreamInfo, media_str: str, ffmpeg_bin: str, cache_dir: str | Path | None, stream_idx: int, bin_sizes: tuple[int, ...]) -> AudioStreamInfo:
+        if not sinfo.has_audio or sinfo.sample_rate <= 0:
+            self.failed.emit(f"No audio stream found in {media_str}")
+            return sinfo
+        self.metadata_ready.emit(sinfo)
+        key = cache_key_for_media(media_str, stream_idx=stream_idx, channel_policy="mono", sample_rate=sinfo.sample_rate, bin_sizes=bin_sizes)
+        self._cache_path = resolve_cache_dir(cache_dir) / f"peaks_{key}.bapk"
+        if (cached := AudioPeakPyramid.load_cache(self._cache_path, media_path=media_str, expected_sr=sinfo.sample_rate, expected_bin_sizes=bin_sizes)) is not None:
+            self.pyramid = cached
+            self.peaks_updated.emit(cached)
+            self.finished.emit(cached)
+            return sinfo
+        self._builder = _PyramidBuilder(sinfo.sample_rate, bin_sizes, int(sinfo.duration_s * sinfo.sample_rate) if sinfo.duration_s > 0 else 0, sinfo.start_time_offset_s, media_str)
+        proc = self._process = QProcess(self)
+        proc.readyReadStandardOutput.connect(self._on_stdout)
+        proc.finished.connect(self._on_finished)
+        proc.errorOccurred.connect(self._on_error)
+        proc.start(ffmpeg_bin or "ffmpeg", ["-hide_banner", "-v", "error", "-i", media_str, "-map", f"0:a:{int(stream_idx)}", "-vn", "-ac", "1", "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1"])
+        return sinfo
+
+    def start(self, media_path: str | Path, ffmpeg_bin: str = "ffmpeg", *, cache_dir: str | Path | None = None, stream_idx: int = 0, bin_sizes: tuple[int, ...] = DEFAULT_BIN_SIZES, info: AudioStreamInfo | None = None) -> AudioStreamInfo:
+        self.cancel()
+        media_str, ff = str(media_path), ffmpeg_bin or "ffmpeg"
+        self.media_path, self.pyramid, self._emitted_first, self._last_emit_ts = media_str, None, False, 0.0
+        if not Path(media_str).is_file():
+            self.failed.emit(f"File not found: {media_str}")
+            return AudioStreamInfo(0, 0.0, has_audio=False)
+        if info is not None:
+            return self._start_with_info(info, media_str, ff, cache_dir, stream_idx, bin_sizes)
+        sinfo, proc = probe_audio_async(self, ff, media_str, stream_idx, lambda p, si: self._on_probe_info(p, si, media_str, ff, cache_dir, int(stream_idx), bin_sizes))
+        if sinfo is not None:
+            return self._start_with_info(sinfo, media_str, ff, cache_dir, stream_idx, bin_sizes)
+        self._process = proc
+        return AudioStreamInfo(0, 0.0, has_audio=True)
+
+    def _on_probe_info(self, proc: QProcess, sinfo: AudioStreamInfo, *args) -> None:
+        if proc is self._process:
+            self._process = None
+            release_qprocess(proc)
+            self._start_with_info(sinfo, *args)
+
+    def _on_stdout(self, gen: int | None = None, proc: QProcess | None = None) -> None:
+        if (gen is not None and gen != self._generation) or self._process is None or self._builder is None:
+            return
+        if (cur := proc if proc is not None else self.sender()) is not None and cur is not self._process:
+            return
+        if (qba := self._process.readAllStandardOutput()).size() > 0:
+            self._builder.feed(memoryview(qba))
+            if self._builder._len0 > 0 and (not self._emitted_first or (time.monotonic() - self._last_emit_ts) >= 0.25):
+                self._emitted_first, self._last_emit_ts = True, time.monotonic()
+                self.pyramid = self._builder.snapshot(complete=False)
+                self.peaks_updated.emit(self.pyramid)
+
+    def _on_finished(self, exit_code: int, exit_status: QProcess.ExitStatus) -> None:
+        if (proc := self._process) is None or ((sender := self.sender()) is not None and sender is not proc):
+            return
+        if self._builder is not None and (qba := proc.readAllStandardOutput()).size() > 0:
+            self._builder.feed(memoryview(qba))
+        stderr = bytes(proc.readAllStandardError()).decode("utf-8", errors="replace").strip()
+        self._process, builder, self._builder = None, self._builder, None
+        release_qprocess(proc)
+        if exit_code != 0 or exit_status != QProcess.ExitStatus.NormalExit or builder is None or builder.total_samples == 0:
+            return self.failed.emit(stderr or f"ffmpeg exited with code {exit_code}")
+        self.pyramid = builder.snapshot(complete=True)
+        if self._cache_path is not None:
+            try:
+                self.pyramid.save_cache(self._cache_path)
+            except OSError:
+                pass
+        self.peaks_updated.emit(self.pyramid)
+        self.finished.emit(self.pyramid)
+
+    def _on_error(self, err: QProcess.ProcessError) -> None:
+        if (proc := self._process) is not None and ((sender := self.sender()) is None or sender is proc) and err == QProcess.ProcessError.FailedToStart:
+            self._process, self._builder, msg = None, None, proc.errorString()
+            release_qprocess(proc)
+            self.failed.emit(f"Failed to start ffmpeg: {msg}")
+
+
+def clear_window_cache(media_path: str | Path | None = None) -> None:
+    if media_path is None:
+        _WINDOW_CACHE.clear()
+    else:
+        for k in [key for key in _WINDOW_CACHE if key[0] == str(media_path)]:
+            _WINDOW_CACHE.pop(k, None)
+
+
+def prepare_audio_window(media_path: str | Path, start_s: float, duration_s: float, sample_rate: int, stream_idx: int = 0, offset_s: float = 0.0):
+    req_start, req_dur = max(0.0, float(start_s)), float(duration_s)
+    key = media_file_key(media_path, int(stream_idx), round(req_start, 3), round(req_dur, 3), int(sample_rate), round(offset_s, 4))
+    if (hit := _lru(_WINDOW_CACHE, key)) is not None:
+        return key, hit[1], None, 0.0
+    lead_s = min(req_dur, max(0.0, offset_s - req_start))
+    seek_s, read_dur = req_start + lead_s, req_dur - lead_s
+    if read_dur <= 0.0:
+        return key, _lru(_WINDOW_CACHE, key, (int(sample_rate), np.zeros(round(lead_s * sample_rate), dtype=np.int16)), _MAX_WINDOW_CACHE)[1], None, 0.0
+    args = ["-hide_banner", "-v", "error", "-ss", f"{seek_s:.6f}", "-i", str(media_path), "-t", f"{read_dur:.6f}", "-map", f"0:a:{int(stream_idx)}", "-vn", "-ac", "1", "-ar", str(int(sample_rate)), "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1"]
+    return key, None, args, lead_s
+
+
+def decode_and_cache_window(key: tuple[object, ...] | None, raw: bytes | memoryview, sample_rate: int, lead_s: float = 0.0) -> np.ndarray:
+    samples = np.frombuffer(t, dtype="<i2").copy() if (t := raw[: len(raw) & ~1]) else np.empty(0, dtype=np.int16)
+    if lead_s > 0.0:
+        samples = np.concatenate((np.zeros(round(lead_s * sample_rate), dtype=np.int16), samples))
+    return _lru(_WINDOW_CACHE, key, (int(sample_rate), samples), _MAX_WINDOW_CACHE)[1]
+
+
+def read_audio_window(ffmpeg_bin: str, media_path: str | Path, start_s: float, duration_s: float, *, sample_rate: int | None = None, stream_idx: int = 0, start_time_offset_s: float = 0.0, timeout_s: float = 10.0) -> tuple[int, np.ndarray]:
+    """Decode only [start_s, start_s + duration_s] as mono int16 PCM via ffmpeg (shell=False)."""
+    if duration_s <= 0.0 or not (p := Path(media_path)).is_file():
+        return int(sample_rate or 0), np.empty(0, dtype=np.int16)
+    if sample_rate is None or sample_rate <= 0:
+        info = probe_audio_stream(ffmpeg_bin, p, stream_idx=stream_idx, timeout_s=min(timeout_s, 5.0))
+        if not info.has_audio or info.sample_rate <= 0:
+            return 0, np.empty(0, dtype=np.int16)
+        sample_rate, start_time_offset_s = info.sample_rate, (info.start_time_offset_s if start_time_offset_s == 0.0 else start_time_offset_s)
+    key, cached, args, lead_s = prepare_audio_window(p, start_s, duration_s, sample_rate, stream_idx, start_time_offset_s)
+    if cached is not None or args is None:
+        return int(sample_rate), (cached if cached is not None else np.empty(0, dtype=np.int16))
+    try:
+        res = subprocess.run([ffmpeg_bin or "ffmpeg", *args], capture_output=True, timeout=timeout_s, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return int(sample_rate), np.empty(0, dtype=np.int16)
+    return int(sample_rate), decode_and_cache_window(key, res.stdout if res.returncode == 0 else b"", sample_rate, lead_s)
+
+
+def compute_spectrogram_numpy(samples: np.ndarray, sample_rate: float, *, window: str = "hann", nfft: int = 256, noverlap: int | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pure-NumPy vectorized one-sided PSD STFT (Nyquist ceiling = sample_rate / 2; zero scipy)."""
+    fs, nfft, x = float(sample_rate), max(2, int(nfft)), np.asarray(samples, dtype=np.float64)
+    if fs <= 0.0 or x.size < nfft:
+        return (e := np.empty(0, dtype=np.float64)), e, np.empty((0, 0), dtype=np.float64)
+    step, wname, k = nfft - (nfft // 2 if noverlap is None else max(0, min(int(noverlap), nfft - 1))), (window or "hann").strip().lower(), 2.0 * np.pi * np.arange(nfft, dtype=np.float64) / nfft
+    win = np.ones(nfft, dtype=np.float64) if wname == "boxcar" else (0.54 - 0.46 * np.cos(k) if wname == "hamming" else (0.42 - 0.5 * np.cos(k) + 0.08 * np.cos(2.0 * k) if wname == "blackman" else (0.35875 - 0.48829 * np.cos(k) + 0.14128 * np.cos(2.0 * k) - 0.01168 * np.cos(3.0 * k) if wname == "blackmanharris" else (np.bartlett(nfft + 1)[:-1] if wname == "bartlett" else 0.5 - 0.5 * np.cos(k)))))
+    frames = np.lib.stride_tricks.sliding_window_view(x, nfft)[::step]
+    spec = np.fft.rfft(frames * win, n=nfft, axis=-1)
+    sxx = (spec.real * spec.real + spec.imag * spec.imag) / (fs * float(np.dot(win, win)))
+    sxx[:, 1 : (-1 if nfft % 2 == 0 else None)] *= 2.0
+    return np.fft.rfftfreq(nfft, d=1.0 / fs), (np.arange(frames.shape[0], dtype=np.float64) * step + nfft / 2.0) / fs, sxx.T

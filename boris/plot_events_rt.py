@@ -23,10 +23,6 @@ This file is part of BORIS.
 Plot events in real time
 """
 
-import matplotlib
-
-matplotlib.use("QtAgg")
-
 import numpy as np
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel
 from PySide6.QtCore import Signal, QEvent, Qt

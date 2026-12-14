@@ -23,10 +23,6 @@ This file is part of BORIS.
 import datetime as dt
 import pathlib as pl
 
-import matplotlib
-
-matplotlib.use("QtAgg")
-
 import matplotlib.dates
 import matplotlib.pyplot as plt
 import numpy as np

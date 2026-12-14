@@ -24,9 +24,6 @@ import wave
 
 import matplotlib
 
-matplotlib.use("QtAgg")
-
-
 import matplotlib.ticker as mticker
 import numpy as np
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
@@ -58,7 +55,7 @@ class Plot_spectrogram_RT(QWidget):
 
         self.cursor_color = cfg.REALTIME_PLOT_CURSOR_COLOR
 
-        self.spectro_color_map = matplotlib.pyplot.get_cmap("viridis")
+        self.spectro_color_map = matplotlib.colormaps["viridis"]
 
         self.figure = Figure()
         self.ax = self.figure.add_subplot(1, 1, 1)

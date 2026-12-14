@@ -24,7 +24,7 @@ Copyright 2012-2026 Olivier Friard
 from optparse import OptionParser
 
 
-def parse_arguments():
+def parse_arguments(argv=None):
     # check if argument
     usage = 'usage: %prog [options] [-p PROJECT_PATH] [-o "OBSERVATION ID"]'
     parser = OptionParser(usage=usage)
@@ -46,4 +46,4 @@ def parse_arguments():
         help="No first launch dialog (for new version automatic check)",
     )
 
-    return parser.parse_args()
+    return parser.parse_args(None if argv is None else list(argv))

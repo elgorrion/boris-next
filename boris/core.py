@@ -20,22 +20,17 @@ This file is part of BORIS.
 
 """
 
-import os
-import sys
-from pathlib import Path
-
-os.environ["PATH"] = str(Path(__file__).parent / "misc") + os.pathsep + os.environ["PATH"]
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), ".")))
-
 import datetime
 import json
 import locale
 import logging
 import math
+import os
 import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -43,14 +38,12 @@ import zipfile
 from collections import deque
 from decimal import ROUND_DOWN
 from decimal import Decimal as dec
+from pathlib import Path
 
 import matplotlib
 import PIL.Image
 import PIL.ImageEnhance
 from PIL.ImageQt import Image
-
-matplotlib.use("QtAgg")
-
 from PySide6.QtCore import QAbstractTableModel, QDateTime, QElapsedTimer, QEvent, QPoint, QSettings, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QCursor, QDesktopServices, QFont, QIcon, QKeyEvent, QKeySequence, QPainter, QPixmap, QPolygon
 from PySide6.QtMultimedia import QSoundEffect
@@ -71,27 +64,9 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
 )
 
-from . import cmd_arguments
-
-# parse command line arguments
-(options, args) = cmd_arguments.parse_arguments()
-
-# set logging parameters
-if options.debug:
-    logging.basicConfig(
-        format="%(asctime)s,%(msecs)d  %(module)s l.%(lineno)d %(levelname)s %(message)s",
-        datefmt="%H:%M:%S",
-        level=logging.DEBUG,
-    )
-else:
-    logging.basicConfig(
-        format="%(asctime)s,%(msecs)d  %(message)s",
-        datefmt="%H:%M:%S",
-        level=logging.INFO,
-    )
-
 from . import (
     advanced_event_filtering,
+    cmd_arguments,
     column_visibility,
     config_file,
     connections,
@@ -102,6 +77,7 @@ from . import (
     geometric_measurement,
     gui_utilities,
     keyboard_utils,
+    media_backend,
     menu_options,
     modifier_coding_map_creator,
     modifiers_coding_map,
@@ -130,23 +106,8 @@ logger = logging.getLogger(__name__)
 __version__ = version.__version__
 __version_date__ = version.__version_date__
 
-# check minimal version of python
+# minimal version of python
 MIN_PYTHON_VERSION = "3.12"
-if util.versiontuple(platform.python_version()) < util.versiontuple(MIN_PYTHON_VERSION):
-    msg = f"BORIS requires Python {MIN_PYTHON_VERSION}+! You are using Python v. {platform.python_version()}\n"
-    logger.critical(msg)
-    sys.exit()
-
-if sys.platform.startswith("darwin"):  # for MacOS
-    os.environ["LC_ALL"] = "en_US.UTF-8"
-
-
-if options.version:
-    print(f"version {__version__} release date: {__version_date__}")
-    sys.exit(0)
-
-logger.debug("BORIS started")
-logger.info(util.get_systeminfo())
 
 
 def excepthook(exception_type, exception_value, traceback_object):
@@ -158,7 +119,46 @@ def excepthook(exception_type, exception_value, traceback_object):
     dialog.global_error_message(exception_type, exception_value, traceback_object)
 
 
-sys.excepthook = excepthook
+def bootstrap(argv=None):
+    """
+    Parse command-line arguments, configure logging/runtime checks, and install excepthook.
+    """
+    options, args = cmd_arguments.parse_arguments(argv)
+
+    if options.debug:
+        logging.basicConfig(
+            format="%(asctime)s,%(msecs)d  %(module)s l.%(lineno)d %(levelname)s %(message)s",
+            datefmt="%H:%M:%S",
+            level=logging.DEBUG,
+        )
+    else:
+        logging.basicConfig(
+            format="%(asctime)s,%(msecs)d  %(message)s",
+            datefmt="%H:%M:%S",
+            level=logging.INFO,
+        )
+
+    if util.versiontuple(platform.python_version()) < util.versiontuple(MIN_PYTHON_VERSION):
+        msg = f"BORIS requires Python {MIN_PYTHON_VERSION}+! You are using Python v. {platform.python_version()}\n"
+        logger.critical(msg)
+        sys.exit()
+
+    if sys.platform.startswith("darwin"):  # for MacOS
+        os.environ["LC_ALL"] = "en_US.UTF-8"
+
+    if options.version:
+        print(f"version {__version__} release date: {__version_date__}")
+        sys.exit(0)
+
+    media_backend.ensure_misc_on_path()
+    package_dir = str(Path(__file__).resolve().parent)
+    if package_dir not in sys.path:
+        sys.path.insert(0, package_dir)
+
+    logger.debug("BORIS started")
+    logger.info(util.get_systeminfo(argv))
+    sys.excepthook = excepthook
+    return options, args
 
 
 class TableModel(QAbstractTableModel):
@@ -208,7 +208,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     """
 
     # check first launch dialog
-    no_first_launch_dialog = options.no_first_launch_dialog
+    no_first_launch_dialog: bool = False
 
     pj: dict = dict(cfg.EMPTY_PROJECT)
     project: bool = False  # project is loaded?
@@ -342,8 +342,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.convert_behaviors_keys_to_lower_case()
     '''
 
-    def __init__(self, ffmpeg_bin, parent=None):
+    def __init__(self, ffmpeg_bin, parent=None, no_first_launch_dialog: bool = False):
         super(MainWindow, self).__init__(parent)
+        self.no_first_launch_dialog = no_first_launch_dialog
         self.setupUi(self)
 
         self.pb_live_obs.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -5795,13 +5796,23 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         logger.debug(f"{self.results_objects}=")
 
 
-def main():
-    if sys.platform.startswith("darwin") and not util.mpv_ipc_mode_required():
+def main(argv=None):
+    options, args = bootstrap(argv)
+
+    ipc_mode = bool(options.ipc) or util.mpv_ipc_mode_required(argv)
+    if not ipc_mode and not sys.platform.startswith("darwin"):
+        media_backend.probe_mpv(allow_interactive_recovery=True)
+
+    video_render_widget = None
+    if sys.platform.startswith("darwin") and not ipc_mode:
         from . import video_render_widget
 
         video_render_widget.set_opengl_defaults()
 
-    app = QApplication(sys.argv)
+    qt_argv = sys.argv if argv is None else [sys.argv[0], *argv]
+    app = QApplication(qt_argv)
+    if matplotlib.get_backend().lower() != "qtagg":
+        matplotlib.use("QtAgg")
     app.setStyle("Fusion")
 
     locale.setlocale(locale.LC_NUMERIC, "C")
@@ -5883,7 +5894,7 @@ def main():
 
     app.setApplicationName(cfg.programName)
 
-    window = MainWindow(ffmpeg_bin)
+    window = MainWindow(ffmpeg_bin, no_first_launch_dialog=options.no_first_launch_dialog)
 
     # open project/start observation on command line
 
@@ -5945,7 +5956,7 @@ def main():
     # check mpv IPC mode
     window.MPV_IPC_MODE = False
     # on macOS the IPC mode is used only if libmpv is not available
-    if options.ipc or util.mpv_ipc_mode_required():
+    if ipc_mode:
         window.MPV_IPC_MODE = True
         # check if mpv is available
         if not shutil.which("mpv"):
@@ -5999,7 +6010,7 @@ def main():
 
     return_code = app.exec()
 
-    if sys.platform.startswith("darwin") and not window.MPV_IPC_MODE:
+    if video_render_widget is not None and not window.MPV_IPC_MODE:
         # the mpv players must be terminated after their render context and before the widgets
         video_render_widget.release_all()
 

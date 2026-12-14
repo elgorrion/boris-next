@@ -796,3 +796,30 @@ def test_edit_time_adds_missing_media_frame_index(monkeypatch, qapp):
     assert media.events[0][-1] == 42
     media.tv_events.deleteLater()
     qapp.processEvents()
+
+
+def test_delete_all_events_preserves_unselected_order_and_scales_linearly(monkeypatch, qapp):
+    class NoLinearMembershipList(list):
+        def __contains__(self, item):
+            raise AssertionError("delete_all_events must not do linear membership lookup on tv_idx2events_idx")
+
+    total_events = 15_000
+    events = [[Decimal(i), "Alice" if i % 2 == 0 else "Bob", "Run", "", f"evt-{i}"] for i in range(total_events)]
+    window = Owner(qapp, cfg.LIVE, events=[])
+    window.pj[cfg.OBSERVATIONS]["obs"][cfg.EVENTS] = events
+    window.tv_idx2events_idx = NoLinearMembershipList(range(0, total_events, 2))
+    window.load_tw_events = lambda obs_id: window.calls.append(("load", obs_id))
+    monkeypatch.setattr(event_operations.dialog, "MessageDialog", lambda *_: cfg.YES)
+
+    event_operations.delete_all_events(window)
+
+    expected = [[Decimal(i), "Bob", "Run", "", f"evt-{i}"] for i in range(1, total_events, 2)]
+    assert window.events == expected
+    assert len(window.undo_queue) == 1
+    assert len(window.undo_queue[-1]) == total_events
+    assert ("plot", {"force_plot": True}) in window.calls
+    assert ("changed",) in window.calls
+    assert ("load", "obs") in window.calls
+
+    window.tv_events.deleteLater()
+    qapp.processEvents()

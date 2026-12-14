@@ -543,6 +543,156 @@ class Test_test_ffmpeg_path(object):
         assert r == (False, "FFmpeg is required but it was not found.<br>See https://www.ffmpeg.org")
 
 
+class Test_subprocess_shell_false:
+    TRICKY_MEDIA = "/tmp/dir with spaces/it's \"quoted\" $HOME $(id); touch pwned; café_日本語.mp4"
+    TRICKY_FFMPEG = "/opt/my 'tools'/\"bin\"/$DIR; echo/café/ffmpeg"
+
+    def test_extract_wav_uses_argv_list_without_shell(self, monkeypatch, tmp_path):
+        captured = {}
+        expected_wav = tmp_path / Path(self.TRICKY_MEDIA + ".wav").name
+
+        class FakeProcess:
+            def communicate(self):
+                expected_wav.write_bytes(b"RIFF")
+                return b"", b""
+
+        def fake_popen(args, **kwargs):
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+            return FakeProcess()
+
+        monkeypatch.setattr(utilities.subprocess, "Popen", fake_popen)
+        result = utilities.extract_wav(self.TRICKY_FFMPEG, self.TRICKY_MEDIA, str(tmp_path))
+
+        assert result == str(expected_wav)
+        assert captured["kwargs"].get("shell", False) is False
+        assert captured["args"] == [
+            self.TRICKY_FFMPEG,
+            "-i",
+            self.TRICKY_MEDIA,
+            "-y",
+            "-ac",
+            "1",
+            "-vn",
+            str(expected_wav),
+        ]
+
+    def test_extract_wav_handles_missing_binary(self, monkeypatch, tmp_path):
+        def raise_not_found(*_args, **_kwargs):
+            raise FileNotFoundError("ffmpeg missing")
+
+        monkeypatch.setattr(utilities.subprocess, "Popen", raise_not_found)
+        assert utilities.extract_wav("missing/ffmpeg", self.TRICKY_MEDIA, str(tmp_path)) == ""
+
+    def test_test_ffmpeg_path_uses_argv_list_without_shell(self, monkeypatch):
+        captured = {}
+
+        class FakeProcess:
+            def communicate(self):
+                return b"ffmpeg version 7.0", b""
+
+        def fake_popen(args, **kwargs):
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+            return FakeProcess()
+
+        monkeypatch.setattr(utilities.subprocess, "Popen", fake_popen)
+        assert utilities.test_ffmpeg_path(self.TRICKY_FFMPEG) == (True, "")
+        assert captured["kwargs"].get("shell", False) is False
+        assert captured["args"] == [self.TRICKY_FFMPEG, "-version"]
+
+    def test_ffprobe_media_analysis_uses_argv_list_without_shell(self, monkeypatch):
+        captured = {}
+        expected_ffprobe = self.TRICKY_FFMPEG.replace("ffmpeg", "ffprobe")
+        payload = json.dumps(
+            {
+                "format": {"size": "1234", "duration": "10.0", "bit_rate": "500000", "format_long_name": "QuickTime / MOV"},
+                "streams": [
+                    {
+                        "codec_type": "video",
+                        "bit_rate": "400000",
+                        "width": 640,
+                        "height": 480,
+                        "r_frame_rate": "25/1",
+                        "duration": "10.0",
+                        "nb_frames": "250",
+                        "codec_long_name": "H.264",
+                    }
+                ],
+            }
+        ).encode("utf-8")
+
+        class FakeProcess:
+            def communicate(self):
+                return payload, b""
+
+        def fake_popen(args, **kwargs):
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+            return FakeProcess()
+
+        monkeypatch.setattr(utilities, "which", lambda path: path)
+        monkeypatch.setattr(utilities.subprocess, "Popen", fake_popen)
+
+        result = utilities.ffprobe_media_analysis(self.TRICKY_FFMPEG, self.TRICKY_MEDIA)
+
+        assert result["analysis_program"] == "ffprobe"
+        assert result["bitrate"] == 400000
+        assert captured["kwargs"].get("shell", False) is False
+        assert captured["args"] == [
+            expected_ffprobe,
+            "-hide_banner",
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            self.TRICKY_MEDIA,
+        ]
+
+    def test_accurate_media_analysis_fallback_uses_argv_list_without_shell(self, monkeypatch):
+        captured = {}
+        stderr_output = (
+            b"Duration: 00:00:10.00, bitrate: 500 kb/s\n"
+            b"Stream #0:0: Video: h264, 640x480, 25 fps,\n"
+            b"Stream #0:1: Audio: aac\n"
+        )
+
+        class FakeProcess:
+            def communicate(self):
+                return None, stderr_output
+
+        def fake_popen(args, **kwargs):
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+            return FakeProcess()
+
+        monkeypatch.setattr(utilities, "ffprobe_media_analysis", lambda *_args: {"error": "ffprobe not found"})
+        monkeypatch.setattr(utilities.subprocess, "Popen", fake_popen)
+
+        result = utilities.accurate_media_analysis(self.TRICKY_FFMPEG, self.TRICKY_MEDIA)
+
+        assert result["analysis_program"] == "ffmpeg"
+        assert result["duration"] == Decimal("10.00")
+        assert result["has_audio"] is True
+        assert result["bitrate"] == 500000
+        assert captured["kwargs"].get("shell", False) is False
+        assert captured["kwargs"]["stdout"] == subprocess.DEVNULL
+        assert captured["kwargs"]["stderr"] == subprocess.PIPE
+        assert captured["args"] == [self.TRICKY_FFMPEG, "-hide_banner", "-i", self.TRICKY_MEDIA]
+
+    def test_accurate_media_analysis_fallback_handles_missing_binary(self, monkeypatch):
+        def raise_not_found(*_args, **_kwargs):
+            raise FileNotFoundError("ffmpeg missing")
+
+        monkeypatch.setattr(utilities, "ffprobe_media_analysis", lambda *_args: {"error": "ffprobe not found"})
+        monkeypatch.setattr(utilities.subprocess, "Popen", raise_not_found)
+
+        result = utilities.accurate_media_analysis("missing/ffmpeg", self.TRICKY_MEDIA)
+        assert "error" in result
+
+
 class Test_time2seconds(object):
     def test_positive(self):
         assert utilities.time2seconds("11:22:33.44") == Decimal("40953.44")

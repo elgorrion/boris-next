@@ -24,16 +24,6 @@ import functools
 import logging
 import sys
 
-if (sys.platform.startswith("win") or sys.platform.startswith("linux")) and ("-i" not in sys.argv) and ("--ipc" not in sys.argv):
-    from . import mpv2 as mpv
-else:
-    from . import ipc_mpv
-
-    if sys.platform.startswith("darwin") and ("-i" not in sys.argv) and ("--ipc" not in sys.argv):
-        try:
-            from . import video_render_widget
-        except (ImportError, OSError):
-            logging.warning("MPV library not found")
 from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QAction, QIcon
 from PySide6.QtWidgets import (
@@ -49,7 +39,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import config as cfg
-from . import gui_utilities
+from . import gui_utilities, media_backend
 
 
 class Clickable_label(QLabel):
@@ -125,14 +115,15 @@ class DW_player(QDockWidget):
         self.stack1 = QWidget()
         self.hlayout = QHBoxLayout()
 
-        if not parent.MPV_IPC_MODE and sys.platform.startswith("darwin"):
-            self.videoframe = video_render_widget.VideoRenderWidget(self)
-        else:
-            self.videoframe = Clickable_video_frame(self.id_, self)
-
         if parent.MPV_IPC_MODE:
+            from . import ipc_mpv
+
+            self.videoframe = Clickable_video_frame(self.id_, self)
             self.player = ipc_mpv.IPC_MPV(socket_path=f"{cfg.MPV_SOCKET}{self.id_}")
         elif sys.platform.startswith("darwin"):
+            from . import video_render_widget
+
+            self.videoframe = video_render_widget.VideoRenderWidget(self)
             self.player = video_render_widget.EmbeddedMPV(
                 self.videoframe,
                 log_handler=functools.partial(mpv_logger, self.id_),
@@ -140,6 +131,8 @@ class DW_player(QDockWidget):
             )
             self.player.screenshot_format = "png"
         else:
+            mpv = media_backend.load_mpv(allow_interactive_recovery=True)
+            self.videoframe = Clickable_video_frame(self.id_, self)
             self.player = mpv.MPV(
                 wid=str(int(self.videoframe.winId())),
                 vo="x11" if sys.platform.startswith("linux") else "",

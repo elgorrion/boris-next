@@ -24,7 +24,7 @@ This file is part of BORIS.
 name = "BORIS"
 
 
-def main():
+def main(argv=None):
     from .core import main as core_main
 
-    return core_main()
+    return core_main() if argv is None else core_main(argv)

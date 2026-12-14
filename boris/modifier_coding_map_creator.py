@@ -29,7 +29,6 @@ import json
 import re
 from pathlib import Path
 
-import gui_utilities
 from PySide6.QtCore import (
     QBuffer,
     QByteArray,
@@ -68,7 +67,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import config as cfg
-from . import dialog
+from . import dialog, gui_utilities
 from . import utilities as util
 
 designColor = QColor(255, 0, 0, 128)  # red opacity: 50%

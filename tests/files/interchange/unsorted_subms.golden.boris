@@ -1,0 +1,250 @@
+{
+  "time_format": "hh:mm:ss",
+  "project_date": "2026-01-15T09:30:00",
+  "project_name": "interchange_unsorted_subms",
+  "project_description": "Canonical BORIS 10.0.4 interchange fixture",
+  "project_format_version": "7.0",
+  "subjects_conf": {
+    "0": {
+      "key": "1",
+      "name": "alpha",
+      "description": "Subject alpha",
+      "x_subject_meta": {
+        "ring_id": "B42"
+      }
+    },
+    "1": {
+      "key": "2",
+      "name": "beta",
+      "description": "Subject beta"
+    }
+  },
+  "behaviors_conf": {
+    "0": {
+      "type": "Point event",
+      "key": "p",
+      "code": "jump",
+      "description": "Point jump",
+      "color": "#ff0000",
+      "category": "Locomotion",
+      "modifiers": {
+        "0": {
+          "name": "direction",
+          "type": 0,
+          "values": [
+            "left",
+            "right"
+          ],
+          "x_mod_extra": 7
+        },
+        "1": {
+          "name": "intensity",
+          "type": 1,
+          "values": [
+            "low",
+            "high"
+          ]
+        }
+      },
+      "excluded": "",
+      "coding map": "",
+      "x_behavior_meta": {
+        "ontology_id": "ETH:001"
+      }
+    },
+    "1": {
+      "type": "State event",
+      "key": "s",
+      "code": "groom",
+      "description": "State grooming",
+      "color": "#00aa00",
+      "category": "Social",
+      "modifiers": {
+        "0": {
+          "name": "target",
+          "type": 0,
+          "values": [
+            "self",
+            "partner"
+          ]
+        }
+      },
+      "excluded": "jump",
+      "coding map": ""
+    }
+  },
+  "behavioral_categories": [
+    "Locomotion",
+    "Social"
+  ],
+  "behavioral_categories_config": {
+    "0": {
+      "name": "Locomotion"
+    },
+    "1": {
+      "name": "Social"
+    }
+  },
+  "independent_variables": {
+    "0": {
+      "label": "site",
+      "description": "Field site",
+      "type": "text",
+      "default value": "",
+      "possible values": ""
+    }
+  },
+  "coding_map": {},
+  "behaviors_coding_map": [],
+  "converters": {},
+  "x_custom_root": {
+    "schema_tag": "interchange-v1",
+    "flags": [
+      true,
+      42
+    ]
+  },
+  "observations": {
+    "media_unsorted": {
+      "date": "2026-01-15T14:00:00",
+      "description": "Unsorted MEDIA events with sub-ms timestamps and sub-ms offset",
+      "type": "MEDIA",
+      "file": {
+        "1": [
+          "raw.mp4"
+        ]
+      },
+      "time offset": 12.346,
+      "observation time interval": [
+        0,
+        0
+      ],
+      "independent_variables": {
+        "site": "lab"
+      },
+      "media_creation_date_as_offset": false,
+      "media_info": {
+        "length": {
+          "raw.mp4": 30.0
+        },
+        "fps": {
+          "raw.mp4": 25.0
+        },
+        "hasVideo": {
+          "raw.mp4": true
+        },
+        "hasAudio": {
+          "raw.mp4": false
+        },
+        "offset": {
+          "1": 0.0
+        },
+        "display": {
+          "raw.mp4": "Nothing"
+        }
+      },
+      "events": [
+        [
+          -1.235,
+          "alpha",
+          "jump",
+          "left|high",
+          "negative quantized"
+        ],
+        [
+          0.0,
+          "alpha",
+          "jump",
+          "left|low",
+          "integer zero",
+          0
+        ],
+        [
+          1.234,
+          "alpha",
+          "groom",
+          "self",
+          "round half-even down",
+          30
+        ],
+        [
+          1.235,
+          "alpha",
+          "groom",
+          "self",
+          "round up",
+          "NA"
+        ],
+        [
+          1.236,
+          "alpha",
+          "jump",
+          "left|low",
+          "round half-even up",
+          31
+        ],
+        [
+          2.5,
+          "alpha",
+          "jump",
+          "left|low",
+          "tie alpha 1",
+          62
+        ],
+        [
+          2.5,
+          "alpha",
+          "jump",
+          "right|high",
+          "tie alpha 2",
+          null
+        ],
+        [
+          2.5,
+          "beta",
+          "jump",
+          "left|low",
+          "tie beta",
+          63
+        ]
+      ]
+    },
+    "live_unsorted": {
+      "date": "2026-01-15T14:30:00",
+      "description": "Unsorted LIVE events with null time offset",
+      "type": "LIVE",
+      "file": {},
+      "time offset": 0.0,
+      "observation time interval": [
+        0,
+        0
+      ],
+      "independent_variables": {
+        "site": "lab"
+      },
+      "events": [
+        [
+          1.001,
+          "alpha",
+          "groom",
+          "self",
+          "first by code"
+        ],
+        [
+          1.001,
+          "alpha",
+          "jump",
+          "right|low",
+          "second"
+        ],
+        [
+          3.0,
+          "beta",
+          "jump",
+          "left|low",
+          "third"
+        ]
+      ]
+    }
+  }
+}

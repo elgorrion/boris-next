@@ -23,9 +23,12 @@ import gzip
 import json
 import logging
 import math
+import os
 import sys
+import unicodedata
+from collections.abc import Sequence
 from decimal import Decimal as dec
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from shutil import copyfile
 from typing import Any
 
@@ -2020,3 +2023,52 @@ def project2dataframe(pj: dict, observations_list: list | None = None) -> tuple[
     pd.DataFrame(data).info()
 
     return "", pd.DataFrame(data)
+
+
+def _norm_filename(raw_path: str) -> str:
+    return unicodedata.normalize("NFC", PurePosixPath(raw_path.replace("\\", "/")).name).casefold()
+
+
+def relink_missing_media(
+    project: dict, project_file_name: str = "", search_dirs: Sequence[str | Path] | str | Path | None = None, *, max_depth: int = 4
+) -> dict[str, list[dict[str, str]]]:
+    """Relink missing observation media paths using cross-platform separators and NFC/NFD basename matching."""
+    if search_dirs is None:
+        roots = [Path(project_file_name).parent] if project_file_name else []
+    else:
+        roots = [Path(search_dirs)] if isinstance(search_dirs, (str, Path)) else [Path(d) for d in search_dirs]
+
+    index: dict[str, str] = {}
+    for root in (r for r in roots if r.is_dir()):
+        base_depth = len(root.parts)
+        for cur_dir, subdirs, files in os.walk(root):
+            cur_path = Path(cur_dir)
+            subdirs.sort()
+            if len(cur_path.parts) - base_depth >= max_depth:
+                subdirs[:] = []
+            for fname in sorted(files):
+                index.setdefault(_norm_filename(fname), str(cur_path / fname))
+
+    relinked, still_missing = [], []
+    for obs_id, obs in project.get(cfg.OBSERVATIONS, {}).items():
+        if obs.get(cfg.TYPE) != cfg.MEDIA or not isinstance(obs.get(cfg.FILE), dict):
+            continue
+        replacements: dict[str, str] = {}
+        for player_id, file_list in obs[cfg.FILE].items():
+            if not isinstance(file_list, list):
+                continue
+            for i, raw_path in enumerate(file_list):
+                if not raw_path or full_path(raw_path, project_file_name):
+                    continue
+                if (match := index.get(_norm_filename(raw_path))) is not None:
+                    file_list[i] = replacements[raw_path] = match
+                    relinked.append({"obs_id": obs_id, "player": str(player_id), "old_path": raw_path, "new_path": match})
+                else:
+                    still_missing.append({"obs_id": obs_id, "player": str(player_id), "path": raw_path})
+        if replacements and isinstance(obs.get(cfg.MEDIA_INFO), dict):
+            for sub_val in obs[cfg.MEDIA_INFO].values():
+                if isinstance(sub_val, dict):
+                    for old_p, new_p in replacements.items():
+                        if old_p in sub_val:
+                            sub_val[new_p] = sub_val.pop(old_p)
+    return {"relinked": relinked, "still_missing": still_missing}

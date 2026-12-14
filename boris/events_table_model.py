@@ -339,7 +339,7 @@ class EventsFilterProxyModel(QSortFilterProxyModel):
         self.setDynamicSortFilter(False)
         self.setFilterKeyColumn(-1)
         self._subjects = self._behaviors = self._state_types = frozenset()
-        self._modifier_text = self._comment_text = ""
+        self._modifier_text = self._comment_text = self._text_query = ""
         self._time_range: tuple[Any, Any] | None = None
         self._predicate: Callable[[list[Any], str], bool] | None = None
         self._active = False
@@ -368,31 +368,25 @@ class EventsFilterProxyModel(QSortFilterProxyModel):
         state_types: Iterable[str] = (),
         modifier_text: str = "",
         comment_text: str = "",
+        text_query: str = "",
         time_range: tuple[Any, Any] | None = None,
         predicate: Callable[[list[Any], str], bool] | None = None,
     ) -> bool:
         """Update filter criteria; returns True iff filter criteria changed."""
         new_spec = (
-            frozenset(subjects),
-            frozenset(behaviors),
-            frozenset(state_types),
-            modifier_text.casefold(),
-            comment_text.casefold(),
-            time_range,
-            predicate,
+            frozenset(subjects), frozenset(behaviors), frozenset(state_types),
+            modifier_text.casefold(), comment_text.casefold(), text_query.casefold(), time_range, predicate,
         )
-        cur_spec = (self._subjects, self._behaviors, self._state_types, self._modifier_text, self._comment_text, self._time_range, self._predicate)
+        cur_spec = (
+            self._subjects, self._behaviors, self._state_types,
+            self._modifier_text, self._comment_text, self._text_query, self._time_range, self._predicate,
+        )
         if new_spec[:-1] == cur_spec[:-1] and predicate is self._predicate:
             return False
         self.beginFilterChange()
         (
-            self._subjects,
-            self._behaviors,
-            self._state_types,
-            self._modifier_text,
-            self._comment_text,
-            self._time_range,
-            self._predicate,
+            self._subjects, self._behaviors, self._state_types,
+            self._modifier_text, self._comment_text, self._text_query, self._time_range, self._predicate,
         ) = new_spec
         self._active = any(x is not None and x != "" and x != frozenset() for x in new_spec)
         self.setDynamicSortFilter(self._active)
@@ -425,6 +419,10 @@ class EventsFilterProxyModel(QSortFilterProxyModel):
         if self._modifier_text and self._modifier_text not in str(row[_MOD_IDX]).casefold():
             return False
         if self._comment_text and self._comment_text not in str(row[_COMM_IDX]).casefold():
+            return False
+        if self._text_query and not any(
+            self._text_query in str(row[c]).casefold() for c in (_SUBJ_IDX, _CODE_IDX, _MOD_IDX, _COMM_IDX)
+        ):
             return False
         if self._time_range is not None:
             t_min, t_max = self._time_range

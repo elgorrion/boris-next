@@ -77,6 +77,7 @@ from . import (
     project_persistence,
     theme,
     version,
+    workspace_ux,
 )
 from . import config as cfg
 from . import event_store as event_store_mod
@@ -386,6 +387,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._disconnect_theme_cb = theme.install_os_theme_tracker(self)
         connections.connections(self)
         menu_options.update_menu(self)
+        workspace_ux.install_workspace_ux(self)
 
         # bring back on screen the floating dock widgets (video players included) when a monitor is disconnected.
         # Delayed: the windows of the removed screen are moved by the system after the signal
@@ -400,6 +402,18 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         super().changeEvent(event)
         if event is not None and event.type() in (QEvent.Type.ThemeChange, QEvent.Type.PaletteChange):
             theme.sync_system_theme(self, from_palette_event=(event.type() == QEvent.Type.PaletteChange))
+
+    def dragEnterEvent(self, event) -> None:
+        ok = event.mimeData().hasUrls() and any(u.isLocalFile() and workspace_ux.is_droppable_path(u.toLocalFile()) for u in event.mimeData().urls())
+        event.acceptProposedAction() if ok else event.ignore()
+
+    def dropEvent(self, event) -> None:
+        paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile() and u.toLocalFile()]
+        if paths and self.handle_dropped_paths(paths):
+            event.acceptProposedAction()
+
+    def handle_dropped_paths(self, paths: list[str], *, auto_load: bool = True) -> dict:
+        return workspace_ux.handle_dropped_paths(self, paths, auto_load=auto_load)
 
     def _ensure_plugins_loaded(self):
         if self._plugins_loaded:
@@ -2093,6 +2107,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             proxy = events_table_model.EventsFilterProxyModel(self.tv_events)
             source_model = events_table_model.EventsTableModel(proxy)
             proxy.setSourceModel(source_model)
+            for sig in (source_model.modelReset, source_model.rowsInserted, source_model.rowsRemoved, source_model.dataChanged):
+                sig.connect(lambda *_args: workspace_ux.update_unpaired_badge(self))
             self.tv_events.setSortingEnabled(False)
             self.tv_events.setModel(proxy)
             self.tv_events.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
@@ -2108,7 +2124,10 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         beh_filter = () if behaviors_filter is tuple or not behaviors_filter else behaviors_filter
         subj_filter = () if subjects_filter is tuple or not subjects_filter else subjects_filter
-        proxy.set_filters(subjects=subj_filter, behaviors=beh_filter)
+        if (ief := getattr(self, "inline_event_filter", None)) is not None:
+            proxy.set_filters(**ief.filter_kwargs(subjects=subj_filter, behaviors=beh_filter))
+        else:
+            proxy.set_filters(subjects=subj_filter, behaviors=beh_filter)
 
         if not isinstance(getattr(self, "tv_idx2events_idx", None), events_table_model.ProxyIndexMap) or (
             self.tv_idx2events_idx._proxy() is not proxy
@@ -2121,6 +2140,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         if created_model or (reset_occurred and source_model.columnCount() != prev_cols):
             column_visibility.apply_hidden_columns(self.tv_events, column_visibility.EVENTS)
+        workspace_ux.update_unpaired_badge(self)
 
     def get_event_store(self, obs_id: str | None = None) -> event_store_mod.EventStore:
         """Return the authoritative EventStore for obs_id, rebinding if observation or events list changed."""
@@ -2164,6 +2184,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self._event_store_obs_id = ""
         self.event_state = []
         self.tv_idx2events_idx = []
+        self._unpaired_jump_cursor = -1
+        workspace_ux.update_unpaired_badge(self)
 
     def load_tw_events(self, obs_id) -> None:
         """
@@ -2714,36 +2736,21 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         menu_options.update_menu(self)
 
     def open_project_activated(self):
-        """
-        open a project
-        triggered by Open project menu and recent projects submenu
-        """
+        """Open a project from File menu or recent projects submenu."""
         action = self.sender()
-        if action.text() == "Open project":
-            file_name, _ = QFileDialog.getOpenFileName(
-                self,
-                "Open project",
-                "",
-                ("Project files (*.boris *.boris.gz);;All files (*)"),
-            )
-        else:  # recent project
-            file_name = action.text()
+        file_name = QFileDialog.getOpenFileName(self, "Open project", "", "Project files (*.boris *.boris.gz);;All files (*)")[0] if action.text() == "Open project" else action.text()
+        if file_name:
+            self.open_project_file(file_name)
 
-        if not file_name:
-            return
-        if not self._confirm_close_current_project():
-            return
-
-        (
-            project_path,
-            project_changed,
-            pj,
-            msg,
-        ) = project_functions.open_project_json(file_name)
-
+    def open_project_file(self, file_name: str, *, confirm_close: bool = True) -> bool:
+        """Open a .boris / .boris.gz project file from menu, recent projects, or drag-and-drop."""
+        if not file_name or (confirm_close and not self._confirm_close_current_project()):
+            return False
+        project_path, project_changed, pj, msg = project_functions.open_project_json(file_name)
         if "error" in pj:
             logger.debug(pj["error"])
             QMessageBox.critical(self, cfg.programName, pj["error"])
+            return False
         else:
             if msg:
                 QMessageBox.information(self, cfg.programName, msg)
@@ -2822,6 +2829,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 loaded_revision=loaded_rev,
             )
             del pj
+            return True
 
     def import_project_from_observer_template(self):
         """
@@ -4475,6 +4483,10 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             return
         if seq in (QKeySequence("Ctrl+Shift+Z"), QKeySequence("Ctrl+Y")):
             event_operations.redo_event_operation(self)
+            return
+
+        if text_shortcut == "/" and not has_non_shift_modifier and workspace_ux.should_open_inline_filter_on_slash(self) and (ief := getattr(self, "inline_event_filter", None)) is not None:
+            ief.open_and_focus()
             return
 
         logger.debug(f"key: {key}    event text: #{ek_text=}#    event key: {ek}   Modifier: {event.modifiers()}")

@@ -590,14 +590,7 @@ def edit_selected_events(self):
                             behavior_codes[0], eval(str(event["modifiers"])), current_modifier
                         )
                         if modifiers_selector.exec_():
-                            selected_modifiers = modifiers_selector.get_modifiers()
-                            for idx1 in util.sorted_keys(selected_modifiers):
-                                if modifier_str:
-                                    modifier_str += "|"
-                                if selected_modifiers[idx1]["type"] in (cfg.SINGLE_SELECTION, cfg.MULTI_SELECTION):
-                                    modifier_str += ",".join(selected_modifiers[idx1].get("selected", ""))
-                                if selected_modifiers[idx1]["type"] in (cfg.NUMERIC_MODIFIER, cfg.EXTERNAL_DATA_MODIFIER):
-                                    modifier_str += selected_modifiers[idx1].get("selected", "NA")
+                            modifier_str = select_modifiers.format_selected_modifiers(modifiers_selector.get_modifiers())
 
                     # set new modifier
                     for idx in mem_event_idx:

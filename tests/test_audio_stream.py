@@ -475,13 +475,17 @@ def test_f4_timeline_audio_strip_aligns_to_playlist_clip_start(qapp, tmp_path):
     assert _spin_until(lambda: wf_b.pyramid is not None and wf_b.pyramid.complete, timeout_s=10.0)
     assert tl._audio_start_s == pytest.approx(1300.0, abs=1e-6)
 
+    from boris import theme as ui_theme
+
+    wave_hex = ui_theme.timeline_palette()["accent"].name().lower()
+
     def _count_blue(v0: float, v1: float) -> int:
         tl.set_view_range(v0, v1)
         img = tl.grab().toImage()
         cnt = 0
         for x in range(150, 792):
             for y in range(25, 55):
-                if img.pixelColor(x, y).name().lower() == "#3b82f6":
+                if img.pixelColor(x, y).name().lower() == wave_hex:
                     cnt += 1
         return cnt
 

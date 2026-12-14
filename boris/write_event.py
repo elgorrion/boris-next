@@ -292,15 +292,7 @@ def write_event(self, event: dict, mem_time: dec) -> int:
                         return
 
                 all_modifiers = {**selected_modifiers, **modifiers_external_data}
-
-                modifier_str: str = ""
-                for idx in util.sorted_keys(all_modifiers):
-                    if modifier_str:
-                        modifier_str += "|"
-                    if all_modifiers[idx]["type"] in (cfg.SINGLE_SELECTION, cfg.MULTI_SELECTION):
-                        modifier_str += ",".join(all_modifiers[idx].get("selected", ""))
-                    if all_modifiers[idx]["type"] in (cfg.NUMERIC_MODIFIER, cfg.EXTERNAL_DATA_MODIFIER):
-                        modifier_str += all_modifiers[idx].get("selected", "NA")
+                modifier_str = select_modifiers.format_selected_modifiers(all_modifiers)
 
         modifier_str = re.sub(r" \(.*\)", "", modifier_str)
     else:  # do not ask modifier
@@ -413,15 +405,7 @@ def write_event(self, event: dict, mem_time: dec) -> int:
                             if not r:
                                 return
                             selected_modifiers = modifiers_selector.get_modifiers()
-
-                            behavior_to_stop_modifier_str: str = ""
-                            for idx in util.sorted_keys(selected_modifiers):
-                                if behavior_to_stop_modifier_str:
-                                    behavior_to_stop_modifier_str += "|"
-                                if selected_modifiers[idx]["type"] in (cfg.SINGLE_SELECTION, cfg.MULTI_SELECTION):
-                                    behavior_to_stop_modifier_str += ",".join(selected_modifiers[idx].get("selected", ""))
-                                if selected_modifiers[idx]["type"] in (cfg.NUMERIC_MODIFIER, cfg.EXTERNAL_DATA_MODIFIER):
-                                    behavior_to_stop_modifier_str += selected_modifiers[idx].get("selected", "NA")
+                            behavior_to_stop_modifier_str = select_modifiers.format_selected_modifiers(selected_modifiers)
 
                             # set the start modifier
                             mem_idx = -1

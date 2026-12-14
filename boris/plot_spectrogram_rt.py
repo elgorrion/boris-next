@@ -60,15 +60,22 @@ class Plot_spectrogram_RT(QWidget):
         if cmap is not None:
             self.img.setLookupTable(cmap.getLookupTable(0.0, 1.0, 256))
 
-    def cancel(self) -> None:
+    def _cancel_decode(self) -> None:
         self._generation += 1
-        self._pending_plot = self._decode_meta = None
-        for attr in ("_probe_proc", "_decode_proc"):
-            audio_stream.release_qprocess(getattr(self, attr), kill=True)
-            setattr(self, attr, None)
+        audio_stream.release_qprocess(self._decode_proc, kill=True)
+        self._decode_proc = self._decode_meta = None
+
+    def cancel(self) -> None:
+        self._cancel_decode()
+        self._pending_plot = None
+        audio_stream.release_qprocess(self._probe_proc, kill=True)
+        self._probe_proc = None
         if self.media_path:
             audio_stream.clear_window_cache(self.media_path)
-        self._fixed_levels, self.frame_rate, self.media_length, self.media_end_s = None, 0, 0.0, 0.0
+        if hasattr(self, "img"):
+            self.img.clear()
+        self._last_freqs = self._last_times = self._last_sxx = self._fixed_levels = None
+        self.time_mem, self.frame_rate, self.media_length, self.media_end_s, self._no_audio = -1, 0, 0.0, 0.0, False
         self.media_path = self.wav_file_path = ""
 
     def closeEvent(self, event: QCloseEvent) -> None:
@@ -117,7 +124,7 @@ class Plot_spectrogram_RT(QWidget):
             self._probe_proc = proc
             return {"media_length": 0.0, "frame_rate": 0, "pending": True}
         if not info.has_audio or info.sample_rate <= 0:
-            self.media_path = self.wav_file_path = ""
+            self._no_audio = True
             return {"error": f"unknown format for file {media_path}"}
         self._apply_stream_info(info)
         return {"media_length": self.media_length, "frame_rate": self.frame_rate}
@@ -128,7 +135,7 @@ class Plot_spectrogram_RT(QWidget):
         self._probe_proc = None
         audio_stream.release_qprocess(proc)
         if not info.has_audio or info.sample_rate <= 0:
-            self.media_path = self.wav_file_path = ""
+            self._no_audio = True
             return
         self._apply_stream_info(info)
         if (t_req := self._pending_plot) is not None:
@@ -190,7 +197,7 @@ class Plot_spectrogram_RT(QWidget):
         if window_title:
             self.setWindowTitle(window_title)
         self.time_mem = current_time
-        if current_time is None or not self.media_path:
+        if current_time is None or not self.media_path or getattr(self, "_no_audio", False):
             return
         ct = float(current_time)
         if self.frame_rate <= 0:
@@ -198,22 +205,22 @@ class Plot_spectrogram_RT(QWidget):
             return self.playhead.setPos(ct)
         half = self.interval / 2.0
         s0 = max(0.0, ct - half)
-        s1 = min(self.media_end_s, ct + half) if self.media_end_s > s0 else ct + half
+        s1 = min(self.media_end_s, ct + half) if self.media_end_s > 0.0 else ct + half
         if s1 <= s0:
-            audio_stream.release_qprocess(self._decode_proc, kill=True)
-            self._decode_proc = self._decode_meta = None
+            self._cancel_decode()
             return self._clear_view(ct, ct - half, ct + half)
         wkey, cached, args, lead_s = audio_stream.prepare_audio_window(self.media_path, s0, s1 - s0, self.frame_rate, self.stream_idx, self.start_time_offset_s)
         if cached is not None or args is None:
+            self._cancel_decode()
             return self._render_chunk(cached if cached is not None else np.empty(0, dtype=np.int16), ct, s0, s1)
         if sync:
+            self._cancel_decode()
             return self._render_chunk(audio_stream.read_audio_window(self.ffmpeg_bin, self.media_path, s0, s1 - s0, sample_rate=self.frame_rate, stream_idx=self.stream_idx, start_time_offset_s=self.start_time_offset_s)[1], ct, s0, s1)
         self.playhead.setPos(ct)
         if self._decode_meta is not None and self._decode_meta[1] == wkey and self._decode_proc is not None:
             self._decode_meta = (self._decode_meta[0], wkey, ct, s0, s1, lead_s)
             return
-        audio_stream.release_qprocess(self._decode_proc, kill=True)
-        self._generation += 1
+        self._cancel_decode()
         gen = self._generation
         self._decode_meta = (gen, wkey, ct, s0, s1, lead_s)
         self._decode_proc = audio_stream.start_qprocess(self, self.ffmpeg_bin, args, lambda p, raw, g=gen: self._on_decode_done(g, p, raw))

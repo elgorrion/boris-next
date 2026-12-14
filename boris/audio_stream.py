@@ -229,31 +229,39 @@ class AudioPeakPyramid:
             tmp.unlink(missing_ok=True)
 
     @classmethod
-    def load_cache(cls, path: Path, media_path: str = "") -> AudioPeakPyramid | None:
+    def load_cache(cls, path: Path, media_path: str = "", *, expected_sr: int | None = None, expected_bin_sizes: tuple[int, ...] | None = None) -> AudioPeakPyramid | None:
         if not path.is_file():
             return None
         ze = getattr(_zstd, "ZstdError", None) if _zstd is not None else None
-        errs = (OSError, ValueError, TypeError, KeyError, struct.error, zlib.error) + ((ze,) if ze is not None else ())
+        errs = (OSError, ValueError, TypeError, OverflowError, KeyError, struct.error, zlib.error) + ((ze,) if ze is not None else ())
         try:
             if len(blob := path.read_bytes()) < 8 or blob[:4] != _CACHE_MAGIC:
                 return None
             ver, codec, mlen = struct.unpack("<BBH", blob[4:8])
             if ver != _CACHE_VER or len(blob) < 8 + mlen or not isinstance(meta := json.loads(blob[8 : 8 + mlen].decode("utf-8")), dict):
                 return None
-            sr_r, n_r, bins_r, cnt_r = meta["sr"], meta["n"], meta["bins"], meta["cnt"]
-            if not (isinstance(bins_r, list) and isinstance(cnt_r, list) and bins_r and len(cnt_r) == len(bins_r)) or any(isinstance(v, bool) for v in (sr_r, n_r, *bins_r, *cnt_r)):
+            sr, n, bins_r, cnt_r, off = meta["sr"], meta["n"], meta["bins"], meta["cnt"], float(meta.get("off", 0.0))
+            if (not (isinstance(bins_r, list) and isinstance(cnt_r, list) and bins_r and len(cnt_r) == len(bins_r))
+                or any(type(v) is not int for v in (sr, n, *bins_r, *cnt_r))
+                or sr <= 0 or n < 0 or not math.isfinite(off) or any(b <= 0 for b in bins_r)
+                or any(bins_r[i] >= bins_r[i + 1] for i in range(len(bins_r) - 1))
+                or (expected_sr is not None and sr != expected_sr)
+                or (expected_bin_sizes is not None and tuple(bins_r) != tuple(sorted({max(1, int(b)) for b in expected_bin_sizes})))):
                 return None
-            sr, n, off, bins, counts = int(sr_r), int(n_r), float(meta.get("off", 0.0)), tuple(int(b) for b in bins_r), [int(c) for c in cnt_r]
-            if sr <= 0 or n < 0 or not math.isfinite(off) or any(b <= 0 for b in bins) or any(c < 0 for c in counts):
-                return None
+            exp_c = math.ceil(n / bins_r[0]) if n > 0 else 0
+            for i, c in enumerate(cnt_r):
+                if i > 0:
+                    exp_c = math.ceil(exp_c / max(1, bins_r[i] // bins_r[i - 1])) if exp_c > 0 else 0
+                if c != exp_c:
+                    return None
             raw = _zstd.decompress(blob[8 + mlen :]) if (codec == _ZSTD and _zstd is not None) else (zlib.decompress(blob[8 + mlen :]) if codec == _ZLIB else None)
-            if raw is None or len(raw) != sum(counts) * 4:
+            if raw is None or len(raw) != sum(cnt_r) * 4:
                 return None
             levels, pos = [], 0
-            for c in counts:
+            for c in cnt_r:
                 levels.append((np.frombuffer(raw, "<i2", c, pos).copy(), np.frombuffer(raw, "<i2", c, pos + c * 2).copy()))
                 pos += c * 4
-            return cls(sr, bins, tuple(levels), n, off, media_path, True)
+            return cls(sr, tuple(bins_r), tuple(levels), n, off, media_path, True)
         except errs:
             return None
 
@@ -325,7 +333,7 @@ class AudioPeakLoader(QObject):
         self.metadata_ready.emit(sinfo)
         key = cache_key_for_media(media_str, stream_idx=stream_idx, channel_policy="mono", sample_rate=sinfo.sample_rate, bin_sizes=bin_sizes)
         self._cache_path = resolve_cache_dir(cache_dir) / f"peaks_{key}.bapk"
-        if (cached := AudioPeakPyramid.load_cache(self._cache_path, media_path=media_str)) is not None:
+        if (cached := AudioPeakPyramid.load_cache(self._cache_path, media_path=media_str, expected_sr=sinfo.sample_rate, expected_bin_sizes=bin_sizes)) is not None:
             self.pyramid = cached
             self.peaks_updated.emit(cached)
             self.finished.emit(cached)

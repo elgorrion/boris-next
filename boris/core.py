@@ -891,23 +891,23 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             QMessageBox.warning(self, cfg.programName, f"The sound signal visualization is not available in <b>{self.playerType}</b> mode")
             return
         if plot_type in (cfg.SPECTROGRAM_PLOT, cfg.WAVEFORM_PLOT):
-            widgets = self.spectro if plot_type == cfg.SPECTROGRAM_PLOT else self.waveform
-            if plot_type == cfg.WAVEFORM_PLOT:
-                visible = self.actionShow_the_sound_waveform.isChecked()
-                for w in widgets.values():
-                    w.hidden = not visible
-                    if not visible and hasattr(w, "cancel"):
-                        w.cancel()
+            is_wf = plot_type == cfg.WAVEFORM_PLOT
+            widgets = self.waveform if is_wf else self.spectro
+            visible = self.actionShow_the_sound_waveform.isChecked() if is_wf else self.actionShow_spectrogram.isChecked()
+            for w in widgets.values():
+                w.hidden = not visible
                 if not visible:
-                    return
+                    getattr(w, "cancel", lambda: None)()
+                    w.hide()
+            if not visible:
+                return
             for player, media_list in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE].items():
                 if not media_list:
                     continue
                 _, current_media_path_ = self.current_media_path(int(player) - 1)
                 for media in media_list:
-                    media_full_path = project_functions.full_path(media, self.projectFileName)
-                    if (w := widgets.get(media_full_path)) is not None:
-                        w.show() if (media_full_path == current_media_path_ and not w.hidden) else w.hide()
+                    if (w := widgets.get(mfp := project_functions.full_path(media, self.projectFileName))) is not None:
+                        w.show() if (mfp == current_media_path_ and not w.hidden) else w.hide()
         if plot_type == cfg.EVENTS_PLOT:
             if not hasattr(self, "plot_events"):
                 logger.debug("create real-time events timeline widget")
@@ -1012,23 +1012,16 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             (self.actionShow_the_sound_waveform.isChecked(), self.waveform, "plot_waveform", "Waveform", True),
             (self.actionShow_spectrogram.isChecked(), self.spectro, "plot_spectro", "Spectrogram", False),
         ):
-            if not checked:
-                for w in widgets.values():
-                    if hasattr(w, "cancel"):
-                        w.cancel()
-                    w.hidden = True
-                    w.hide()
-                continue
             for media, w in widgets.items():
-                if media in active:
+                if checked and media in active and not w.hidden:
                     if getattr(w, "media_path", "") != media:
                         w.load_media(media, self.ffmpeg_bin, cache_dir=cache_dir) if use_cache else w.load_media(media, self.ffmpeg_bin)
                     getattr(w, plot_fn)(self.dw_player[int(active[media]) - 1].player.time_pos, window_title=f"{label} of {Path(media).name}")
-                    if not w.hidden:
-                        w.show()
+                    w.show()
                 else:
-                    if hasattr(w, "cancel"):
-                        w.cancel()
+                    if not checked:
+                        w.hidden = True
+                    getattr(w, "cancel", lambda: None)()
                     w.hide()
         if hasattr(self, "plot_events") and self.dw_player:
             cur0 = self.current_media_path(0)[1]
@@ -1039,23 +1032,17 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 self._sync_timeline_audio_peaks()
 
     def show_data_files(self):
-        """
-        show plot of data files (if any)
-        """
+        """Show plot of data files (if any)."""
         for idx in self.plot_data:
             self.plot_data[idx].show()
 
     def hide_data_files(self):
-        """
-        hide plot of data files (if any)
-        """
+        """Hide plot of data files (if any)."""
         for idx in self.plot_data:
             self.plot_data[idx].hide()
 
     def modifiers_coding_map_creator(self):
-        """
-        show modifiers coding map creator window and hide program main window
-        """
+        """Show modifiers coding map creator window and hide program main window."""
         self.mapCreatorWindow = modifier_coding_map_creator.ModifiersMapCreatorWindow()
         self.mapCreatorWindow.move(self.pos())
         self.mapCreatorWindow.resize(cfg.CODING_MAP_RESIZE_W, cfg.CODING_MAP_RESIZE_H)

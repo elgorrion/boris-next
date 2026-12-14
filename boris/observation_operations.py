@@ -45,8 +45,8 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
 )
 
+from . import async_workers, dialog, event_undo, gui_utilities, menu_options, project_functions
 from . import config as cfg
-from . import dialog, event_undo, gui_utilities, menu_options, project_functions
 from . import utilities as util
 
 logger = logging.getLogger(__name__)
@@ -93,43 +93,45 @@ def _shutdown_mpv_player(player, player_number: int, ipc_mode: bool, release_vid
         logger.warning(f"Error terminating MPV player #{player_number}: {exc}")
 
 
-def close_observation(self):
-    """
-    close current observation
-    """
-
-    logger.info(f"Close observation (player type: {self.playerType})")
-
-    # check observation state events
-
+def check_unpaired_before_close_observation(self) -> bool:
+    """Check unpaired state events before closing observation; return False to return to observation."""
     flag_ok, msg = project_functions.check_state_events_obs(
         self.observationId,
         self.pj[cfg.ETHOGRAM],
         self.pj[cfg.OBSERVATIONS][self.observationId],
         time_format=cfg.HHMMSS,
     )
+    if flag_ok:
+        return True
+    out = f"The current observation has state event(s) that are not PAIRED:<br><br>{msg}"
+    results = dialog.Results_dialog_exit_code()
+    results.setWindowTitle(f"{cfg.programName} - Check selected observations")
+    results.ptText.setReadOnly(True)
+    results.ptText.appendHtml(out)
+    results.pb1.setText("Close observation")
+    results.pb2.setText("Return to observation")
+    if self.playerType == cfg.IMAGES:
+        results.pb3.setVisible(False)
+    else:
+        results.pb3.setText("Fix unpaired state events")
+    r = results.exec()
+    if r == 2:  # Return to observation
+        return False
+    if r == 3:  # Fix unpaired state events
+        from . import state_events
 
-    if not flag_ok:
-        out = f"The current observation has state event(s) that are not PAIRED:<br><br>{msg}"
-        results = dialog.Results_dialog_exit_code()
-        results.setWindowTitle(f"{cfg.programName} - Check selected observations")
-        results.ptText.setReadOnly(True)
-        results.ptText.appendHtml(out)
+        state_events.fix_unpaired_events(self, silent_mode=True)
+    return True
 
-        results.pb1.setText("Close observation")
-        results.pb2.setText("Return to observation")
-        if self.playerType == cfg.IMAGES:
-            results.pb3.setVisible(False)
-        else:
-            results.pb3.setText("Fix unpaired state events")
 
-        r = results.exec()
-        if r == 2:  # Return to observation
-            return
-        if r == 3:  # Fix unpaired state events
-            from . import state_events
+def close_observation(self, *, check_unpaired: bool = True) -> bool:
+    """
+    close current observation
+    """
+    logger.info(f"Close observation (player type: {self.playerType})")
 
-            state_events.fix_unpaired_events(self, silent_mode=True)
+    if check_unpaired and not check_unpaired_before_close_observation(self):
+        return False
 
     self.saved_state = self.saveState()
 
@@ -167,28 +169,6 @@ def close_observation(self):
                         release_video_output=getattr(player_dock, "release_video_output", None),
                     )
 
-        # for i, player in enumerate(self.dw_player):
-        #    if (
-        #        str(i + 1) in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE]
-        #        and self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE][str(i + 1)]
-        #    ):
-        #        logging.info(f"Stop player #{i + 1}")
-        #        player.player.stop()
-        #
-        #        if self.MPV_IPC_MODE:
-        #            try:
-        #                if hasattr(player.player, "close"):
-        #                    player.player.close()
-        #                player.player.process.terminate()
-        #                try:
-        #                    player.player.process.wait(timeout=3)  # wait up to 3s
-        #                except subprocess.TimeoutExpired:
-        #                    player.player.process.kill()  # force if still alive
-        #            except Exception as e:
-        #                logging.warning(f"Error stopping MPV process #{i}: {e}")
-        # if player_number in observation_files and observation_files[player_number]:
-
-        # self.verticalLayout_3.removeWidget(self.video_slider)
         self.verticalLayout_9.removeWidget(self.video_slider)
 
         if self.video_slider is not None:
@@ -254,6 +234,7 @@ def close_observation(self):
     menu_options.update_menu(self)
 
     logger.info(f"Observation {self.playerType} closed")
+    return True
 
 
 def export_observations_list_clicked(self):
@@ -1174,8 +1155,6 @@ def new_observation(self, mode: str = cfg.NEW, obsId: str = "") -> None:
     gui_utilities.save_geometry(observationWindow, "new observation")
 
     if rv:
-        self.project_changed()
-
         new_obs_id = observationWindow.leObservationId.text().strip()
 
         if mode == cfg.NEW:
@@ -1375,6 +1354,8 @@ def new_observation(self, mode: str = cfg.NEW, obsId: str = "") -> None:
                     observationWindow.twVideo1.item(row, cfg.MEDIA_FILE_PATH_IDX).text()
                 ] = observationWindow.twVideo1.cellWidget(row, cfg.PLAYER_DISPLAY_IDX).currentText()
 
+        self.project_changed()
+
         if rv == 1:  # save
             self.observationId = ""
             menu_options.update_menu(self)
@@ -1427,17 +1408,6 @@ def check_creation_date(self) -> tuple[int, dict]:
                 else:
                     creation_time_epoch = int(dt.datetime.strptime(media_info[cfg.MEDIA_CREATION_TIME], "%Y-%m-%d %H:%M:%S").timestamp())
                     media_creation_time[media_path] = creation_time_epoch
-
-    """
-    for row in range(self.twVideo1.rowCount()):
-        if self.twVideo1.item(row, 2).text() not in media_not_found_list:
-            media_info = util.accurate_media_analysis(self.ffmpeg_bin, self.twVideo1.item(row, 2).text())
-            if cfg.MEDIA_CREATION_TIME not in media_info or media_info[cfg.MEDIA_CREATION_TIME] == cfg.NA:
-                not_tagged_media_list.append(self.twVideo1.item(row, 2).text())
-            else:
-                creation_time_epoch = int(dt.datetime.strptime(media_info[cfg.MEDIA_CREATION_TIME], "%Y-%m-%d %H:%M:%S").timestamp())
-                self.media_creation_time[self.twVideo1.item(row, 2).text()] = creation_time_epoch
-    """
 
     if not_tagged_media_list:
         dlg = dialog.Results_dialog()
@@ -1518,17 +1488,6 @@ def initialize_new_media_observation(self) -> bool:
     # add all media files to media lists
     self.setDockOptions(QMainWindow.DockOption.AnimatedDocks | QMainWindow.DockOption.AllowNestedDocks)
     self.dw_player = []
-
-    # check if media creation time used as offset
-    # TODO check if cfg.MEDIA_CREATION_TIME dict is present
-    """
-    if self.pj[cfg.OBSERVATIONS][self.observationId].get(cfg.MEDIA_CREATION_DATE_AS_OFFSET, False):
-        r, media_creation_time = check_creation_date(self)
-
-        if r:
-            return False
-        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO][cfg.MEDIA_CREATION_TIME] = dict(media_creation_time)
-    """
 
     # create dock widgets for players
     from . import player_dock_widget
@@ -2415,15 +2374,6 @@ def initialize_new_media_observation(self) -> bool:
 
     self.mpv_timer_out(value=0.0)
 
-    """
-    if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO].get(cfg.OVERLAY, {}):
-        for i in range(cfg.N_PLAYER):
-            # restore overlays
-            if str(i + 1) in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO][cfg.OVERLAY]:
-                self.overlays[i] = self.dw_player[i].player.create_image_overlay()
-                self.resize_dw(i)
-    """
-
     return True
 
 
@@ -2644,16 +2594,6 @@ def event2media_file_name(observation: dict, timestamp: dec) -> str | None:
             except KeyError:
                 return None
 
-        """
-        cumul_media_durations: list = [dec(0)]
-        for media_file in observation[cfg.FILE][cfg.PLAYER1]:
-            try:
-                media_duration = dec(str(observation[cfg.MEDIA_INFO][cfg.LENGTH][media_file]))
-                cumul_media_durations.append(round(cumul_media_durations[-1] + media_duration, 3))
-            except KeyError:
-                return None
-        """
-
         cumul_media_durations.remove(dec(0))
 
         logger.debug(f"{cumul_media_durations=}")
@@ -2714,25 +2654,75 @@ def create_observations(self):
     if not dlg.exec_():
         return
 
-    file_count: int = 0
+    use_rel_paths = "Use relative paths" in dlg.elements and dlg.elements["Use relative paths"].isChecked()
+    recurse = dlg.elements["Recurse the subdirectories"].isChecked()
+    vis_spectro = dlg.elements["Visualize spectrogram"].isChecked()
+    vis_wave = dlg.elements["Visualize waveform"].isChecked()
+    media_creation_offset = dlg.elements["Media creation date as offset"].isChecked()
+    close_behav = dlg.elements["Close behaviors between videos"].isChecked()
+    time_offset = dec(str(round(dlg.elements["Time offset (in seconds)"].value(), 3)))
+    scan_sampling_dur = round(dlg.elements["Media scan sampling duration (in seconds)"].value(), 3)
 
-    if dlg.elements["Recurse the subdirectories"].isChecked():
-        files_list = Path(dir_path).rglob("*")
-    else:
-        files_list = Path(dir_path).glob("*")
+    raw_files = Path(dir_path).rglob("*") if recurse else Path(dir_path).glob("*")
+    files_list = [file for file in raw_files if file.is_file()]
+    if not files_list:
+        menu_options.update_menu(self)
+        QMessageBox.information(self, cfg.programName, f"No media file were found in {dir_path}")
+        return
 
-    for file in files_list:
-        if not file.is_file():
-            continue
-        r = util.accurate_media_analysis(ffmpeg_bin=self.ffmpeg_bin, file_name=str(file))
-        if "error" not in r:
-            if not r.get("frames_number", 0):
+    player_display: list[str] = []
+    if vis_spectro:
+        player_display.append(cfg.SPECTROGRAM_PLOT)
+    if vis_wave:
+        player_display.append(cfg.WAVEFORM_PLOT)
+    if not player_display:
+        player_display.append("Nothing")
+    player_display_str = ",".join(player_display)
+
+    project_token = (getattr(getattr(self, "persistence", None), "bind_generation", None), id(self.pj))
+    queue = async_workers.MediaProbeQueue(self.ffmpeg_bin, [str(f) for f in files_list], parent=self)
+    if hasattr(self, "register_probe_queue"):
+        self.register_probe_queue(queue)
+    task_id = (
+        self.start_async_task(f"Scanning media in {Path(dir_path).name}...", total=len(files_list), on_cancel=queue.cancel)
+        if hasattr(self, "start_async_task")
+        else None
+    )
+
+    def _same_project() -> bool:
+        return (
+            (getattr(getattr(self, "persistence", None), "bind_generation", None), id(self.pj)) == project_token
+            and bool(getattr(self, "project", False))
+        )
+
+    def _cleanup_queue() -> None:
+        if hasattr(self, "unregister_probe_queue"):
+            self.unregister_probe_queue(queue)
+        queue.deleteLater()
+
+    def _on_progress(done: int, total: int, path: str) -> None:
+        if _same_project() and hasattr(self, "update_async_task"):
+            self.update_async_task(done, total, f"Probing media ({done}/{total}): {Path(path).name}", task_id=task_id)
+
+    def _on_canceled() -> None:
+        _cleanup_queue()
+        if hasattr(self, "finish_async_task"):
+            self.finish_async_task("Observation creation canceled", task_id=task_id)
+
+    def _on_finished(results: dict) -> None:
+        _cleanup_queue()
+        if hasattr(self, "finish_async_task"):
+            self.finish_async_task("", task_id=task_id)
+        if not _same_project():
+            return
+
+        file_count: int = 0
+        for file in files_list:
+            r = results.get(str(file), {"error": "Media analysis failed"})
+            if "error" in r or not r.get("frames_number", 0):
                 continue
 
-            if "Use relative paths" in dlg.elements and dlg.elements["Use relative paths"].isChecked():
-                media_file = str(file.relative_to(Path(self.projectFileName).parent))
-            else:
-                media_file = str(file)
+            media_file = str(file.relative_to(Path(self.projectFileName).parent)) if use_rel_paths else str(file)
 
             if media_file in self.pj[cfg.OBSERVATIONS]:
                 QMessageBox.critical(
@@ -2742,57 +2732,43 @@ def create_observations(self):
                 )
                 return
 
-            # check display for player: waveform, spectro or None
-            player_display: list = []
-            if dlg.elements["Visualize spectrogram"].isChecked():
-                player_display.append(cfg.SPECTROGRAM_PLOT)
-            if dlg.elements["Visualize waveform"].isChecked():
-                player_display.append(cfg.WAVEFORM_PLOT)
-            if not player_display:
-                player_display.append("Nothing")
-
             self.pj[cfg.OBSERVATIONS][media_file] = {
-                cfg.FILE: {
-                    "1": [media_file],
-                    "2": [],
-                    "3": [],
-                    "4": [],
-                    "5": [],
-                    "6": [],
-                    "7": [],
-                    "8": [],
-                },
+                cfg.FILE: {str(i): ([media_file] if i == 1 else []) for i in range(1, 9)},
                 "type": cfg.MEDIA,
                 "date": dt.datetime.now().replace(microsecond=0).isoformat(),
                 cfg.DESCRIPTION: "",
-                cfg.TIME_OFFSET: dec(str(round(dlg.elements["Time offset (in seconds)"].value(), 3))),
+                cfg.TIME_OFFSET: time_offset,
                 cfg.EVENTS: [],
                 cfg.OBSERVATION_TIME_INTERVAL: [0, 0],
                 cfg.INDEPENDENT_VARIABLES: {},
-                cfg.VISUALIZE_SPECTROGRAM: dlg.elements["Visualize spectrogram"].isChecked(),
-                cfg.VISUALIZE_WAVEFORM: dlg.elements["Visualize waveform"].isChecked(),
-                cfg.MEDIA_CREATION_DATE_AS_OFFSET: dlg.elements["Media creation date as offset"].isChecked(),
-                cfg.MEDIA_SCAN_SAMPLING_DURATION: round(dlg.elements["Media scan sampling duration (in seconds)"].value(), 3),
+                cfg.VISUALIZE_SPECTROGRAM: vis_spectro,
+                cfg.VISUALIZE_WAVEFORM: vis_wave,
+                cfg.MEDIA_CREATION_DATE_AS_OFFSET: media_creation_offset,
+                cfg.MEDIA_SCAN_SAMPLING_DURATION: scan_sampling_dur,
                 cfg.IMAGE_DISPLAY_DURATION: 1,
-                cfg.CLOSE_BEHAVIORS_BETWEEN_VIDEOS: dlg.elements["Close behaviors between videos"].isChecked(),
+                cfg.CLOSE_BEHAVIORS_BETWEEN_VIDEOS: close_behav,
                 cfg.MEDIA_INFO: {
                     cfg.LENGTH: {media_file: r["duration"]},
                     cfg.FPS: {media_file: r["fps"]},
                     cfg.HAS_VIDEO: {media_file: r["has_video"]},
                     cfg.HAS_AUDIO: {media_file: r["has_audio"]},
                     cfg.MEDIA_INFO_OFFSET: {"1": 0.0},
-                    cfg.PLAYER_PLOT_DISPLAY: {media_file: ",".join(player_display)},
+                    cfg.PLAYER_PLOT_DISPLAY: {media_file: player_display_str},
                 },
             }
 
             file_count += 1
             self.project_changed()
 
-    if file_count:
-        message: str = f"{file_count} observation(s) were created" if file_count > 1 else "One observation was created"
-    else:
-        message: str = f"No media file were found in {dir_path}"
+        if file_count:
+            message: str = f"{file_count} observation(s) were created" if file_count > 1 else "One observation was created"
+        else:
+            message = f"No media file were found in {dir_path}"
 
-    menu_options.update_menu(self)
+        menu_options.update_menu(self)
+        QMessageBox.information(self, cfg.programName, message)
 
-    QMessageBox.information(self, cfg.programName, message)
+    queue.progress.connect(_on_progress)
+    queue.canceled.connect(_on_canceled)
+    queue.finished.connect(_on_finished)
+    queue.start()

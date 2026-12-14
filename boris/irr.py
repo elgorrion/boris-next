@@ -27,8 +27,8 @@ from decimal import Decimal as dec
 import numpy as np
 from PySide6.QtWidgets import QInputDialog, QMessageBox
 
+from . import async_workers, db_functions, dialog, observation_operations, project_functions, select_observations, select_subj_behav
 from . import config as cfg
-from . import db_functions, dialog, observation_operations, project_functions, select_observations, select_subj_behav
 from . import utilities as util
 
 
@@ -235,40 +235,81 @@ def cohen_kappa(cursor, obsid1: str, obsid2: str, interval: dec, selected_subjec
     return K, out
 
 
-def irr_cohen_kappa(self):
-    """
-    calculate the Inter-Rater Reliability index - Cohen's Kappa of 2 or more observations
-    https://en.wikipedia.org/wiki/Cohen%27s_kappa
-    """
-
-    # ask user observations to analyze
-    _, selected_observations = select_observations.select_observations2(
-        self, mode=cfg.MULTIPLE, windows_title="Select observations for IRR Cohen Kappa"
+def compute_pairwise_irr(
+    pj_snapshot: dict,
+    selected_observations: list[str],
+    selected_subjects: list[str],
+    selected_behaviors: list[str],
+    interval: dec,
+    include_modifiers: bool,
+    metric_fn,
+    header_title: str,
+    interval_label: str,
+) -> tuple[str, str, np.ndarray]:
+    """Pure off-thread IRR computation creating its own ``:memory:`` SQLite DB."""
+    _ok, _msg, db_connector = db_functions.load_aggregated_events_in_db(
+        pj_snapshot, selected_subjects, selected_observations, selected_behaviors
     )
+    try:
+        cursor = db_connector.cursor()
+        out = f"{header_title}\n\n{interval_label}: {interval:.3f} s\nSelected subjects: {', '.join(selected_subjects)}\n\n"
+        mem_done: list[set[str]] = []
+        results = np.ones((len(selected_observations), len(selected_observations)))
 
+        for obs_id1 in selected_observations:
+            for obs_id2 in selected_observations:
+                if obs_id1 == obs_id2:
+                    continue
+                pair = {obs_id1, obs_id2}
+                if pair not in mem_done:
+                    score, msg = metric_fn(cursor, obs_id1, obs_id2, interval, selected_subjects, include_modifiers)
+                    i1, i2 = selected_observations.index(obs_id1), selected_observations.index(obs_id2)
+                    results[i1, i2] = score
+                    results[i2, i1] = score
+                    out += msg + "\n=============\n"
+                    mem_done.append(pair)
+
+        out2 = "\t{}\n".format("\t".join(list(selected_observations)))
+        for r in range(results.shape[0]):
+            out2 += f"{selected_observations[r]}\t"
+            out2 += "\t".join([f"{x:8.6f}" for x in results[r, :]]) + "\n"
+        return out, out2, results
+    finally:
+        if db_connector is not None:
+            db_connector.close()
+
+
+def _run_pairwise_irr(
+    self,
+    *,
+    select_title: str,
+    min_obs_warning: str,
+    input_title: str,
+    header_title: str,
+    interval_label: str,
+    metric_fn,
+    result_title: str,
+    status_label: str,
+    use_results_widget: bool,
+) -> None:
+    _, selected_observations = select_observations.select_observations2(self, mode=cfg.MULTIPLE, windows_title=select_title)
     if not selected_observations:
         return
     if len(selected_observations) < 2:
-        QMessageBox.information(self, cfg.programName, "Select almost 2 observations for IRR analysis")
+        QMessageBox.information(self, cfg.programName, min_obs_warning)
         return
-
-    # check if coded behaviors are defined in ethogram
     if project_functions.check_coded_behaviors_in_obs_list(self.pj, selected_observations):
         return
-
-    # check if state events are paired
     not_ok, selected_observations = project_functions.check_state_events(self.pj, selected_observations)
     if not_ok or not selected_observations:
         return
 
-    start_coding, end_coding, _ = observation_operations.coding_time(self.pj[cfg.OBSERVATIONS], selected_observations)
-
-    # exit with message if events do not have timestamp
+    start_coding, _end_coding, _ = observation_operations.coding_time(self.pj[cfg.OBSERVATIONS], selected_observations)
     if start_coding.is_nan():
         QMessageBox.critical(
             None,
             cfg.programName,
-            ("This function is not available for observations with events that do not have timestamp"),
+            "This function is not available for observations with events that do not have timestamp",
             QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
             QMessageBox.StandardButton.NoButton,
         )
@@ -289,57 +330,73 @@ def irr_cohen_kappa(self):
         QMessageBox.warning(None, cfg.programName, "Select subject(s) and behavior(s) to analyze")
         return
 
-    # ask for time slice
-    i, ok = QInputDialog.getDouble(self, "IRR - Cohen's Kappa (time-unit)", "Time unit (in seconds):", 1.0, 0.001, 86400, 3)
+    i, ok = QInputDialog.getDouble(self, input_title, "Time unit (in seconds):", 1.0, 0.001, 86400, 3)
     if not ok:
         return
     interval = util.float2decimal(i)
 
-    ok, msg, db_connector = db_functions.load_aggregated_events_in_db(
-        self.pj, parameters[cfg.SELECTED_SUBJECTS], selected_observations, parameters[cfg.SELECTED_BEHAVIORS]
+    pj_snap = async_workers.snapshot_project(self.pj, selected_observations)
+    obs_snap = list(selected_observations)
+    subjects_snap = list(parameters[cfg.SELECTED_SUBJECTS])
+    behaviors_snap = list(parameters[cfg.SELECTED_BEHAVIORS])
+    include_modifiers = bool(parameters[cfg.INCLUDE_MODIFIERS])
+    task_id = self.start_async_task(status_label) if hasattr(self, "start_async_task") else None
+
+    def _on_finished(payload: tuple[str, str, np.ndarray]) -> None:
+        if hasattr(self, "finish_async_task"):
+            self.finish_async_task("", task_id=task_id)
+        out, out2, _matrix = payload
+        text = out if len(obs_snap) == 2 else out2
+        if use_results_widget:
+            self.remove_closed_results_objects()
+            widget = dialog.Results_widget()
+            self.results_objects.append(widget)
+        else:
+            widget = dialog.Results_dialog()
+            self.results = widget
+        widget.setWindowTitle(result_title)
+        widget.ptText.setReadOnly(True)
+        widget.ptText.appendPlainText(text)
+        widget.show()
+
+    def _on_error(err: str) -> None:
+        if hasattr(self, "finish_async_task"):
+            self.finish_async_task("", task_id=task_id)
+        QMessageBox.critical(self, cfg.programName, f"Error during IRR analysis: {err}")
+
+    async_workers.run_in_thread_pool(
+        compute_pairwise_irr,
+        pj_snap,
+        obs_snap,
+        subjects_snap,
+        behaviors_snap,
+        interval,
+        include_modifiers,
+        metric_fn,
+        header_title,
+        interval_label,
+        on_finished=_on_finished,
+        on_error=_on_error,
     )
 
-    cursor = db_connector.cursor()
-    out = (
-        "Index of Inter-rater Reliability - Cohen's Kappa\n\n"
-        f"Interval time: {interval:.3f} s\n"
-        f"Selected subjects: {', '.join(parameters[cfg.SELECTED_SUBJECTS])}\n\n"
+
+def irr_cohen_kappa(self):
+    """
+    calculate the Inter-Rater Reliability index - Cohen's Kappa of 2 or more observations
+    https://en.wikipedia.org/wiki/Cohen%27s_kappa
+    """
+    _run_pairwise_irr(
+        self,
+        select_title="Select observations for IRR Cohen Kappa",
+        min_obs_warning="Select almost 2 observations for IRR analysis",
+        input_title="IRR - Cohen's Kappa (time-unit)",
+        header_title="Index of Inter-rater Reliability - Cohen's Kappa",
+        interval_label="Interval time",
+        metric_fn=cohen_kappa,
+        result_title="BORIS - IRR - Cohen's Kappa (time-unit) analysis results",
+        status_label="Computing Cohen's Kappa...",
+        use_results_widget=False,
     )
-
-    mem_done = []
-    irr_results = np.ones((len(selected_observations), len(selected_observations)))
-
-    for obs_id1 in selected_observations:
-        for obs_id2 in selected_observations:
-            if obs_id1 == obs_id2:
-                continue
-            if set([obs_id1, obs_id2]) not in mem_done:
-                K, msg = cohen_kappa(
-                    cursor,
-                    obs_id1,
-                    obs_id2,
-                    interval,
-                    parameters[cfg.SELECTED_SUBJECTS],
-                    parameters[cfg.INCLUDE_MODIFIERS],
-                )
-                irr_results[selected_observations.index(obs_id1), selected_observations.index(obs_id2)] = K
-                irr_results[selected_observations.index(obs_id2), selected_observations.index(obs_id1)] = K
-                out += msg + "\n=============\n"
-                mem_done.append(set([obs_id1, obs_id2]))
-
-    out2 = "\t{}\n".format("\t".join(list(selected_observations)))
-    for r in range(irr_results.shape[0]):
-        out2 += f"{selected_observations[r]}\t"
-        out2 += "\t".join(["%8.6f" % x for x in irr_results[r, :]]) + "\n"
-
-    self.results = dialog.Results_dialog()
-    self.results.setWindowTitle("BORIS - IRR - Cohen's Kappa (time-unit) analysis results")
-    self.results.ptText.setReadOnly(True)
-    if len(selected_observations) == 2:
-        self.results.ptText.appendPlainText(out)
-    else:
-        self.results.ptText.appendPlainText(out2)
-    self.results.show()
 
 
 def needleman_wunsch_identity(cursor, obsid1: str, obsid2: str, interval, selected_subjects: list, include_modifiers: bool):
@@ -530,104 +587,15 @@ def needleman_wunch(self):
     """
     calculate the Needleman-Wunsch similarity for 2 or more observations
     """
-
-    # ask user observations to analyze
-    _, selected_observations = select_observations.select_observations2(
-        self, mode=cfg.MULTIPLE, windows_title="Select observations for Needleman-Wunch identity"
-    )
-
-    if not selected_observations:
-        return
-    if len(selected_observations) < 2:
-        QMessageBox.information(self, cfg.programName, "You have to select at least 2 observations for Needleman-Wunsch similarity")
-        return
-
-    # check if coded behaviors are defined in ethogram
-    if project_functions.check_coded_behaviors_in_obs_list(self.pj, selected_observations):
-        return
-
-    # check if state events are paired
-    not_ok, selected_observations = project_functions.check_state_events(self.pj, selected_observations)
-    if not_ok or not selected_observations:
-        return
-
-    start_coding, end_coding, _ = observation_operations.coding_time(self.pj[cfg.OBSERVATIONS], selected_observations)
-
-    # exit with message if events do not have timestamp
-    if start_coding.is_nan():
-        QMessageBox.critical(
-            None,
-            cfg.programName,
-            ("This function is not available for observations with events that do not have timestamp"),
-            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
-            QMessageBox.StandardButton.NoButton,
-        )
-        return
-
-    parameters = select_subj_behav.choose_obs_subj_behav_category(
+    _run_pairwise_irr(
         self,
-        selected_observations,
-        start_coding=dec("NaN"),
-        end_coding=dec("NaN"),
-        show_include_modifiers=True,
-        show_exclude_non_coded_behaviors=False,
-        n_observations=len(selected_observations),
+        select_title="Select observations for Needleman-Wunch identity",
+        min_obs_warning="You have to select at least 2 observations for Needleman-Wunsch similarity",
+        input_title="Needleman-Wunsch similarity",
+        header_title="Needleman-Wunsch similarity",
+        interval_label="Time unit",
+        metric_fn=needleman_wunsch_identity,
+        result_title=f"{cfg.programName} - Needleman-Wunsch similarity",
+        status_label="Computing Needleman-Wunsch similarity...",
+        use_results_widget=True,
     )
-
-    if parameters == {}:
-        return
-
-    if not parameters[cfg.SELECTED_SUBJECTS] or not parameters[cfg.SELECTED_BEHAVIORS]:
-        QMessageBox.warning(None, cfg.programName, "Select subject(s) and behavior(s) to analyze")
-        return
-
-    # ask for time slice
-
-    i, ok = QInputDialog.getDouble(self, "Needleman-Wunsch similarity", "Time unit (in seconds):", 1.0, 0.001, 86400, 3)
-    if not ok:
-        return
-    interval = util.float2decimal(i)
-
-    ok, msg, db_connector = db_functions.load_aggregated_events_in_db(
-        self.pj, parameters[cfg.SELECTED_SUBJECTS], selected_observations, parameters[cfg.SELECTED_BEHAVIORS]
-    )
-
-    cursor = db_connector.cursor()
-    out = (
-        f"Needleman-Wunsch similarity\n\nTime unit: {interval:.3f} s\nSelected subjects: {', '.join(parameters[cfg.SELECTED_SUBJECTS])}\n\n"
-    )
-    mem_done = []
-    nws_results = np.ones((len(selected_observations), len(selected_observations)))
-
-    for obs_id1 in selected_observations:
-        for obs_id2 in selected_observations:
-            if obs_id1 == obs_id2:
-                continue
-            if set([obs_id1, obs_id2]) not in mem_done:
-                similarity, msg = needleman_wunsch_identity(
-                    cursor,
-                    obs_id1,
-                    obs_id2,
-                    interval,
-                    parameters[cfg.SELECTED_SUBJECTS],
-                    parameters[cfg.INCLUDE_MODIFIERS],
-                )
-                nws_results[selected_observations.index(obs_id1), selected_observations.index(obs_id2)] = similarity
-                nws_results[selected_observations.index(obs_id2), selected_observations.index(obs_id1)] = similarity
-                out += msg + "\n=============\n"
-                mem_done.append(set([obs_id1, obs_id2]))
-
-    out2 = "\t{}\n".format("\t".join(list(selected_observations)))
-    for r in range(nws_results.shape[0]):
-        out2 += f"{selected_observations[r]}\t"
-        out2 += "\t".join([f"{x:8.6f}" for x in nws_results[r, :]]) + "\n"
-
-    self.remove_closed_results_objects()
-    self.results_objects.append(dialog.Results_widget())
-    self.results_objects[-1].setWindowTitle(f"{cfg.programName} - Needleman-Wunsch similarity")
-    self.results_objects[-1].ptText.setReadOnly(True)
-    if len(selected_observations) == 2:
-        self.results_objects[-1].ptText.appendPlainText(out)
-    else:
-        self.results_objects[-1].ptText.appendPlainText(out2)
-    self.results_objects[-1].show()

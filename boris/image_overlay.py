@@ -70,3 +70,5 @@ def remove_image_overlay(self) -> None:
             logging.debug("Error removing image overlay")
     for n_player in keys_to_delete:
         del self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO][cfg.OVERLAY][n_player]
+    if keys_to_delete:
+        self.project_changed()

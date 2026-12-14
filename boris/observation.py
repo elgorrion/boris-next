@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMenu,
     QMessageBox,
+    QProgressDialog,
     QPushButton,
     QSizePolicy,
     QSpacerItem,
@@ -45,10 +46,12 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from . import async_workers, dialog, gui_utilities, plot_data_module, project_functions
 from . import config as cfg
-from . import dialog, gui_utilities, plot_data_module, project_functions
 from . import utilities as util
 from .observation_ui import Ui_Form
+
+logger = logging.getLogger(__name__)
 
 
 class AssignConverter(QDialog):
@@ -116,6 +119,8 @@ class Observation(QDialog, Ui_Form):
         self.observation_time_interval: tuple = [0, 0]
         self.mem_dir = ""
         self.test = None
+        self._probe_queue = None
+        self._probe_progress = None
 
         self.setupUi(self)
 
@@ -127,8 +132,6 @@ class Observation(QDialog, Ui_Form):
 
         # time offset
         self.cb_time_offset.stateChanged.connect(self.cb_time_offset_changed)
-        # date offset
-        """self.cb_date_offset.stateChanged.connect(self.cb_date_offset_changed)"""
 
         # observation type
         self.rb_media_files.toggled.connect(self.obs_type_changed)
@@ -149,25 +152,6 @@ class Observation(QDialog, Ui_Form):
         ]
 
         self.media_menu = QMenu()
-        # Add actions to the menu
-        """
-        self.action1 = QAction("with absolute path")
-        self.action2 = QAction("with relative path")
-        self.action3 = QAction("directory with absolute path")
-        self.action4 = QAction("directory with relative path")
-
-        self.menu.addAction(self.action1)
-        self.menu.addAction(self.action2)
-        self.menu.addAction(self.action3)
-        self.menu.addAction(self.action4)
-
-        # Connect actions to functions
-        self.action1.triggered.connect(lambda: self.add_media(mode="media abs path|with absolute path"))
-        self.action2.triggered.connect(lambda: self.add_media(mode="media rel path|with relative path"))
-        self.action3.triggered.connect(lambda: self.add_media(mode="dir abs path|with absolute path"))
-        self.action4.triggered.connect(lambda: self.add_media(mode="dir rel path|wih relative path"))
-        """
-
         self.media_menu.triggered.connect(lambda x: self.add_media(mode=x.statusTip()))
         self.add_button_menu(add_media_menu_items, self.media_menu)
         self.pbAddVideo.setMenu(self.media_menu)
@@ -181,19 +165,6 @@ class Observation(QDialog, Ui_Form):
         ]
 
         self.menu_data = QMenu()
-
-        # Add actions to the menu
-        """
-        self.data_action1 = QAction("with absolute path")
-        self.data_action2 = QAction("with relative path")
-        self.menu_data.addAction(self.data_action1)
-        self.menu_data.addAction(self.data_action2)
-
-        # Connect actions to functions
-        self.data_action1.triggered.connect(lambda: self.add_data_file(mode="data abs path|with absolute path"))
-        self.data_action2.triggered.connect(lambda: self.add_data_file(mode="data rel path|with relative path"))
-        """
-
         self.menu_data.triggered.connect(lambda x: self.add_data_file(mode=x.statusTip()))
         self.add_button_menu(data_menu_items, self.menu_data)
         self.pb_add_data_file.setMenu(self.menu_data)
@@ -910,79 +881,37 @@ class Observation(QDialog, Ui_Form):
         for row in range(self.twVideo1.rowCount()):
             if not pl.Path(self.twVideo1.item(row, cfg.MEDIA_FILE_PATH_IDX).text()).is_file():
                 media_not_found_list.append(self.twVideo1.item(row, cfg.MEDIA_FILE_PATH_IDX).text())
-
-        """
-        if media_list:
-            dlg = dialog.Results_dialog()
-            dlg.setWindowTitle("BORIS")
-            dlg.pbOK.setText("OK")
-            dlg.pbCancel.setVisible(False)
-            dlg.ptText.clear()
-            dlg.ptText.appendHtml(
-                (
-                    "Some media file(s) were not found:<br>"
-                    f"{'<br>'.join(media_list)}<br><br>"
-                    "You cannot select the <b>Use the media creation date/time option</b>."
-                )
-            )
-            dlg.ptText.moveCursor(QTextCursor.MoveOperation.Start)
-            ret = dlg.exec_()
-        """
-
-        """
-        not_tagged_media_list: list = []
-        for row in range(self.twVideo1.rowCount()):
-            if self.twVideo1.item(row, 2).text() not in media_not_found_list:
-                media_info = util.accurate_media_analysis(self.ffmpeg_bin, self.twVideo1.item(row, 2).text())
-                if cfg.MEDIA_CREATION_TIME not in media_info or media_info[cfg.MEDIA_CREATION_TIME] == cfg.NA:
-                    not_tagged_media_list.append(self.twVideo1.item(row, 2).text())
-                else:
-                    creation_time_epoch = int(dt.datetime.strptime(media_info[cfg.MEDIA_CREATION_TIME], "%Y-%m-%d %H:%M:%S").timestamp())
-                    self.media_creation_time[self.twVideo1.item(row, 2).text()] = creation_time_epoch
-
-        if not_tagged_media_list:
-            dlg = dialog.Results_dialog()
-            dlg.setWindowTitle("BORIS")
-            dlg.pbOK.setText("Yes")
-            dlg.pbCancel.setVisible(True)
-            dlg.pbCancel.setText("No")
-
-            dlg.ptText.clear()
-            dlg.ptText.appendHtml(
-                (
-                    "Some media file does not contain the <b>Creation date/time</b> metadata tag:<br>"
-                    f"{'<br>'.join(not_tagged_media_list)}<br><br>"
-                    "Use the media file date/time instead?"
-                )
-            )
-            dlg.ptText.moveCursor(QTextCursor.MoveOperation.Start)
-            ret = dlg.exec_()
-
-            if ret == 1:  #  use file creation time
-                for media in not_tagged_media_list:
-                    self.media_creation_time[media] = pl.Path(media).stat().st_ctime
-                return 0  # OK use media file creation date/time
-            else:
-                self.cb_media_creation_date_as_offset.setChecked(False)
-                self.media_creation_time = {}
-                return 1
-        else:
-            return 0  # OK all media have a 'creation time' tag
-        """
         return 0
+
+    def _stop_probe_queue(self) -> None:
+        if self._probe_queue is not None:
+            self._probe_queue.shutdown()
+            self._probe_queue = None
+        if self._probe_progress is not None:
+            self._probe_progress.blockSignals(True)
+            self._probe_progress.close()
+            self._probe_progress.deleteLater()
+            self._probe_progress = None
 
     def closeEvent(self, event):
         """
         close observation windows
         """
+        self._stop_probe_queue()
         if self.test is not None:
             self.test.close_plot()
             self.text = None
+        super().closeEvent(event)
+
+    def done(self, result):
+        self._stop_probe_queue()
+        super().done(result)
 
     def pbCancel_clicked(self):
         """
         observation creation cancelled
         """
+        self._stop_probe_queue()
         if self.test is not None:
             self.test.close_plot()
             self.text = None
@@ -1077,20 +1006,6 @@ class Observation(QDialog, Ui_Form):
                 )
                 return False
 
-            # check if more media in player #1 and media in other players
-            """
-            if len(players[1]) > 1 and set(players.keys()) != {1}:
-                QMessageBox.critical(
-                    self,
-                    cfg.programName,
-                    (
-                        "It is not possible to play another media synchronously "
-                        "when many media are queued in the first media player"
-                    ),
-                )
-                return False
-            """
-
             # check if more media enqueued on many players
             if len(set(players.keys())) > 1:  # many players used
                 if max([len(players[x]) for x in players]) > 1:
@@ -1157,14 +1072,6 @@ class Observation(QDialog, Ui_Form):
                     )
                     return False
 
-            # check media creation time tag in metadata
-            # Disable because the check will be made at the observation start
-            """
-            if self.cb_media_creation_date_as_offset.isChecked():
-                if self.check_creation_date():
-                    return False
-            """
-
             # check media creation date time (if option enabled)
             if self.check_media_creation_date():
                 return False
@@ -1199,17 +1106,6 @@ class Observation(QDialog, Ui_Form):
                 )
                 return False
 
-        # check if numeric indep variable values are numeric
-        for row in range(self.twIndepVariables.rowCount()):
-            if self.twIndepVariables.item(row, 1).text() == cfg.NUMERIC:
-                if self.twIndepVariables.item(row, 2).text() and not is_numeric(self.twIndepVariables.item(row, 2).text()):
-                    QMessageBox.critical(
-                        self,
-                        cfg.programName,
-                        f"The <b>{self.twIndepVariables.item(row, 0).text()}</b> variable must be numeric!",
-                    )
-                    return False
-
         return True
 
     def pbLaunch_clicked(self):
@@ -1236,24 +1132,8 @@ class Observation(QDialog, Ui_Form):
         else:
             self.state = "refused"
 
-    def check_media(self, file_path: str, mode: str) -> tuple:
-        """
-        check media and add them to list view if duration > 0
-
-        Args:
-            file_path (str): media file path to be checked
-            mode (str): mode for adding media file
-
-        Returns:
-             bool: False if file is media else True
-             str: error message or empty string
-        """
-
-        logging.debug(f"check_media function for {file_path}")
-
-        media_info = util.accurate_media_analysis(self.ffmpeg_bin, file_path)
-
-        logging.debug(f"{media_info=}")
+    def _apply_media_info(self, file_path: str, mode: str, media_info: dict) -> tuple[bool, str]:
+        logger.debug(f"{media_info=}")
 
         if "error" in media_info:
             return (True, media_info["error"])
@@ -1263,9 +1143,7 @@ class Observation(QDialog, Ui_Form):
 
         if media_info["duration"] > 0:
             if " rel " in mode:
-                # convert to relative path (relative to BORIS project file)
                 file_path = str(pl.Path(file_path).relative_to(pl.Path(self.project_path).parent))
-
             self.mediaDurations[file_path] = float(media_info["duration"])
         elif media_info["has_video"] is False and media_info["audio_duration"] and media_info["audio_duration"] != "NA":
             self.mediaDurations[file_path] = float(media_info["audio_duration"])
@@ -1276,10 +1154,17 @@ class Observation(QDialog, Ui_Form):
         self.mediaHasVideo[file_path] = media_info["has_video"]
         self.mediaHasAudio[file_path] = media_info["has_audio"]
 
-        logging.debug(f"{file_path=}")
-
+        logger.debug(f"{file_path=}")
         self.add_media_to_listview(file_path)
         return (False, "")
+
+    def check_media(self, file_path: str, mode: str) -> tuple:
+        """
+        check media and add them to list view if duration > 0
+        """
+        logger.debug(f"check_media function for {file_path}")
+        media_info = util.accurate_media_analysis(self.ffmpeg_bin, file_path)
+        return self._apply_media_info(file_path, mode, media_info)
 
     def update_media_options(self):
         """
@@ -1334,59 +1219,111 @@ class Observation(QDialog, Ui_Form):
         else:
             fd.setDirectory(os.path.expanduser("~") if (" abs " in mode) else str(pl.Path(self.project_path).parent))
 
+        paths: list[str] = []
+        dir_name = ""
+
         if "media " in mode:
             file_paths, _ = fd.getOpenFileNames(self, "Add media file(s)", "", "All files (*)")
-
             logging.debug(f"{file_paths=}")
-
-            if file_paths:
-                # store directory for next usage
-                self.mem_dir = str(pl.Path(file_paths[0]).parent)
-                # check if media dir in contained in the BORIS file project dir
-                if " rel " in mode:
-                    try:
-                        pl.Path(file_paths[0]).parent.relative_to(pl.Path(self.project_path).parent)
-                    except ValueError:
-                        QMessageBox.critical(
-                            self,
-                            cfg.programName,
-                            f"The directory <b>{pl.Path(file_paths[0]).parent}</b> is not contained in <b>{pl.Path(self.project_path).parent}</b>.",
-                        )
-                        return
-
-                for file_path in file_paths:
-                    (error, msg) = self.check_media(file_path, mode)
-                    if error:
-                        QMessageBox.critical(self, cfg.programName, f"<b>{file_path}</b>. {msg}")
-
-        if "dir " in mode:  # add media from dir
-            dir_name = fd.getExistingDirectory(self, "Select directory")
-            if dir_name:
-                response = ""
-                for file_path in sorted(pl.Path(dir_name).glob("*")):
-                    if not file_path.is_file():
-                        continue
-                    (error, msg) = self.check_media(str(file_path), mode)
-                    if error:
-                        if response != "Skip all non media files":
-                            response = dialog.MessageDialog(
-                                cfg.programName,
-                                f"<b>{file_path}</b> {msg}",
-                                ("Continue", "Skip all non media files", cfg.CANCEL),
-                            )
-                            if response == cfg.CANCEL:
-                                break
-                # ask to use directory name / path as observation id
-                if response != cfg.CANCEL:
-                    selected_obs_id = dialog.MessageDialog(
+            if not file_paths:
+                self.update_media_options()
+                return
+            self.mem_dir = str(pl.Path(file_paths[0]).parent)
+            if " rel " in mode:
+                try:
+                    pl.Path(file_paths[0]).parent.relative_to(pl.Path(self.project_path).parent)
+                except ValueError:
+                    QMessageBox.critical(
+                        self,
                         cfg.programName,
-                        "Select the observation id",
-                        (dir_name, str(pl.Path(dir_name).name), cfg.CANCEL),
+                        f"The directory <b>{pl.Path(file_paths[0]).parent}</b> is not contained in <b>{pl.Path(self.project_path).parent}</b>.",
                     )
-                    if selected_obs_id != cfg.CANCEL:
-                        self.leObservationId.setText(selected_obs_id)
+                    return
+            paths = list(file_paths)
 
-        self.update_media_options()
+        elif "dir " in mode:  # add media from dir
+            dir_name = fd.getExistingDirectory(self, "Select directory")
+            if not dir_name:
+                self.update_media_options()
+                return
+            paths = [str(p) for p in sorted(pl.Path(dir_name).glob("*")) if p.is_file()]
+            if not paths:
+                selected_obs_id = dialog.MessageDialog(
+                    cfg.programName,
+                    "Select the observation id",
+                    (dir_name, str(pl.Path(dir_name).name), cfg.CANCEL),
+                )
+                if selected_obs_id != cfg.CANCEL:
+                    self.leObservationId.setText(selected_obs_id)
+                self.update_media_options()
+                return
+
+        self._probe_media_async(paths, mode, dir_name)
+
+    def _probe_media_async(self, paths: list[str], mode: str, dir_name: str = "") -> None:
+        self._stop_probe_queue()
+        queue = async_workers.MediaProbeQueue(self.ffmpeg_bin, paths, parent=self)
+        progress = QProgressDialog("Probing media files...", "Cancel", 0, len(paths), self)
+        progress.setWindowTitle(cfg.programName)
+        progress.setWindowModality(Qt.WindowModality.NonModal)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setMinimumDuration(0)
+        progress.canceled.connect(queue.cancel)
+
+        self._probe_queue = queue
+        self._probe_progress = progress
+
+        def _cleanup() -> None:
+            if self._probe_queue is queue:
+                self._probe_queue = None
+            if self._probe_progress is progress:
+                self._probe_progress = None
+            progress.blockSignals(True)
+            progress.close()
+            progress.deleteLater()
+            queue.deleteLater()
+
+        def _on_progress(done: int, total: int, path: str) -> None:
+            progress.setLabelText(f"Probing media files ({done}/{total}): {pl.Path(path).name}")
+            progress.setValue(done)
+
+        def _on_finished(results: dict) -> None:
+            _cleanup()
+            response = ""
+            for file_path in paths:
+                error, msg = self._apply_media_info(file_path, mode, results.get(file_path, {"error": "Media analysis failed"}))
+                if not error:
+                    continue
+                if "media " in mode:
+                    QMessageBox.critical(self, cfg.programName, f"<b>{file_path}</b>. {msg}")
+                elif response != "Skip all non media files":
+                    response = dialog.MessageDialog(
+                        cfg.programName,
+                        f"<b>{file_path}</b> {msg}",
+                        ("Continue", "Skip all non media files", cfg.CANCEL),
+                    )
+                    if response == cfg.CANCEL:
+                        break
+            if dir_name and response != cfg.CANCEL:
+                selected_obs_id = dialog.MessageDialog(
+                    cfg.programName,
+                    "Select the observation id",
+                    (dir_name, str(pl.Path(dir_name).name), cfg.CANCEL),
+                )
+                if selected_obs_id != cfg.CANCEL:
+                    self.leObservationId.setText(selected_obs_id)
+            self.update_media_options()
+
+        def _on_canceled() -> None:
+            _cleanup()
+            self.update_media_options()
+
+        queue.progress.connect(_on_progress)
+        queue.finished.connect(_on_finished)
+        queue.canceled.connect(_on_canceled)
+        progress.show()
+        queue.start()
 
     def add_media_to_listview(self, file_name):
         """

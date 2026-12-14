@@ -21,6 +21,7 @@ Copyright 2012-2026 Olivier Friard
 
 """
 
+import contextlib
 import logging
 import math
 import sqlite3
@@ -63,87 +64,64 @@ def load_events_in_db(
     ]
 
     db = sqlite3.connect(":memory:", isolation_level=None)
-
-    """
-    import os
-    os.system("rm /tmp/ramdisk/events.sqlite")
-    db = sqlite3.connect("/tmp/ramdisk/events.sqlite", isolation_level=None)
-    """
-
-    db.row_factory = sqlite3.Row
-    cursor = db.cursor()
-    cursor.execute(
-        (
-            "CREATE TABLE events (observation TEXT, "
-            "subject TEXT, "
-            "code TEXT, "
-            "type TEXT, "
-            "modifiers TEXT, "
-            "occurence FLOAT, "
-            "comment TEXT,"
-            "image_index INTEGER,"
-            "image_path TEXT)"
+    try:
+        db.row_factory = sqlite3.Row
+        cursor = db.cursor()
+        cursor.execute(
+            "CREATE TABLE events (observation TEXT, subject TEXT, code TEXT, type TEXT, "
+            "modifiers TEXT, occurence FLOAT, comment TEXT, image_index INTEGER, image_path TEXT)"
         )
-    )
+        for col in ("observation", "subject", "code", "modifiers"):
+            cursor.execute(f"CREATE INDEX {col}_idx ON events({col})")
 
-    cursor.execute("CREATE INDEX observation_idx ON events(observation)")
-    cursor.execute("CREATE INDEX subject_idx ON events(subject)")
-    cursor.execute("CREATE INDEX code_idx ON events(code)")
-    cursor.execute("CREATE INDEX modifiers_idx ON events(modifiers)")
-
-    for subject_to_analyze in selected_subjects:
-        for obs_id in selected_observations:
-            for event in pj[cfg.OBSERVATIONS][obs_id][cfg.EVENTS]:
-                if event[cfg.EVENT_BEHAVIOR_FIELD_IDX] in selected_behaviors:
-                    # extract time, code, modifier and comment (time:0, subject:1, code:2, modifier:3, comment:4)
-                    if (subject_to_analyze == cfg.NO_FOCAL_SUBJECT and event[cfg.EVENT_SUBJECT_FIELD_IDX] == "") or (
-                        event[cfg.EVENT_SUBJECT_FIELD_IDX] == subject_to_analyze
-                    ):
-                        if pj[cfg.OBSERVATIONS][obs_id][cfg.TYPE] in (cfg.MEDIA, cfg.LIVE):
-                            cursor.execute(
-                                (
-                                    "INSERT INTO events "
-                                    "(observation, subject, code, type, modifiers, occurence, comment, image_index) "
-                                    "VALUES (?,?,?,?,?,?,?,?)"
-                                ),
-                                (
-                                    obs_id,
-                                    cfg.NO_FOCAL_SUBJECT
-                                    if event[cfg.EVENT_SUBJECT_FIELD_IDX] == ""
-                                    else event[cfg.EVENT_SUBJECT_FIELD_IDX],
-                                    event[cfg.EVENT_BEHAVIOR_FIELD_IDX],
-                                    cfg.STATE if event[cfg.EVENT_BEHAVIOR_FIELD_IDX] in state_behaviors_codes else cfg.POINT,
-                                    event[cfg.EVENT_MODIFIER_FIELD_IDX],
-                                    float(event[cfg.EVENT_TIME_FIELD_IDX]) if not math.isnan(event[cfg.EVENT_TIME_FIELD_IDX]) else None,
-                                    event[cfg.EVENT_COMMENT_FIELD_IDX],
-                                    # frame index or NA
-                                    event_operations.read_event_field(event, pj[cfg.OBSERVATIONS][obs_id][cfg.TYPE], cfg.FRAME_INDEX),
-                                ),
-                            )
-
-                        if pj[cfg.OBSERVATIONS][obs_id][cfg.TYPE] == cfg.IMAGES:
-                            cursor.execute(
-                                (
-                                    "INSERT INTO events "
-                                    "(observation, subject, code, type, modifiers, occurence, comment, image_index, image_path) "
-                                    "VALUES (?,?,?,?,?,?,?,?,?)"
-                                ),
-                                (
-                                    obs_id,
-                                    cfg.NO_FOCAL_SUBJECT
-                                    if event[cfg.EVENT_SUBJECT_FIELD_IDX] == ""
-                                    else event[cfg.EVENT_SUBJECT_FIELD_IDX],
-                                    event[cfg.EVENT_BEHAVIOR_FIELD_IDX],
-                                    cfg.STATE if event[cfg.EVENT_BEHAVIOR_FIELD_IDX] in state_behaviors_codes else cfg.POINT,
-                                    event[cfg.EVENT_MODIFIER_FIELD_IDX],
-                                    float(event[cfg.EVENT_TIME_FIELD_IDX]) if not math.isnan(event[cfg.EVENT_TIME_FIELD_IDX]) else None,
-                                    event[cfg.EVENT_COMMENT_FIELD_IDX],
-                                    event[cfg.PJ_OBS_FIELDS[cfg.IMAGES][cfg.IMAGE_INDEX]],
-                                    event[cfg.PJ_OBS_FIELDS[cfg.IMAGES][cfg.IMAGE_PATH]],
-                                ),
-                            )
-
-    db.commit()
+        for subject_to_analyze in selected_subjects:
+            for obs_id in selected_observations:
+                obs = pj[cfg.OBSERVATIONS][obs_id]
+                obs_type = obs[cfg.TYPE]
+                for event in obs[cfg.EVENTS]:
+                    if event[cfg.EVENT_BEHAVIOR_FIELD_IDX] not in selected_behaviors:
+                        continue
+                    ev_subj = event[cfg.EVENT_SUBJECT_FIELD_IDX]
+                    if not ((subject_to_analyze == cfg.NO_FOCAL_SUBJECT and ev_subj == "") or ev_subj == subject_to_analyze):
+                        continue
+                    subj_val = cfg.NO_FOCAL_SUBJECT if ev_subj == "" else ev_subj
+                    ev_code = event[cfg.EVENT_BEHAVIOR_FIELD_IDX]
+                    ev_type = cfg.STATE if ev_code in state_behaviors_codes else cfg.POINT
+                    ev_time = float(event[cfg.EVENT_TIME_FIELD_IDX]) if not math.isnan(event[cfg.EVENT_TIME_FIELD_IDX]) else None
+                    if obs_type in (cfg.MEDIA, cfg.LIVE):
+                        cursor.execute(
+                            "INSERT INTO events (observation, subject, code, type, modifiers, occurence, comment, image_index) VALUES (?,?,?,?,?,?,?,?)",
+                            (
+                                obs_id,
+                                subj_val,
+                                ev_code,
+                                ev_type,
+                                event[cfg.EVENT_MODIFIER_FIELD_IDX],
+                                ev_time,
+                                event[cfg.EVENT_COMMENT_FIELD_IDX],
+                                event_operations.read_event_field(event, obs_type, cfg.FRAME_INDEX),
+                            ),
+                        )
+                    elif obs_type == cfg.IMAGES:
+                        cursor.execute(
+                            "INSERT INTO events (observation, subject, code, type, modifiers, occurence, comment, image_index, image_path) "
+                            "VALUES (?,?,?,?,?,?,?,?,?)",
+                            (
+                                obs_id,
+                                subj_val,
+                                ev_code,
+                                ev_type,
+                                event[cfg.EVENT_MODIFIER_FIELD_IDX],
+                                ev_time,
+                                event[cfg.EVENT_COMMENT_FIELD_IDX],
+                                event[cfg.PJ_OBS_FIELDS[cfg.IMAGES][cfg.IMAGE_INDEX]],
+                                event[cfg.PJ_OBS_FIELDS[cfg.IMAGES][cfg.IMAGE_PATH]],
+                            ),
+                        )
+        db.commit()
+    except Exception:
+        db.close()
+        raise
     return cursor
 
 
@@ -204,114 +182,62 @@ def load_aggregated_events_in_db(
     ]
 
     db = sqlite3.connect(":memory:")
-
-    # only for debugging
-    """
-    import os
-    os.system("rm /tmp/ramdisk/aggregated_events.sqlite")
-    db = sqlite3.connect("/tmp/ramdisk/aggregated_events.sqlite", isolation_level=None)
-    """
-
-    db.row_factory = sqlite3.Row
-    cursor2 = db.cursor()
-    cursor2.execute(
-        (
-            "CREATE TABLE aggregated_events "
-            "(id INTEGER PRIMARY KEY ASC, "
-            "observation TEXT, "
-            "subject TEXT, "
-            "behavior TEXT, "
-            "type TEXT, "
-            "modifiers TEXT, "
-            "start FLOAT, "
-            "stop FLOAT, "
-            "comment TEXT, "
-            "comment_stop TEXT,"
-            "image_index_start INTEGER,"
-            "image_index_stop INTEGER,"
-            "image_path_start TEXT,"
-            "image_path_stop TEXT)"
+    try:
+        db.row_factory = sqlite3.Row
+        cursor2 = db.cursor()
+        cursor2.execute(
+            "CREATE TABLE aggregated_events (id INTEGER PRIMARY KEY ASC, observation TEXT, subject TEXT, behavior TEXT, "
+            "type TEXT, modifiers TEXT, start FLOAT, stop FLOAT, comment TEXT, comment_stop TEXT, "
+            "image_index_start INTEGER, image_index_stop INTEGER, image_path_start TEXT, image_path_stop TEXT)"
         )
-    )
+        for col in ("observation", "subject", "behavior", "modifiers"):
+            cursor2.execute(f"CREATE INDEX {col}_idx ON aggregated_events({col})")
 
-    cursor2.execute("CREATE INDEX observation_idx ON aggregated_events(observation)")
-    cursor2.execute("CREATE INDEX subject_idx ON aggregated_events(subject)")
-    cursor2.execute("CREATE INDEX behavior_idx ON aggregated_events(behavior)")
-    cursor2.execute("CREATE INDEX modifiers_idx ON aggregated_events(modifiers)")
+        insert_sql = (
+            "INSERT INTO aggregated_events (observation, subject, behavior, type, modifiers, start, stop, comment, "
+            "comment_stop, image_index_start, image_index_stop, image_path_start, image_path_stop) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
+        )
 
-    # too slow! cursor1 = load_events_in_db(pj, selected_subjects, selected_observations, selected_behaviors)
-
-    insert_sql = (
-        "INSERT INTO aggregated_events (observation, subject, behavior, type, modifiers, "
-        "                               start, stop, comment, comment_stop, "
-        "image_index_start, image_index_stop, image_path_start, image_path_stop) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
-    )
-
-    for obs_id in selected_observations:
-        cursor1 = load_events_in_db(pj, selected_subjects, [obs_id], selected_behaviors)
-
-        for subject in selected_subjects:
-            for behavior in selected_behaviors:
-                cursor1.execute(
-                    "SELECT DISTINCT modifiers FROM events WHERE subject=? AND code=? ORDER BY modifiers",
-                    (
-                        subject,
-                        behavior,
-                    ),
-                )
-
-                rows_distinct_modifiers = list(x[0] for x in cursor1.fetchall())
-
-                for distinct_modifiers in rows_distinct_modifiers:
-                    cursor1.execute(
-                        (
-                            "SELECT occurence, comment, image_index, image_path FROM events "
-                            "WHERE subject = ? AND code = ? AND modifiers = ? ORDER by occurence"
-                        ),
-                        (subject, behavior, distinct_modifiers),
-                    )
-                    rows = list(cursor1.fetchall())
-
-                    for idx, row in enumerate(rows):
-                        if behavior in point_behaviors_codes:
-                            data = (
-                                obs_id,
-                                subject,
-                                behavior,
-                                cfg.POINT,
-                                distinct_modifiers,
-                                row["occurence"],
-                                row["occurence"],
-                                row["comment"],
-                                "",  # no stop comment for point event
-                                row["image_index"],
-                                row["image_index"],
-                                row["image_path"],
-                                row["image_path"],
+        for obs_id in selected_observations:
+            cursor1 = load_events_in_db(pj, selected_subjects, [obs_id], selected_behaviors)
+            with contextlib.closing(cursor1.connection):
+                for subject in selected_subjects:
+                    for behavior in selected_behaviors:
+                        cursor1.execute(
+                            "SELECT DISTINCT modifiers FROM events WHERE subject=? AND code=? ORDER BY modifiers",
+                            (subject, behavior),
+                        )
+                        for distinct_modifiers in [x[0] for x in cursor1.fetchall()]:
+                            cursor1.execute(
+                                "SELECT occurence, comment, image_index, image_path FROM events "
+                                "WHERE subject = ? AND code = ? AND modifiers = ? ORDER by occurence",
+                                (subject, behavior, distinct_modifiers),
                             )
-                            cursor2.execute(insert_sql, data)
-
-                        if behavior in state_behaviors_codes:
-                            if idx % 2 == 0:
-                                data = (
-                                    obs_id,
-                                    subject,
-                                    behavior,
-                                    cfg.STATE,
-                                    distinct_modifiers,
-                                    row["occurence"],
-                                    rows[idx + 1]["occurence"],
-                                    row["comment"],
-                                    rows[idx + 1]["comment"],
-                                    row["image_index"],
-                                    rows[idx + 1]["image_index"],
-                                    row["image_path"],
-                                    rows[idx + 1]["image_path"],
-                                )
-
-                                cursor2.execute(insert_sql, data)
-
-    db.commit()
+                            rows = list(cursor1.fetchall())
+                            for idx, row in enumerate(rows):
+                                if behavior in point_behaviors_codes:
+                                    cursor2.execute(
+                                        insert_sql,
+                                        (
+                                            obs_id, subject, behavior, cfg.POINT, distinct_modifiers,
+                                            row["occurence"], row["occurence"], row["comment"], "",
+                                            row["image_index"], row["image_index"], row["image_path"], row["image_path"],
+                                        ),
+                                    )
+                                if behavior in state_behaviors_codes and idx % 2 == 0:
+                                    nxt = rows[idx + 1]
+                                    cursor2.execute(
+                                        insert_sql,
+                                        (
+                                            obs_id, subject, behavior, cfg.STATE, distinct_modifiers,
+                                            row["occurence"], nxt["occurence"], row["comment"], nxt["comment"],
+                                            row["image_index"], nxt["image_index"], row["image_path"], nxt["image_path"],
+                                        ),
+                                    )
+        db.commit()
+    except Exception:
+        db.close()
+        raise
 
     return True, "", db

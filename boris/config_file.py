@@ -130,7 +130,7 @@ def read(self) -> None:
         logger.debug(f"Autosave: {self.config_param['automatic_backup']}")
         # activate or desactivate autosave timer
         if self.config_param["automatic_backup"]:
-            self.automaticBackupTimer.start(self.automaticBackup * 60000)
+            self.automaticBackupTimer.start(self.config_param["automatic_backup"] * 60000)
         else:
             self.automaticBackupTimer.stop()
 

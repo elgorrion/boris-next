@@ -558,56 +558,6 @@ def point_behavior_codes(ethogram: dict) -> list:
     return [ethogram[x][cfg.BEHAVIOR_CODE] for x in ethogram if ethogram[x][cfg.TYPE] in (cfg.POINT_EVENT, cfg.POINT_EVENT_WITH_CODING_MAP)]
 
 
-def group_events(pj: dict, obs_id: str, include_modifiers: bool = False) -> dict:
-    """
-    group events by subject, behavior, modifier (if required)
-
-    result is a dict like:
-
-    {(subject, behavior, ""): list of tuple (start: Decimal, end: Decimal)}
-
-    or with modifiers:
-
-    {(subject, behavior, modifier): list of tuple (start: Decimal, end: Decimal)}
-
-    in case of point events start=end
-    """
-
-    try:
-        state_events_list = state_behavior_codes(pj[cfg.ETHOGRAM])
-        point_events_list = point_behavior_codes(pj[cfg.ETHOGRAM])
-        mem_behav = {}
-        intervals_behav = {}
-
-        for event in pj[cfg.OBSERVATIONS][obs_id][cfg.EVENTS]:
-            time_ = event[cfg.EVENT_TIME_FIELD_IDX]
-            subject = event[cfg.EVENT_SUBJECT_FIELD_IDX]
-            code = event[cfg.EVENT_BEHAVIOR_FIELD_IDX]
-            modifier = event[cfg.EVENT_MODIFIER_FIELD_IDX] if include_modifiers else ""
-
-            # check if code is state
-            if code in state_events_list:
-                if (subject, code, modifier) in mem_behav and mem_behav[(subject, code, modifier)]:
-                    if (subject, code, modifier) not in intervals_behav:
-                        intervals_behav[(subject, code, modifier)] = []
-                    intervals_behav[(subject, code, modifier)].append((mem_behav[(subject, code, modifier)], time_))
-
-                    mem_behav[(subject, code, modifier)] = 0
-                else:
-                    mem_behav[(subject, code, modifier)] = time_
-
-            # check if code is state
-            if code in point_events_list:
-                if (subject, code, modifier) not in intervals_behav:
-                    intervals_behav[(subject, code, modifier)] = []
-                intervals_behav[(subject, code, modifier)].append((time_, time_))
-
-        return intervals_behav
-
-    except Exception:
-        return {"error": ""}
-
-
 def flatten_list(nested_list) -> list:
     """
     Flatten a list of lists.
@@ -728,13 +678,6 @@ def get_current_points_by_subject(
                 # and abs(x[EVENT_TIME_FIELD_IDX] - time) <= tolerance
                 and time <= x[cfg.EVENT_TIME_FIELD_IDX] < (time + tolerance)
             ]
-
-            # else:
-            #    point_events = [x[EVENT_BEHAVIOR_FIELD_IDX] for x in events
-            #                    if x[EVENT_SUBJECT_FIELD_IDX] == subjects[idx]["name"]
-            #                    and x[EVENT_BEHAVIOR_FIELD_IDX] == sbc
-            #                   # and abs(x[EVENT_TIME_FIELD_IDX] - time) <= tolerance
-            #                    and time <= x[EVENT_TIME_FIELD_IDX] < (time + tolerance)]
             for point_event in point_events:
                 current_points[idx].append(point_event)
 
@@ -769,12 +712,6 @@ def check_txt_file(file_name: str) -> dict:
             for row in reader:
                 if not row:
                     continue
-                """
-                if len(row) not in rows_len:
-                    rows_len.append(len(row))
-                    if len(rows_len) > 1:
-                        break
-                """
                 rows_len.append(len(row))
 
         rows_number = len(rows_len)
@@ -1320,49 +1257,14 @@ def get_systeminfo(argv=None) -> str:
     return system_info
 
 
-def ffprobe_media_analysis(ffmpeg_bin: str, file_name: str) -> dict:
-    """
-    analyse video parameters with ffprobe (if available)
-
-    Args:
-        ffmpeg_bin (str): ffmpeg path
-        file_name (str): path of media file
-
-    Returns:
-        dict
-    """
-
-    # check ffprobe executable in same place than ffmpeg
-    ffprobe_bin = ffmpeg_bin.replace("ffmpeg", "ffprobe")
-    if not Path(ffprobe_bin).is_file():
-        if which(ffprobe_bin) is None:
-            return {"error": "ffprobe not found"}
-
-    command = [
-        ffprobe_bin,
-        "-hide_banner",
-        "-v",
-        "error",
-        "-print_format",
-        "json",
-        "-show_format",
-        "-show_streams",
-        file_name,
-    ]
-
-    try:
-        p = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False)
-        out, error = p.communicate()
-    except OSError as e:
-        return {"error": str(e)}
-    if error:
-        if b"invalid data" in error:
-            return {"error": f"{error}"}
+def parse_ffprobe_output(stdout_bytes: bytes, file_name: str, stderr_bytes: bytes = b"") -> dict:
+    """Parse JSON stdout and stderr from ffprobe into BORIS media metadata."""
+    if stderr_bytes and b"invalid data" in stderr_bytes:
+        return {"error": f"{stderr_bytes}"}
 
     try:
         hasVideo = False
         hasAudio = False
-        """bitrate = None"""
         video_bitrate = None
         audio_bitrate = []
         resolution = None
@@ -1375,7 +1277,7 @@ def ffprobe_media_analysis(ffmpeg_bin: str, file_name: str) -> dict:
         audio_codec = None
         video_codec = None
 
-        video_param = json.loads(out.decode("utf-8"))
+        video_param = json.loads(stdout_bytes.decode("utf-8"))
         if "size" in video_param["format"]:
             size = int(video_param["format"]["size"])
 
@@ -1385,16 +1287,6 @@ def ffprobe_media_analysis(ffmpeg_bin: str, file_name: str) -> dict:
                 video_bitrate = int(stream["bit_rate"]) if "bit_rate" in stream else None
                 resolution = f"{stream['width']}x{stream['height']}"
 
-                """
-                if "avg_frame_rate" in stream:
-                    if stream["avg_frame_rate"] == "0/0":
-                        fps = 0
-                    else:
-                        try:
-                            fps = eval(stream["avg_frame_rate"])
-                        except Exception:
-                            fps = 0
-                """
                 if "r_frame_rate" in stream:
                     if stream["r_frame_rate"] == "0/0":
                         fps = 0
@@ -1425,19 +1317,16 @@ def ffprobe_media_analysis(ffmpeg_bin: str, file_name: str) -> dict:
             if stream["codec_type"] == "audio":
                 hasAudio = True
                 sample_rate = float(stream["sample_rate"]) if "sample_rate" in stream else cfg.NA
-                # TODO manage audio_duration parameter
                 audio_duration = float(stream["duration"]) if "duration" in stream else cfg.NA
                 audio_codec = stream["codec_long_name"]
                 audio_bitrate.append(int(stream.get("bit_rate", 0)))
 
-        # check duration
         if duration is None:
             if "duration" in video_param["format"]:
                 duration = float(video_param["format"]["duration"])
             else:
                 duration = 0
 
-        # check bit rate
         if "bit_rate" in video_param["format"]:
             all_bitrate = int(video_param["format"]["bit_rate"])
         else:
@@ -1446,10 +1335,8 @@ def ffprobe_media_analysis(ffmpeg_bin: str, file_name: str) -> dict:
         if video_bitrate is None and all_bitrate is not None:
             video_bitrate = all_bitrate - sum(audio_bitrate)
 
-        # extract format long name
         format_long_name = video_param["format"]["format_long_name"] if "format_long_name" in video_param["format"] else cfg.NA
 
-        # extract creation time ("creation_time": "2023-03-22T16:50:32.000000Z")
         creation_time = cfg.NA
         if "tags" in video_param["format"] and "creation_time" in video_param["format"]["tags"]:
             creation_time = video_param["format"]["tags"]["creation_time"].replace("T", " ")
@@ -1479,6 +1366,116 @@ def ffprobe_media_analysis(ffmpeg_bin: str, file_name: str) -> dict:
         return {"error": str(e)}
 
 
+def parse_ffmpeg_output(stderr_bytes: bytes, file_name: str) -> dict:
+    """Parse stderr output from `ffmpeg -hide_banner -i <file>` into BORIS media metadata."""
+    duration, fps, hasVideo, hasAudio, bitrate = 0, 0, False, False, None
+    rows = stderr_bytes.split(b"\n")
+
+    for row in rows:
+        if b"No such file or directory" in row:
+            return {"error": "No such file or directory"}
+        if b"Invalid data found when processing input" in row:
+            return {"error": "This file does not seem to be a media file"}
+
+    try:
+        for row in rows:
+            if b"Duration" in row:
+                duration = time2seconds(row.split(b"Duration: ")[1].split(b",")[0].strip().decode("utf-8"))
+                break
+    except (ValueError, TypeError, IndexError, UnicodeDecodeError):
+        duration = 0
+
+    try:
+        for row in rows:
+            if b"bitrate:" in row:
+                re_results = re.search(b"bitrate: (.{1,10}) kb", row, re.IGNORECASE)
+                if re_results:
+                    bitrate = int(re_results.group(1).strip()) * 1000
+                break
+    except (ValueError, TypeError, IndexError):
+        bitrate = None
+
+    fps = 0
+    try:
+        for row in rows:
+            if b" fps," in row:
+                re_results = re.search(b", (.{1,10}) fps,", row, re.IGNORECASE)
+                if re_results:
+                    fps = dec(re_results.group(1).strip().decode("utf-8"))
+                    break
+    except (ArithmeticError, ValueError, TypeError, IndexError, UnicodeDecodeError):
+        fps = 0
+
+    hasVideo, resolution = False, None
+    try:
+        for row in rows:
+            if b"Stream #" in row and b"Video:" in row:
+                hasVideo = True
+                re_results = re.search(rb"\d{3,5}x\d{3,5}", row, re.IGNORECASE)
+                if re_results:
+                    resolution = re_results.group(0).decode("utf-8")
+                break
+    except (ValueError, TypeError, UnicodeDecodeError):
+        hasVideo, resolution = False, None
+
+    hasAudio = any(b"Stream #" in row and b"Audio:" in row for row in rows)
+
+    if not hasVideo and not hasAudio:
+        return {"error": "This file does not seem to be a media file"}
+
+    return {
+        "analysis_program": "ffmpeg",
+        "frames_number": int(fps * duration),
+        "duration_ms": duration * 1000,
+        "duration": duration,
+        "audio_duration": cfg.NA,
+        "fps": fps,
+        "has_video": hasVideo,
+        "has_audio": hasAudio,
+        "bitrate": bitrate,
+        "resolution": resolution,
+        "format_long_name": "",
+    }
+
+
+def ffprobe_media_analysis(ffmpeg_bin: str, file_name: str) -> dict:
+    """
+    analyse video parameters with ffprobe (if available)
+
+    Args:
+        ffmpeg_bin (str): ffmpeg path
+        file_name (str): path of media file
+
+    Returns:
+        dict
+    """
+
+    # check ffprobe executable in same place than ffmpeg
+    ffprobe_bin = ffmpeg_bin.replace("ffmpeg", "ffprobe")
+    if not Path(ffprobe_bin).is_file() and which(ffprobe_bin) is None:
+        return {"error": "ffprobe not found"}
+
+    command = [
+        ffprobe_bin,
+        "-hide_banner",
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        file_name,
+    ]
+
+    try:
+        p = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False)
+        out, error = p.communicate()
+    except OSError as e:
+        return {"error": str(e)}
+
+    return parse_ffprobe_output(out, file_name, error)
+
+
 def accurate_media_analysis(ffmpeg_bin: str, file_name: str) -> dict:
     """
     analyse frame rate and video duration with ffprobe or ffmpeg if ffprobe not available
@@ -1500,98 +1497,15 @@ def accurate_media_analysis(ffmpeg_bin: str, file_name: str) -> dict:
 
     if ("error" not in ffprobe_results) and (ffprobe_results["bitrate"] is not None):
         return ffprobe_results
-    else:
-        # use ffmpeg
-        command = [ffmpeg_bin, "-hide_banner", "-i", file_name]
 
-        duration, fps, hasVideo, hasAudio, bitrate = 0, 0, False, False, None
-        try:
-            p = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, shell=False)
-            _, error = p.communicate()
-        except Exception as e:
-            return {"error": str(e)}
+    command = [ffmpeg_bin, "-hide_banner", "-i", file_name]
+    try:
+        p = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, shell=False)
+        _, error = p.communicate()
+    except OSError as e:
+        return {"error": str(e)}
 
-        rows = error.split(b"\n")
-
-        # check if file found and if invalid data found
-        for row in rows:
-            if b"No such file or directory" in row:
-                return {"error": "No such file or directory"}
-            if b"Invalid data found when processing input" in row:
-                return {"error": "This file does not seem to be a media file"}
-
-        # video duration
-        try:
-            for row in rows:
-                if b"Duration" in row:
-                    duration = time2seconds(row.split(b"Duration: ")[1].split(b",")[0].strip().decode("utf-8"))
-                    break
-        except Exception:
-            duration = 0
-
-        # bitrate
-        try:
-            for row in rows:
-                if b"bitrate:" in row:
-                    re_results = re.search(b"bitrate: (.{1,10}) kb", row, re.IGNORECASE)
-                    if re_results:
-                        bitrate = int(re_results.group(1).strip()) * 1000
-                    break
-        except Exception:
-            bitrate = None
-
-        # fps
-        fps = 0
-        try:
-            for row in rows:
-                if b" fps," in row:
-                    re_results = re.search(b", (.{1,10}) fps,", row, re.IGNORECASE)
-                    if re_results:
-                        fps = dec(re_results.group(1).strip().decode("utf-8"))
-                        break
-        except Exception:
-            fps = 0
-
-        # check for video stream
-        hasVideo, resolution = False, None
-        try:
-            for row in rows:
-                if b"Stream #" in row and b"Video:" in row:
-                    hasVideo = True
-                    # get resolution \d{3,5}x\d{3,5}
-                    re_results = re.search(r"\d{3,5}x\d{3,5}", row, re.IGNORECASE)
-                    if re_results:
-                        resolution = re_results.group(0).decode("utf-8")
-                    break
-        except Exception:
-            hasVideo, resolution = False, None
-
-        # check for audio stream
-        hasAudio = False
-        try:
-            for row in rows:
-                if b"Stream #" in row and b"Audio:" in row:
-                    hasAudio = True
-                    break
-        except Exception:
-            hasAudio = False
-
-        if not hasVideo and not hasAudio:
-            return {"error": "This file does not seem to be a media file"}
-
-        return {
-            "analysis_program": "ffmpeg",
-            "frames_number": int(fps * duration),
-            "duration_ms": duration * 1000,
-            "duration": duration,
-            "audio_duration": cfg.NA,
-            "fps": fps,
-            "has_video": hasVideo,
-            "has_audio": hasAudio,
-            "bitrate": bitrate,
-            "resolution": resolution,
-            "format_long_name": "",
-        }
+    return parse_ffmpeg_output(error, file_name)
 
 
 def behavior_color(colors_list: list, idx: int, default_color: str = "darkgray"):

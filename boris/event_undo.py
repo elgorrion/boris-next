@@ -6,7 +6,7 @@ import weakref
 from array import array
 from collections import deque
 from collections.abc import Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import Any
 
 from PySide6.QtGui import QAction, QKeySequence, QUndoCommand, QUndoStack
@@ -132,20 +132,24 @@ def init_undo_stack(window: Any) -> QUndoStack:
     def _sync_action(attr: str, label: str, *, enabled: bool | None = None, text: str | None = None) -> None:
         if (win := win_ref()) is None or not hasattr(win, attr):
             return
-        act = getattr(win, attr)
-        if enabled is not None:
-            act.setEnabled(enabled)
-            if not enabled:
-                act.setText(label)
-        if text is not None:
-            act.setText(f"{label} {text}" if text else label)
+        with suppress(RuntimeError):
+            act = getattr(win, attr)
+            if enabled is not None:
+                act.setEnabled(enabled)
+                if not enabled:
+                    act.setText(label)
+            if text is not None:
+                act.setText(f"{label} {text}" if text else label)
 
     def _sync_clean(is_clean: bool) -> None:
         if (win := win_ref()) is None:
             return
-        win.projectChanged = bool(getattr(win, "_undo_external_dirty", False) or not is_clean)
-        if getattr(win, "project", False) and getattr(win, "pj", None):
-            menu_options.update_windows_title(win)
+        with suppress(RuntimeError):
+            pers = getattr(win, "persistence", None)
+            rev_dirty = pers is not None and (pers.has_in_flight_save or pers.saved_revision != pers.current_revision)
+            win.projectChanged = bool(getattr(win, "_undo_external_dirty", False) or not is_clean or rev_dirty)
+            if getattr(win, "project", False) and getattr(win, "pj", None):
+                menu_options.update_windows_title(win)
 
     stack.canUndoChanged.connect(lambda flag: _sync_action("actionUndo", "Undo", enabled=flag))
     stack.canRedoChanged.connect(lambda flag: _sync_action("actionRedo", "Redo", enabled=flag))

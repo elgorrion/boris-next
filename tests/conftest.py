@@ -1,6 +1,7 @@
 import os
-from pathlib import Path
 import shutil
+import threading
+from pathlib import Path
 
 import pytest
 
@@ -36,6 +37,7 @@ def test_directory(tmp_path, input_files, monkeypatch, qapp):
     except OSError:
         shutil.copytree(input_files, tmp_path / "files")
     (tmp_path / "output").mkdir()
+    monkeypatch.setenv("BORIS_JOURNAL_DIR", str(tmp_path / "boris_journals"))
     monkeypatch.chdir(tmp_path)
     yield tmp_path
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
@@ -52,13 +54,15 @@ def close_test_sqlite_connections(monkeypatch):
 
     def track_connection(*args, **kwargs):
         connection = connect(*args, **kwargs)
-        connections.append(connection)
+        connections.append((threading.get_ident(), connection))
         return connection
 
     monkeypatch.setattr(db_functions.sqlite3, "connect", track_connection)
     yield
-    for connection in connections:
-        connection.close()
+    current_tid = threading.get_ident()
+    for tid, connection in connections:
+        if tid == current_tid:
+            connection.close()
 
 
 @pytest.fixture

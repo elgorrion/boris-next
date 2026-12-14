@@ -19,6 +19,7 @@ Copyright 2012-2026 Olivier Friard
   MA 02110-1301, USA.
 """
 
+import contextlib
 import datetime as dt
 import logging
 import math
@@ -699,224 +700,162 @@ def export_aggregated_events(pj: dict, parameters: dict, obsId: str, force_numbe
         logger.critical("error when loading aggregated events in DB")
         return data, 0
 
-    cursor = connector.cursor()
+    with contextlib.closing(connector):
+        cursor = connector.cursor()
 
-    # adapt start and stop to the selected time interval
-    if not math.isnan(min_time) and not math.isnan(max_time):  # obs with timestamp
-        # delete events outside time interval
-        cursor.execute(
-            "DELETE FROM aggregated_events WHERE (observation = ?) AND ((start < ? AND stop < ?) OR (start > ? AND stop > ?))",
-            (
-                obsId,
-                min_time,
-                min_time,
-                max_time,
-                max_time,
-            ),
-        )
-
-        cursor.execute(
-            "UPDATE aggregated_events SET start = ? WHERE observation = ? AND start < ? AND stop BETWEEN ? AND ?",
-            (
-                min_time,
-                obsId,
-                min_time,
-                min_time,
-                max_time,
-            ),
-        )
-        cursor.execute(
-            "UPDATE aggregated_events SET stop = ? WHERE observation = ? AND stop > ? AND start BETWEEN ? AND ?",
-            (
-                max_time,
-                obsId,
-                max_time,
-                min_time,
-                max_time,
-            ),
-        )
-
-        cursor.execute(
-            "UPDATE aggregated_events SET start = ?, stop = ? WHERE observation = ? AND start < ? AND stop > ?",
-            (
-                min_time,
-                max_time,
-                obsId,
-                min_time,
-                max_time,
-            ),
-        )
-
-    behavioral_category = project_functions.behavior_category(pj[cfg.ETHOGRAM])
-
-    cursor.execute("SELECT DISTINCT modifiers FROM aggregated_events")
-
-    if not force_number_modifiers:
-        max_modifiers: int = 0
-        for row in cursor.fetchall():
-            if row["modifiers"]:
-                max_modifiers = max(max_modifiers, row["modifiers"].count("|") + 1)
-    else:
-        max_modifiers = force_number_modifiers
-
-    for subject in parameters[cfg.SELECTED_SUBJECTS]:
-        # calculate observation duration by subject (by obs)
-        cursor.execute(("SELECT SUM(stop - start) AS duration FROM aggregated_events WHERE subject = ? "), (subject,))
-        duration_by_subject_by_obs = cursor.fetchone()["duration"]
-        if duration_by_subject_by_obs is not None:
-            duration_by_subject_by_obs = round(duration_by_subject_by_obs, 3)
-
-        for behavior in parameters[cfg.SELECTED_BEHAVIORS]:
+        # adapt start and stop to the selected time interval
+        if not math.isnan(min_time) and not math.isnan(max_time):  # obs with timestamp
             cursor.execute(
-                "SELECT DISTINCT modifiers FROM aggregated_events WHERE subject=? AND behavior=? ORDER BY modifiers",
-                (
-                    subject,
-                    behavior,
-                ),
+                "DELETE FROM aggregated_events WHERE (observation = ?) AND ((start < ? AND stop < ?) OR (start > ? AND stop > ?))",
+                (obsId, min_time, min_time, max_time, max_time),
+            )
+            cursor.execute(
+                "UPDATE aggregated_events SET start = ? WHERE observation = ? AND start < ? AND stop BETWEEN ? AND ?",
+                (min_time, obsId, min_time, min_time, max_time),
+            )
+            cursor.execute(
+                "UPDATE aggregated_events SET stop = ? WHERE observation = ? AND stop > ? AND start BETWEEN ? AND ?",
+                (max_time, obsId, max_time, min_time, max_time),
+            )
+            cursor.execute(
+                "UPDATE aggregated_events SET start = ?, stop = ? WHERE observation = ? AND start < ? AND stop > ?",
+                (min_time, max_time, obsId, min_time, max_time),
             )
 
-            rows_distinct_modifiers = list(x[0] for x in cursor.fetchall())
+        behavioral_category = project_functions.behavior_category(pj[cfg.ETHOGRAM])
+        cursor.execute("SELECT DISTINCT modifiers FROM aggregated_events")
 
-            for distinct_modifiers in rows_distinct_modifiers:
+        if not force_number_modifiers:
+            max_modifiers: int = 0
+            for row in cursor.fetchall():
+                if row["modifiers"]:
+                    max_modifiers = max(max_modifiers, row["modifiers"].count("|") + 1)
+        else:
+            max_modifiers = force_number_modifiers
+
+        for subject in parameters[cfg.SELECTED_SUBJECTS]:
+            cursor.execute(("SELECT SUM(stop - start) AS duration FROM aggregated_events WHERE subject = ? "), (subject,))
+            duration_by_subject_by_obs = cursor.fetchone()["duration"]
+            if duration_by_subject_by_obs is not None:
+                duration_by_subject_by_obs = round(duration_by_subject_by_obs, 3)
+
+            for behavior in parameters[cfg.SELECTED_BEHAVIORS]:
                 cursor.execute(
-                    (
+                    "SELECT DISTINCT modifiers FROM aggregated_events WHERE subject=? AND behavior=? ORDER BY modifiers",
+                    (subject, behavior),
+                )
+                for distinct_modifiers in [x[0] for x in cursor.fetchall()]:
+                    cursor.execute(
                         "SELECT start, stop, type, modifiers, comment, comment_stop, "
                         "image_index_start, image_index_stop, image_path_start, image_path_stop "
                         "FROM aggregated_events "
-                        "WHERE subject = ? AND behavior = ? AND modifiers = ? ORDER BY start, image_index_start"
-                    ),
-                    (subject, behavior, distinct_modifiers),
-                )
+                        "WHERE subject = ? AND behavior = ? AND modifiers = ? ORDER BY start, image_index_start",
+                        (subject, behavior, distinct_modifiers),
+                    )
 
-                for row in cursor.fetchall():
-                    media_file_name = cfg.NA
+                    for row in cursor.fetchall():
+                        media_file_name = cfg.NA
 
-                    if observation[cfg.TYPE] == cfg.MEDIA:
-                        observation_type = "Media file"
+                        if observation[cfg.TYPE] == cfg.MEDIA:
+                            observation_type = "Media file"
+                            media_file_name = observation_operations.event2media_file_name(observation, row["start"]) or "Not found"
+                            media_file_str, fps_str, media_durations_str = "", "", ""
 
-                        # get the media file name of the start of event
-                        media_file_name = observation_operations.event2media_file_name(observation, row["start"])
-                        if media_file_name is None:
-                            media_file_name = "Not found"
+                            for player in observation[cfg.FILE]:
+                                media_file_lst, fps_lst, media_durations_lst = [], [], []
+                                if observation[cfg.FILE][player]:
+                                    for media_file in observation[cfg.FILE][player]:
+                                        media_file_lst.append(media_file)
+                                        fps_lst.append(
+                                            f"{observation[cfg.MEDIA_INFO][cfg.FPS][media_file]:.3f}"
+                                            if media_file in observation[cfg.MEDIA_INFO][cfg.FPS]
+                                            else cfg.NA
+                                        )
+                                        media_durations_lst.append(
+                                            f"{observation[cfg.MEDIA_INFO][cfg.LENGTH].get(media_file, cfg.NA):.3f}"
+                                            if media_file in observation[cfg.MEDIA_INFO][cfg.LENGTH]
+                                            else cfg.NA
+                                        )
+                                    if player > "1":
+                                        media_file_str += "|"
+                                        fps_str += "|"
+                                        media_durations_str += "|"
+                                    media_file_str += f"player #{player}:" + ";".join(media_file_lst)
+                                    fps_str += ";".join(fps_lst)
+                                    media_durations_str += ";".join(media_durations_lst)
 
-                        media_file_str, fps_str, media_durations_str = "", "", ""
+                        if observation[cfg.TYPE] == cfg.LIVE:
+                            observation_type = "Live observation"
+                            media_file_str = fps_str = media_durations_str = cfg.NA
 
-                        for player in observation[cfg.FILE]:
-                            media_file_lst, fps_lst, media_durations_lst = [], [], []
-                            if observation[cfg.FILE][player]:
-                                for media_file in observation[cfg.FILE][player]:
-                                    media_file_lst.append(media_file)
-                                    if media_file in observation[cfg.MEDIA_INFO][cfg.FPS]:
-                                        fps_lst.append(f"{observation[cfg.MEDIA_INFO][cfg.FPS][media_file]:.3f}")
-                                    else:
-                                        fps_lst.append(cfg.NA)
-                                    if media_file in observation[cfg.MEDIA_INFO][cfg.LENGTH]:
-                                        media_durations_lst.append(f"{observation[cfg.MEDIA_INFO][cfg.LENGTH].get(media_file, cfg.NA):.3f}")
-                                    else:
-                                        media_durations_lst.append(cfg.NA)
-                                if player > "1":
-                                    media_file_str += "|"
-                                    fps_str += "|"
-                                    media_durations_str += "|"
-                                media_file_str += f"player #{player}:" + ";".join(media_file_lst)
-                                fps_str += ";".join(fps_lst)
-                                media_durations_str += ";".join(media_durations_lst)
+                        if observation[cfg.TYPE] == cfg.IMAGES:
+                            observation_type = "From pictures"
+                            media_file_str = "".join(f"{dir}; " for dir in observation[cfg.DIRECTORIES_LIST])
+                            fps_str = media_durations_str = cfg.NA
 
-                    if observation[cfg.TYPE] == cfg.LIVE:
-                        observation_type = "Live observation"
-                        media_file_str = cfg.NA
-                        fps_str = cfg.NA
-                        media_durations_str = cfg.NA
-
-                    if observation[cfg.TYPE] == cfg.IMAGES:
-                        observation_type = "From pictures"
-                        media_file_str = ""
-                        for dir in observation[cfg.DIRECTORIES_LIST]:
-                            media_file_str += f"{dir}; "
-                        fps_str = cfg.NA
-                        # TODO: number of pictures in each directory
-                        media_durations_str = cfg.NA
-
-                    row_data = []
-
-                    row_data.extend(
-                        [
+                        row_data = [
                             obsId,
                             observation["date"].replace("T", " "),
                             obs_description,
                             observation_type,
-                            media_file_str,  # list of media used in observation
+                            media_file_str,
                             pj[cfg.OBSERVATIONS][obsId][cfg.TIME_OFFSET],
                             f"{coding_duration:.3f}" if not coding_duration.is_nan() else cfg.NA,
                             media_durations_str,
                             fps_str,
                         ]
-                    )
 
-                    # independent variables
-                    if cfg.INDEPENDENT_VARIABLES in pj:
-                        for idx_var in util.sorted_keys(pj[cfg.INDEPENDENT_VARIABLES]):
-                            if pj[cfg.INDEPENDENT_VARIABLES][idx_var]["label"] in observation[cfg.INDEPENDENT_VARIABLES]:
-                                var_value = observation[cfg.INDEPENDENT_VARIABLES][pj[cfg.INDEPENDENT_VARIABLES][idx_var]["label"]]
-                                if pj[cfg.INDEPENDENT_VARIABLES][idx_var]["type"] == "timestamp":
-                                    var_value = var_value.replace("T", " ")
+                        if cfg.INDEPENDENT_VARIABLES in pj:
+                            for idx_var in util.sorted_keys(pj[cfg.INDEPENDENT_VARIABLES]):
+                                label = pj[cfg.INDEPENDENT_VARIABLES][idx_var]["label"]
+                                if label in observation[cfg.INDEPENDENT_VARIABLES]:
+                                    var_value = observation[cfg.INDEPENDENT_VARIABLES][label]
+                                    if pj[cfg.INDEPENDENT_VARIABLES][idx_var]["type"] == "timestamp":
+                                        var_value = var_value.replace("T", " ")
+                                    row_data.append(var_value)
+                                else:
+                                    row_data.append("")
 
-                                row_data.append(var_value)
-                            else:
-                                row_data.append("")
-
-                    row_data.extend(
-                        [
+                        row_data.extend([
                             subject,
                             duration_by_subject_by_obs,
                             behavior,
                             behavioral_category[behavior] if behavioral_category[behavior] else "Not defined",
-                        ]
-                    )
+                        ])
 
-                    # modifiers
-                    if max_modifiers:
-                        modifiers = row["modifiers"].split("|")
-                        while len(modifiers) < max_modifiers:
-                            modifiers.append("")
-                        for modifier in modifiers:
-                            row_data.append(modifier)
+                        if max_modifiers:
+                            modifiers = row["modifiers"].split("|")
+                            modifiers.extend([""] * max(0, max_modifiers - len(modifiers)))
+                            row_data.extend(modifiers)
 
-                    if row["type"] == cfg.POINT:
-                        row_data.extend(
-                            [
+                        if row["type"] == cfg.POINT:
+                            row_data.extend([
                                 cfg.POINT,
-                                f"{row['start']:.3f}" if row["start"] is not None else cfg.NA,  # start
-                                f"{row['stop']:.3f}" if row["stop"] is not None else cfg.NA,  # stop
-                                cfg.NA,  # duration
-                                media_file_name,  # Media file name
-                            ]
-                        )
+                                f"{row['start']:.3f}" if row["start"] is not None else cfg.NA,
+                                f"{row['stop']:.3f}" if row["stop"] is not None else cfg.NA,
+                                cfg.NA,
+                                media_file_name,
+                            ])
 
-                    if row["type"] == cfg.STATE:
-                        row_data.extend(
-                            [
+                        if row["type"] == cfg.STATE:
+                            row_data.extend([
                                 cfg.STATE,
                                 f"{row['start']:.3f}" if row["start"] is not None else cfg.NA,
                                 f"{row['stop']:.3f}" if row["stop"] is not None else cfg.NA,
-                                # duration
                                 f"{row['stop'] - row['start']:.3f}" if (row["stop"] is not None) and (row["start"] is not None) else cfg.NA,
-                                media_file_name,  # Media file name
-                            ]
-                        )
+                                media_file_name,
+                            ])
 
-                    row_data.extend(
-                        [
+                        row_data.extend([
                             row["image_index_start"],
                             row["image_index_stop"],
                             row["image_path_start"],
                             row["image_path_stop"],
                             row["comment"],
                             row["comment_stop"] if (row["type"] == cfg.STATE) else "",
-                        ]
-                    )
+                        ])
 
-                    data.append(row_data)
+                        data.append(row_data)
 
     return data, max_modifiers
 

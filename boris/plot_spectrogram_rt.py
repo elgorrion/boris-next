@@ -118,7 +118,7 @@ class Plot_spectrogram_RT(QWidget):
         self.cancel()
         if not media_path or not Path(media_path).is_file():
             return {"error": f"File not found: {media_path}"}
-        self.ffmpeg_bin, self.stream_idx, self.media_path, self.wav_file_path, gen = ffmpeg_bin or "ffmpeg", stream_idx, str(media_path), str(media_path), self._generation
+        self.ffmpeg_bin, self.stream_idx, self.media_path, self.wav_file_path, gen = "" if ffmpeg_bin == "" else (ffmpeg_bin or "ffmpeg"), stream_idx, str(media_path), str(media_path), self._generation
         info, proc = (audio_stream.probe_audio_stream(self.ffmpeg_bin, media_path, stream_idx=stream_idx), None) if sync else audio_stream.probe_audio_async(self, self.ffmpeg_bin, media_path, stream_idx, lambda p, si, g=gen: self._finish_probe(g, p, si))
         if info is None:
             self._probe_proc = proc

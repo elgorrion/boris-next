@@ -20,8 +20,9 @@ This file is part of BORIS.
 
 """
 
+import shutil
 import subprocess
-import sys
+from pathlib import Path
 
 import numpy as np
 from PySide6.QtGui import QPixmap
@@ -44,15 +45,26 @@ def actionAbout_activated(self):
     ]
 
     # ffmpeg
-    if self.ffmpeg_bin == "ffmpeg" and sys.platform.startswith("linux"):
-        ffmpeg_true_path: str = subprocess.getoutput("which ffmpeg")
-    else:
-        ffmpeg_true_path = self.ffmpeg_bin
+    ffmpeg_bin = getattr(self, "ffmpeg_bin", "") or ""
+    ffmpeg_true_path = (
+        str(Path(ffmpeg_bin))
+        if (ffmpeg_bin and Path(ffmpeg_bin).is_file())
+        else (shutil.which(ffmpeg_bin) or "" if ffmpeg_bin else "")
+    )
+    ffmpeg_version = "not installed"
+    if ffmpeg_true_path:
+        try:
+            proc = subprocess.run([ffmpeg_true_path, "-version"], capture_output=True, text=True, shell=False, timeout=3, check=False)
+            lines = (proc.stdout or proc.stderr or "").splitlines()
+            if lines:
+                ffmpeg_version = lines[0]
+        except (OSError, subprocess.SubprocessError):
+            ffmpeg_version = "unavailable"
     programs_versions.extend(
         [
             "\nFFmpeg",
-            subprocess.getoutput(cmd=f'"{self.ffmpeg_bin}" -version').split(sep="\n")[0],
-            f"Path: {ffmpeg_true_path}",
+            ffmpeg_version,
+            f"Path: {ffmpeg_true_path or 'not installed'}",
             "https://www.ffmpeg.org",
         ]
     )
@@ -78,10 +90,18 @@ def actionAbout_activated(self):
         pd_ver = "not installed (optional [analysis])"
     programs_versions.extend(["\nPandas", pd_ver, "https://pandas.pydata.org"])
 
-    # graphviz
-    gv_result = subprocess.getoutput(cmd="dot -V")
+    # graphviz (optional; pure-Qt renderer built in)
+    gv_version = "not installed (built-in Qt renderer active)"
+    if dot_bin := shutil.which("dot"):
+        try:
+            proc = subprocess.run([dot_bin, "-V"], capture_output=True, text=True, shell=False, timeout=3, check=False)
+            gv_out = (proc.stderr or proc.stdout or "").strip()
+            if "graphviz" in gv_out.lower():
+                gv_version = gv_out
+        except (OSError, subprocess.SubprocessError):
+            pass
 
-    programs_versions.extend(["\nGraphViz", gv_result if "graphviz" in gv_result else "not installed", "https://www.graphviz.org/"])
+    programs_versions.extend(["\nGraphViz", gv_version, "https://www.graphviz.org/"])
 
     about_dialog: QMessageBox = QMessageBox()
     # about_dialog.setIconPixmap(QPixmap(":/boris_unito"))
@@ -110,39 +130,6 @@ def actionAbout_activated(self):
             '<a href="https://besjournals.onlinelibrary.wiley.com/doi/full/10.1111/2041-210X.12584">DOI:10.1111/2041-210X.12584</a>'
         )
     )
-    """
-    n = "\n"
-    current_system = platform.uname()
-    details = (
-        f"Operating system: {current_system.system} {current_system.release} {current_system.version} \n"
-        f"CPU: {current_system.machine} {current_system.processor}\n\n"
-        f"Python {platform.python_version()} ({'64-bit' if sys.maxsize > 2**32 else '32-bit'})"
-        f"Qt {qVersion()} - PySide {PySide6.__version__}\n"
-    )
-
-    r, memory = util.mem_info()
-    if not r:
-        details += (
-            f"Memory (RAM)  Total: {memory.get('total_memory', 'Not available'):.2f} Mb  "
-            f"Free: {memory.get('free_memory', 'Not available'):.2f} Mb\n\n"
-        )
-    """
-
-    details = util.get_systeminfo()
-
-    details += "\n".join(programs_versions)
-    """
-    memory_in_use = f"{utilities.rss_memory_used(self.pid)} Mb" if utilities.rss_memory_used(self.pid) != -1 else "Not available"
-    percent_memory_in_use = (f"({utilities.rss_memory_percent_used(self.pid):.1f} % of total memory)"
-                                if utilities.rss_memory_percent_used(self.pid) != -1
-                                else "")
-    """
-    """
-    f"Total memory: {psutil.virtual_memory().total / 1024 / 1024 / 1024:.1f} Gb "
-    f"({100 - psutil.virtual_memory().percent :.1f} % available){n}"
-    f"Memory in use by BORIS: {memory_in_use} {percent_memory_in_use}{n}{n}"
-    """
-
+    details = util.get_systeminfo() + "\n".join(programs_versions)
     about_dialog.setDetailedText(details)
-
     _ = about_dialog.exec()

@@ -49,13 +49,22 @@ def snapshot_project(pj: dict, selected_observations: Iterable[str] | None = Non
     return snap
 
 
+def _resolve_ffmpeg_bin(ffmpeg_bin: str) -> str | None:
+    return ffmpeg_bin if ffmpeg_bin and (Path(ffmpeg_bin).is_file() or shutil.which(ffmpeg_bin) is not None) else None
+
+
 def _resolve_ffprobe_bin(ffmpeg_bin: str, ffprobe_bin: str | None = None) -> str | None:
-    cand = ffmpeg_bin.replace("ffmpeg", "ffprobe") if ffprobe_bin is None else ffprobe_bin
+    if ffprobe_bin is not None:
+        cand = ffprobe_bin
+    elif ffmpeg_bin and "ffmpeg" in ffmpeg_bin.lower():
+        cand = ffmpeg_bin.replace("ffmpeg", "ffprobe")
+    else:
+        cand = ""
     return cand if cand and (Path(cand).is_file() or shutil.which(cand) is not None) else None
 
 
 class MediaProbeQueue(QObject):
-    """Asynchronously probes media files via ``QProcess`` (``ffprobe`` with ``ffmpeg`` fallback)."""
+    """Asynchronously probes media files via ``QProcess`` (``ffprobe`` -> ``ffmpeg`` -> ``QtMultimedia`` fallback)."""
 
     file_probed = Signal(str, dict)
     progress = Signal(int, int, str)
@@ -71,12 +80,12 @@ class MediaProbeQueue(QObject):
         ffprobe_bin: str | None = None,
     ) -> None:
         super().__init__(parent)
-        self._ffmpeg_bin = ffmpeg_bin
+        self._ffmpeg_bin = _resolve_ffmpeg_bin(ffmpeg_bin) or ""
         self._ffprobe_bin = _resolve_ffprobe_bin(ffmpeg_bin, ffprobe_bin)
         self._max_concurrent = max(1, int(max_concurrent))
         self._paths: list[str] = [str(p) for p in files] if files is not None else []
         self._pending: deque[str] = deque()
-        self._active: dict[QProcess, dict[str, Any]] = {}
+        self._active: dict[QObject, dict[str, Any]] = {}
         self._results: dict[str, dict] = {}
         self._completed, self._running, self._canceled = 0, False, False
 
@@ -98,10 +107,14 @@ class MediaProbeQueue(QObject):
         self._pump()
 
     def _pump(self) -> None:
+        phase = "ffprobe" if self._ffprobe_bin else ("ffmpeg" if self._ffmpeg_bin else "qt")
         while not self._canceled and self._pending and len(self._active) < self._max_concurrent:
-            self._launch(self._pending.popleft(), "ffprobe" if self._ffprobe_bin else "ffmpeg")
+            self._launch(self._pending.popleft(), phase)
 
     def _launch(self, path: str, phase: str) -> None:
+        if phase == "qt":
+            self._launch_qt(path)
+            return
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
         self._active[proc] = {"path": path, "phase": phase, "stdout": bytearray(), "stderr": bytearray()}
@@ -114,6 +127,98 @@ class MediaProbeQueue(QObject):
         else:
             proc.start(self._ffmpeg_bin, ["-hide_banner", "-i", path])
 
+    def _launch_qt(self, path: str) -> None:
+        if not Path(path).is_file():
+            QTimer.singleShot(0, lambda p=path: self._complete_file(p, {"error": "No such file or directory"}))
+            return
+        try:
+            from PySide6.QtCore import QUrl
+            from PySide6.QtMultimedia import QMediaPlayer
+        except Exception as exc:  # noqa: BLE001
+            QTimer.singleShot(0, lambda p=path, msg=str(exc): self._complete_file(p, {"error": msg}))
+            return
+        player = QMediaPlayer(self)
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        on_status = lambda status, pl=player: self._on_qt_status(pl, status)
+        on_err = lambda _err, msg, pl=player: self._finish_qt(pl, err_msg=msg or "QtMultimedia probe error")
+        on_timeout = lambda pl=player: self._finish_qt(pl, err_msg="QtMultimedia probe timed out")
+        self._active[player] = {"path": path, "phase": "qt", "timer": timer, "slots": (on_status, on_err, on_timeout)}
+        player.mediaStatusChanged.connect(on_status)
+        player.errorOccurred.connect(on_err)
+        timer.timeout.connect(on_timeout)
+        timer.start(5000)
+        player.setSource(QUrl.fromLocalFile(path))
+
+    def _on_qt_status(self, player: QObject, status) -> None:
+        from PySide6.QtMultimedia import QMediaPlayer
+
+        if status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
+            self._finish_qt(player)
+        elif status == QMediaPlayer.MediaStatus.InvalidMedia:
+            self._finish_qt(player, err_msg="This file does not seem to be a media file")
+
+    def _release_qt_player(self, player: QObject, job: dict[str, Any]) -> None:
+        import contextlib
+
+        from PySide6.QtCore import QUrl
+
+        timer, slots = job.get("timer"), job.get("slots")
+        if timer is not None:
+            timer.stop()
+            if slots is not None:
+                with contextlib.suppress(RuntimeError, TypeError):
+                    timer.timeout.disconnect(slots[2])
+            timer.setParent(None)
+            timer.deleteLater()
+        if slots is not None:
+            for sig, slot in ((player.mediaStatusChanged, slots[0]), (player.errorOccurred, slots[1])):
+                with contextlib.suppress(RuntimeError, TypeError):
+                    sig.disconnect(slot)
+        player.blockSignals(True)
+        player.stop()
+        player.setSource(QUrl())
+        player.setParent(None)
+        player.deleteLater()
+
+    def _finish_qt(self, player: QObject, err_msg: str | None = None) -> None:
+        if (job := self._active.pop(player, None)) is None:
+            return
+        if err_msg is not None:
+            result: dict[str, Any] = {"error": err_msg}
+        else:
+            from PySide6.QtMultimedia import QMediaMetaData
+
+            duration = dec(max(0, int(player.duration()))) / dec(1000)
+            md = player.metaData()
+            fps_val = md.value(QMediaMetaData.Key.VideoFrameRate)
+            fps = dec(str(fps_val)) if fps_val else dec(0)
+            res_sz = md.value(QMediaMetaData.Key.Resolution)
+            resolution = f"{res_sz.width()}x{res_sz.height()}" if (res_sz is not None and res_sz.isValid()) else None
+            vbr, abr = md.value(QMediaMetaData.Key.VideoBitRate), md.value(QMediaMetaData.Key.AudioBitRate)
+            bitrate = int(vbr) if vbr else (int(abr) if abr else None)
+            has_video, has_audio = bool(player.hasVideo()), bool(player.hasAudio())
+            result = (
+                {"error": "This file does not seem to be a media file"}
+                if not has_video and not has_audio
+                else {
+                    "analysis_program": "qtmultimedia",
+                    "frames_number": int(fps * duration),
+                    "duration_ms": duration * 1000,
+                    "duration": duration,
+                    "audio_duration": cfg.NA,
+                    "fps": fps,
+                    "has_video": has_video,
+                    "has_audio": has_audio,
+                    "bitrate": bitrate,
+                    "resolution": resolution,
+                    "format_long_name": "",
+                }
+            )
+        self._release_qt_player(player, job)
+        if not self._canceled:
+            self._complete_file(job["path"], result)
+
     def _drain(self, proc: QProcess, is_stdout: bool) -> None:
         if (job := self._active.get(proc)) is not None:
             data = proc.readAllStandardOutput() if is_stdout else proc.readAllStandardError()
@@ -123,11 +228,13 @@ class MediaProbeQueue(QObject):
     def _on_error(self, proc: QProcess, err: QProcess.ProcessError) -> None:
         if err != QProcess.ProcessError.FailedToStart or (job := self._active.pop(proc, None)) is None:
             return
-        err_msg = proc.errorString()
         proc.blockSignals(True)
         proc.deleteLater()
         if not self._canceled:
-            self._launch(job["path"], "ffmpeg") if job["phase"] == "ffprobe" else self._complete_file(job["path"], {"error": err_msg})
+            if job["phase"] == "ffprobe" and self._ffmpeg_bin:
+                self._launch(job["path"], "ffmpeg")
+            else:
+                self._launch(job["path"], "qt")
 
     def _on_finished(self, proc: QProcess) -> None:
         if (job := self._active.pop(proc, None)) is None:
@@ -143,7 +250,7 @@ class MediaProbeQueue(QObject):
             if ("error" not in res) and (res.get("bitrate") is not None):
                 self._complete_file(job["path"], res)
             else:
-                self._launch(job["path"], "ffmpeg")
+                self._launch(job["path"], "ffmpeg" if self._ffmpeg_bin else "qt")
         else:
             self._complete_file(job["path"], util.parse_ffmpeg_output(bytes(job["stderr"]), job["path"]))
 
@@ -165,13 +272,16 @@ class MediaProbeQueue(QObject):
 
     def _stop_active(self) -> None:
         self._pending.clear()
-        procs, self._active = list(self._active.keys()), {}
-        for proc in procs:
-            proc.blockSignals(True)
-            if proc.state() != QProcess.ProcessState.NotRunning:
-                proc.kill()
-                proc.waitForFinished(1000)
-            proc.deleteLater()
+        items, self._active = list(self._active.items()), {}
+        for handle, job in items:
+            if isinstance(handle, QProcess):
+                handle.blockSignals(True)
+                if handle.state() != QProcess.ProcessState.NotRunning:
+                    handle.kill()
+                    handle.waitForFinished(1000)
+                handle.deleteLater()
+            else:
+                self._release_qt_player(handle, job)
 
     def cancel(self) -> None:
         was_running = self._running

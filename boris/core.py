@@ -3549,14 +3549,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
     def actionUser_guide_triggered(self):
         """
-        open user guide URL if it exists otherwise open user guide URL
+        open user guide file if it exists otherwise open online user guide URL
         """
         user_guide_file = os.path.dirname(os.path.realpath(__file__)) + "/boris_user_guide.pdf"
         if os.path.isfile(user_guide_file):
-            if sys.platform.startswith("linux"):
-                subprocess.call(["xdg-open", user_guide_file])
-            else:
-                os.startfile(user_guide_file)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(user_guide_file))
         else:
             QDesktopServices.openUrl(QUrl("https://www.boris.unito.it/user_guide"))
 
@@ -5478,69 +5475,11 @@ def main(argv=None):
 
     # check FFmpeg
     ret, msg = util.check_ffmpeg_path()
-    if not ret:
-        if sys.platform.startswith("win"):
-            import ctypes
-
-            MessageBoxTimeoutW = ctypes.windll.user32.MessageBoxTimeoutW
-            MessageBoxTimeoutW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
-            ctypes.windll.user32.MessageBoxTimeoutW(
-                None,
-                "The FFmpeg framework is not available.\nIt will be downloaded from the BORIS GitHub repository.",
-                "FFmpeg",
-                0,
-                0,
-                10000,
-            )  # time out
-
-            logger.info("FFmpeg is not available. It will be downloaded from the BORIS GitHub repository")
-
-            # download ffmpeg and ffprobe from https://github.com/boris-behav-obs/boris-behav-obs.github.io/releases/download/files/
-            url: str = "https://github.com/boris-behav-obs/boris-behav-obs.github.io/releases/download/files/"
-
-            # search where to download ffmpeg
-            ffmpeg_dir = Path(__file__).parent / "misc"
-
-            logger.debug(f"{ffmpeg_dir=}")
-
-            if not ffmpeg_dir.is_dir():
-                logger.info(f"Creating {ffmpeg_dir} directory")
-                ffmpeg_dir.mkdir(parents=True, exist_ok=True)
-
-            import urllib.request
-
-            for file_ in ("ffmpeg.exe", "ffprobe.exe"):
-                local_filename = ffmpeg_dir / file_
-                logger.info(f"Downloading {file_}...")
-                try:
-                    urllib.request.urlretrieve(url + file_, local_filename)
-                except Exception:
-                    logger.critical("The FFmpeg program can not be downloaded! Check your connection.")
-                    QMessageBox.warning(
-                        None,
-                        cfg.programName,
-                        "The FFmpeg program can not be downloaded!\nCheck your connection.",
-                        QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
-                        QMessageBox.StandardButton.NoButton,
-                    )
-                    sys.exit(3)
-
-                logger.info(f"File downloaded as {local_filename}")
-
-            # re-test for ffmpeg
-            ret, msg = util.check_ffmpeg_path()
-
     if ret:
         ffmpeg_bin = msg
     else:
-        QMessageBox.critical(
-            None,
-            cfg.programName,
-            "FFmpeg is not available.<br>Go to http://www.ffmpeg.org to download it",
-            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
-            QMessageBox.StandardButton.NoButton,
-        )
-        sys.exit(3)
+        logger.warning("FFmpeg is not available (%s); starting with built-in QtMultimedia fallbacks", msg)
+        ffmpeg_bin = ""
 
     # splashscreen
     # no splashscreen for Mac because it can mask the first use dialog box

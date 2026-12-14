@@ -455,28 +455,28 @@ def test_close_observation_disconnects_media_signals_preventing_stacking(monkeyp
 
 
 def test_is_windows_vm_uses_shell_false_and_caches_result(monkeypatch):
-    """_is_windows_vm invokes wmic with shell=False once per process and handles missing wmic safely."""
+    """_is_windows_vm invokes PowerShell CIM with shell=False once per process (zero wmic)."""
     from types import SimpleNamespace
 
     observation_operations._is_windows_vm.cache_clear()
     monkeypatch.setattr(sys, "platform", "linux")
-    run_mock = Mock(side_effect=AssertionError("wmic must not run on Linux"))
+    run_mock = Mock(side_effect=AssertionError("VM probe must not run on Linux"))
     monkeypatch.setattr(observation_operations.subprocess, "run", run_mock)
     assert observation_operations._is_windows_vm() is False
 
     observation_operations._is_windows_vm.cache_clear()
     monkeypatch.setattr(sys, "platform", "win32")
-    run_mock = Mock(return_value=SimpleNamespace(stdout=b"SerialNumber  \r\r\n0  \r\r\n"))
+    run_mock = Mock(return_value=SimpleNamespace(stdout=b"0\r\nMicrosoft Basic Display Adapter\r\n", returncode=0))
     monkeypatch.setattr(observation_operations.subprocess, "run", run_mock)
 
     assert observation_operations._is_windows_vm() is True
     assert observation_operations._is_windows_vm() is True
     run_mock.assert_called_once()
-    assert run_mock.call_args.args[0] == ["wmic", "bios", "get", "serialnumber"]
+    assert run_mock.call_args.args[0][0] == "powershell.exe"
     assert run_mock.call_args.kwargs["shell"] is False
 
     observation_operations._is_windows_vm.cache_clear()
-    monkeypatch.setattr(observation_operations.subprocess, "run", Mock(side_effect=FileNotFoundError("no wmic")))
+    monkeypatch.setattr(observation_operations.subprocess, "run", Mock(side_effect=FileNotFoundError("no powershell")))
     assert observation_operations._is_windows_vm() is False
     observation_operations._is_windows_vm.cache_clear()
 
@@ -504,8 +504,8 @@ def test_apply_player_hwdec_reconciles_windows_vm_and_native_player(monkeypatch)
     assert window_vm.config_param[cfg.MPV_HWDEC] == cfg.MPV_HWDEC_NO
 
 
-def test_is_windows_vm_falls_back_to_powershell_when_wmic_missing(monkeypatch):
-    """F2: On Windows 11 24H2 without wmic, PowerShell CIM fallback detects VM serial '0' and virtual GPUs."""
+def test_is_windows_vm_detects_virtual_gpus_and_physical_hosts_without_wmic(monkeypatch):
+    """PowerShell CIM check detects VM serial '0' and virtual GPUs without invoking wmic."""
     from types import SimpleNamespace
 
     monkeypatch.setattr(sys, "platform", "win32")
@@ -515,8 +515,7 @@ def test_is_windows_vm_falls_back_to_powershell_when_wmic_missing(monkeypatch):
 
         def _fake_run(cmd, **kwargs):
             calls.append((cmd, kwargs))
-            if cmd[0] == "wmic":
-                raise FileNotFoundError("wmic not found")
+            assert cmd[0] != "wmic", "wmic must never be invoked"
             return SimpleNamespace(stdout=ps_stdout, returncode=0)
 
         return calls, _fake_run
@@ -526,9 +525,9 @@ def test_is_windows_vm_falls_back_to_powershell_when_wmic_missing(monkeypatch):
     calls, fake_run = _run_sequence(b"0\r\nMicrosoft Basic Display Adapter\r\n")
     monkeypatch.setattr(observation_operations.subprocess, "run", fake_run)
     assert observation_operations._is_windows_vm() is True
-    assert len(calls) == 2
-    assert calls[1][0][0] == "powershell.exe"
-    assert calls[1][1]["shell"] is False
+    assert len(calls) == 1
+    assert calls[0][0][0] == "powershell.exe"
+    assert calls[0][1]["shell"] is False
 
     # Non-zero serial with VirtIO / QEMU / VMware GPU -> VM detected
     for gpu in (b"Red Hat VirtIO GPU DOD controller", b"VMware SVGA 3D", b"VirtualBox Graphics Adapter"):

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -53,12 +55,20 @@ def resolve_cache_dir(cache_dir: str | Path | None = None) -> Path:
     raise OSError("Unable to create audio peak cache directory")
 
 
-def ffprobe_for_ffmpeg(ffmpeg_bin: str) -> str:
-    if ffmpeg_bin and "ffmpeg" in (name := Path(ffmpeg_bin).name).lower():
+def _resolve_ffmpeg_bin(ffmpeg_bin: str) -> str | None:
+    if not ffmpeg_bin:
+        return None
+    return ffmpeg_bin if Path(ffmpeg_bin).is_file() else shutil.which(ffmpeg_bin)
+
+
+def ffprobe_for_ffmpeg(ffmpeg_bin: str) -> str | None:
+    if not ffmpeg_bin:
+        return None
+    if "ffmpeg" in (name := Path(ffmpeg_bin).name).lower():
         cand = Path(ffmpeg_bin).with_name(name.replace("ffmpeg", "ffprobe").replace("FFMPEG", "FFPROBE"))
         if cand.is_file() or shutil.which(str(cand)):
             return str(cand)
-    return shutil.which("ffprobe") or "ffprobe"
+    return shutil.which("ffprobe")
 
 
 def cache_key_for_media(
@@ -119,6 +129,31 @@ def _parse_probe(raw_json: bytes | str, stream_idx: int = 0, pkey: tuple[object,
     return _lru(_PROBE_CACHE, pkey, info, 64) if info.sample_rate > 0 else info
 
 
+_DUR_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+_START_RE = re.compile(r"start:\s*([-+]?\d+(?:\.\d+)?)")
+_AUDIO_LINE_RE = re.compile(r"Stream\s+#\d+:\d+[^\n]*?\bAudio:\s*(.+)")
+_HZ_RE = re.compile(r"(\d+)\s*Hz", re.IGNORECASE)
+_CH_NUM_RE = re.compile(r"(\d+)\s+channels?", re.IGNORECASE)
+
+
+def _parse_ffmpeg_audio_probe(raw_stderr: bytes | str, stream_idx: int = 0, pkey: tuple[object, ...] | None = None) -> AudioStreamInfo:
+    text = raw_stderr.decode("utf-8", errors="replace") if isinstance(raw_stderr, (bytes, bytearray, memoryview)) else str(raw_stderr)
+    if not text.strip():
+        return AudioStreamInfo(48000, 0.0, has_audio=True)
+    if "Invalid data found" in text or "No such file or directory" in text:
+        return AudioStreamInfo(0, 0.0, has_audio=False)
+    streams = _AUDIO_LINE_RE.findall(text)
+    if not streams or stream_idx >= len(streams):
+        return AudioStreamInfo(0, 0.0, has_audio=False) if ("Input #" in text or "Duration:" in text) else AudioStreamInfo(48000, 0.0, has_audio=True)
+    line = streams[stream_idx]
+    sr = int(m.group(1)) if (m := _HZ_RE.search(line)) else 48000
+    ch = max(1, int(mc.group(1))) if (mc := _CH_NUM_RE.search(line)) else (2 if re.search(r"\bstereo\b", line, re.IGNORECASE) else (6 if "5.1" in line else (8 if "7.1" in line else 1)))
+    dur = (int(md.group(1)) * 3600 + int(md.group(2)) * 60 + float(md.group(3))) if (md := _DUR_RE.search(text)) else 0.0
+    start_s = _fnum(ms.group(1), 0.0) if (ms := _START_RE.search(text)) else 0.0
+    info = AudioStreamInfo(sr or 48000, max(0.0, dur), start_s, 0.0, ch, True)
+    return _lru(_PROBE_CACHE, pkey, info, 64) if info.sample_rate > 0 else info
+
+
 def release_qprocess(proc: QProcess | None, *, kill: bool = False) -> None:
     if proc is None:
         return
@@ -132,9 +167,12 @@ def release_qprocess(proc: QProcess | None, *, kill: bool = False) -> None:
         pass
 
 
-def start_qprocess(parent: QObject, program: str, args: list[str], on_done) -> QProcess:
+def start_qprocess(parent: QObject, program: str, args: list[str], on_done, *, capture_stderr: bool = False) -> QProcess:
     proc = QProcess(parent)
-    proc.finished.connect(lambda c, s, p=proc: on_done(p, bytes(p.readAllStandardOutput()) if (c == 0 and s == QProcess.ExitStatus.NormalExit) else b""))
+    if capture_stderr:
+        proc.finished.connect(lambda _c, s, p=proc: on_done(p, bytes(p.readAllStandardError()) if s == QProcess.ExitStatus.NormalExit else b""))
+    else:
+        proc.finished.connect(lambda c, s, p=proc: on_done(p, bytes(p.readAllStandardOutput()) if (c == 0 and s == QProcess.ExitStatus.NormalExit) else b""))
     proc.errorOccurred.connect(lambda e, p=proc: on_done(p, b"") if e == QProcess.ProcessError.FailedToStart else None)
     proc.start(program, args)
     return proc
@@ -145,23 +183,43 @@ def probe_audio_async(parent: QObject, ffmpeg_bin: str, media_path: str | Path, 
         return AudioStreamInfo(0, 0.0, has_audio=False), None
     if (hit := _lru(_PROBE_CACHE, pkey)) is not None:
         return hit, None
-    args = ["-hide_banner", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(media_path)]
-    return None, start_qprocess(parent, ffprobe_for_ffmpeg(ffmpeg_bin), args, lambda p, raw, k=pkey, si=int(stream_idx): on_info(p, _parse_probe(raw, si, k if raw else None)))
+    if ffprobe_bin := ffprobe_for_ffmpeg(ffmpeg_bin):
+        args = ["-hide_banner", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(media_path)]
+        return None, start_qprocess(parent, ffprobe_bin, args, lambda p, raw, k=pkey, si=int(stream_idx): on_info(p, _parse_probe(raw, si, k if raw else None)))
+    if ff_bin := _resolve_ffmpeg_bin(ffmpeg_bin):
+        args = ["-hide_banner", "-i", str(media_path)]
+        return None, start_qprocess(
+            parent,
+            ff_bin,
+            args,
+            lambda p, raw, k=pkey, si=int(stream_idx): on_info(p, _parse_ffmpeg_audio_probe(raw, si, k if raw else None)),
+            capture_stderr=True,
+        )
+    return AudioStreamInfo(0, 0.0, has_audio=False), None
 
 
 def probe_audio_stream(ffmpeg_bin: str, media_path: str | Path, *, stream_idx: int = 0, timeout_s: float = 5.0) -> AudioStreamInfo:
-    """Probe audio stream metadata via ffprobe (shell=False) with safe defaults."""
+    """Probe audio stream metadata via ffprobe or ffmpeg -i fallback (shell=False) with safe defaults."""
     if (pkey := media_file_key(media_path, int(stream_idx))) is None:
         return AudioStreamInfo(0, 0.0, has_audio=False)
     if (hit := _lru(_PROBE_CACHE, pkey)) is not None:
         return hit
-    cmd = [ffprobe_for_ffmpeg(ffmpeg_bin), "-hide_banner", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(media_path)]
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
-        raw = res.stdout if res.returncode == 0 else ""
-    except (OSError, subprocess.SubprocessError):
-        raw = ""
-    return _parse_probe(raw, stream_idx, pkey if raw.strip() else None)
+    if ffprobe_bin := ffprobe_for_ffmpeg(ffmpeg_bin):
+        cmd = [ffprobe_bin, "-hide_banner", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(media_path)]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+            if res.returncode == 0 and res.stdout.strip():
+                return _parse_probe(res.stdout, stream_idx, pkey)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if ff_bin := _resolve_ffmpeg_bin(ffmpeg_bin):
+        try:
+            res = subprocess.run([ff_bin, "-hide_banner", "-i", str(media_path)], capture_output=True, text=True, timeout=timeout_s, check=False)
+            if res.stderr.strip():
+                return _parse_ffmpeg_audio_probe(res.stderr, stream_idx, pkey)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return AudioStreamInfo(48000, 0.0, has_audio=True)
 
 
 def _downsample_peaks(mins: np.ndarray, maxs: np.ndarray, factor: int) -> tuple[np.ndarray, np.ndarray]:
@@ -311,20 +369,166 @@ class _PyramidBuilder:
         return AudioPeakPyramid(self.sample_rate, self.bin_sizes, tuple(levels), self.total_samples, self.start_time_offset_s, self.media_path, complete)
 
 
+def _audio_buffer_to_mono_int16(buf) -> tuple[int, int, bytes]:
+    from PySide6.QtMultimedia import QAudioFormat
+
+    fmt = buf.format()
+    sr, ch, sf = int(fmt.sampleRate()), max(1, int(fmt.channelCount())), fmt.sampleFormat()
+    raw = bytes(buf.data())
+    if not raw or sr <= 0:
+        return sr, ch, b""
+    if sf == QAudioFormat.SampleFormat.Int16:
+        arr = np.frombuffer(raw[: len(raw) & ~1], dtype="<i2")
+    elif sf == QAudioFormat.SampleFormat.Float:
+        arr = np.rint(np.clip(np.frombuffer(raw[: len(raw) & ~3], dtype="<f4"), -1.0, 1.0) * 32767.0).astype("<i2")
+    elif sf == QAudioFormat.SampleFormat.Int32:
+        arr = (np.frombuffer(raw[: len(raw) & ~3], dtype="<i4") >> 16).astype("<i2")
+    elif sf == QAudioFormat.SampleFormat.UInt8:
+        arr = ((np.frombuffer(raw, dtype=np.uint8).astype(np.int16) - 128) << 8).astype("<i2")
+    else:
+        return sr, ch, b""
+    if ch > 1 and arr.size >= ch:
+        arr = arr[: (arr.size // ch) * ch].reshape(-1, ch).mean(axis=1).astype("<i2")
+    return sr, ch, arr.tobytes()
+
+
+class _QtAudioPeakDecoder(QObject):
+    """Zero-ffmpeg fallback decoder using PySide6.QtMultimedia.QAudioDecoder."""
+
+    chunk_ready, finished, failed = Signal(int, int, bytes), Signal(), Signal(str)
+
+    def __init__(self, media_path: str, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        from PySide6.QtCore import QUrl
+        from PySide6.QtMultimedia import QAudioDecoder, QAudioFormat
+
+        self._stopped, self._decoder = False, QAudioDecoder(self)
+        fmt = QAudioFormat()
+        fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+        fmt.setChannelCount(1)
+        self._decoder.setAudioFormat(fmt)
+        self._decoder.bufferReady.connect(self._drain)
+        self._decoder.finished.connect(self._on_finished)
+        self._decoder.error.connect(self._on_error)
+        self._decoder.setSource(QUrl.fromLocalFile(str(media_path)))
+
+    def start(self) -> None:
+        if not self._stopped:
+            self._decoder.start()
+
+    def stop(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        from PySide6.QtCore import QUrl
+
+        for sig, slot in ((self._decoder.bufferReady, self._drain), (self._decoder.finished, self._on_finished), (self._decoder.error, self._on_error)):
+            with contextlib.suppress(RuntimeError, TypeError):
+                sig.disconnect(slot)
+        with contextlib.suppress(RuntimeError):
+            self._decoder.blockSignals(True)
+            self._decoder.stop()
+            self._decoder.setSource(QUrl())
+
+    def _drain(self) -> None:
+        while not self._stopped and self._decoder.bufferAvailable():
+            if (buf := self._decoder.read()).isValid():
+                sr, ch, pcm = _audio_buffer_to_mono_int16(buf)
+                if sr > 0 and pcm:
+                    self.chunk_ready.emit(sr, ch, pcm)
+
+    def _on_finished(self) -> None:
+        self._drain()
+        if not self._stopped:
+            self.finished.emit()
+
+    def _on_error(self, _err) -> None:
+        if not self._stopped:
+            self.failed.emit(self._decoder.errorString() or "QAudioDecoder error")
+
+
 class AudioPeakLoader(QObject):
-    """Progressive async QProcess ffmpeg peak pyramid builder with generation-safe cancellation."""
+    """Progressive async peak pyramid builder (QProcess ffmpeg with QAudioDecoder fallback)."""
 
     peaks_updated, finished, failed, metadata_ready = Signal(object), Signal(object), Signal(str), Signal(object)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
-        self._generation, self._process, self._builder, self._cache_path = 0, None, None, None
+        self._generation, self._process, self._qt_decoder, self._qt_ctx, self._builder, self._cache_path = 0, None, None, None, None, None
         self._last_emit_ts, self._emitted_first, self.pyramid, self.media_path = 0.0, False, None, ""
+
+    @staticmethod
+    def _release_qt(dec: _QtAudioPeakDecoder | None) -> None:
+        if dec is not None:
+            dec.blockSignals(True)
+            dec.stop()
+            dec.deleteLater()
 
     def cancel(self) -> None:
         self._generation += 1
-        proc, self._process, self._builder = self._process, None, None
+        proc, dec, self._process, self._qt_decoder, self._qt_ctx, self._builder = self._process, self._qt_decoder, None, None, None, None
         release_qprocess(proc, kill=True)
+        self._release_qt(dec)
+
+    def _emit_progress_if_due(self) -> None:
+        if self._builder is not None and self._builder._len0 > 0 and (not self._emitted_first or (time.monotonic() - self._last_emit_ts) >= 0.25):
+            self._emitted_first, self._last_emit_ts = True, time.monotonic()
+            self.pyramid = self._builder.snapshot(complete=False)
+            self.peaks_updated.emit(self.pyramid)
+
+    def _finalize_builder(self, builder: _PyramidBuilder | None, err_msg: str) -> None:
+        if builder is None or builder.total_samples == 0:
+            return self.failed.emit(err_msg)
+        self.pyramid = builder.snapshot(complete=True)
+        if self._cache_path is not None:
+            with contextlib.suppress(OSError):
+                self.pyramid.save_cache(self._cache_path)
+        self.peaks_updated.emit(self.pyramid)
+        self.finished.emit(self.pyramid)
+
+    def _start_qt_decoder(self, media_str: str, cache_dir: str | Path | None, stream_idx: int, bin_sizes: tuple[int, ...], info: AudioStreamInfo | None = None) -> AudioStreamInfo:
+        self._qt_ctx = (media_str, cache_dir, int(stream_idx), bin_sizes, info, 1)
+        if info is not None and info.sample_rate > 0:
+            self._builder = _PyramidBuilder(info.sample_rate, bin_sizes, int(info.duration_s * info.sample_rate) if info.duration_s > 0 else 0, info.start_time_offset_s, media_str)
+        dec = self._qt_decoder = _QtAudioPeakDecoder(media_str, self)
+        dec.chunk_ready.connect(self._on_qt_chunk)
+        dec.finished.connect(self._on_qt_finished)
+        dec.failed.connect(self._on_qt_failed)
+        dec.start()
+        return info if info is not None else AudioStreamInfo(0, 0.0, has_audio=True)
+
+    def _on_qt_chunk(self, sr: int, ch: int, pcm: bytes) -> None:
+        if (dec := self._qt_decoder) is None or ((sender := self.sender()) is not None and sender is not dec) or self._qt_ctx is None:
+            return
+        media_str, cache_dir, stream_idx, bin_sizes, info, _prev_ch = self._qt_ctx
+        self._qt_ctx = (media_str, cache_dir, stream_idx, bin_sizes, info, ch)
+        if self._builder is None:
+            sinfo = AudioStreamInfo(sr, info.duration_s if info else 0.0, 0.0, info.start_time_offset_s if info else 0.0, ch, True)
+            self.metadata_ready.emit(sinfo)
+            key = cache_key_for_media(media_str, stream_idx=stream_idx, channel_policy="mono", sample_rate=sr, bin_sizes=bin_sizes)
+            self._cache_path = resolve_cache_dir(cache_dir) / f"peaks_{key}.bapk"
+            self._builder = _PyramidBuilder(sr, bin_sizes, 0, sinfo.start_time_offset_s, media_str)
+        self._builder.feed(pcm)
+        self._emit_progress_if_due()
+
+    def _on_qt_finished(self) -> None:
+        if (dec := self._qt_decoder) is None or ((sender := self.sender()) is not None and sender is not dec):
+            return
+        ctx, builder = self._qt_ctx, self._builder
+        self._qt_decoder, self._qt_ctx, self._builder = None, None, None
+        self._release_qt(dec)
+        if builder is not None and builder.total_samples > 0 and ctx is not None:
+            media_str, _cache_dir, stream_idx, _bin_sizes, _info, ch = ctx
+            if (pkey := media_file_key(media_str, stream_idx)) is not None:
+                _lru(_PROBE_CACHE, pkey, AudioStreamInfo(builder.sample_rate, builder.total_samples / builder.sample_rate, 0.0, builder.start_time_offset_s, ch, True), 64)
+        self._finalize_builder(builder, f"No audio decoded from {self.media_path}")
+
+    def _on_qt_failed(self, msg: str) -> None:
+        if (dec := self._qt_decoder) is None or ((sender := self.sender()) is not None and sender is not dec):
+            return
+        self._qt_decoder, self._qt_ctx, self._builder = None, None, None
+        self._release_qt(dec)
+        self.failed.emit(msg)
 
     def _start_with_info(self, sinfo: AudioStreamInfo, media_str: str, ffmpeg_bin: str, cache_dir: str | Path | None, stream_idx: int, bin_sizes: tuple[int, ...]) -> AudioStreamInfo:
         if not sinfo.has_audio or sinfo.sample_rate <= 0:
@@ -338,26 +542,33 @@ class AudioPeakLoader(QObject):
             self.peaks_updated.emit(cached)
             self.finished.emit(cached)
             return sinfo
+        if (ff_resolved := _resolve_ffmpeg_bin(ffmpeg_bin)) is None:
+            return self._start_qt_decoder(media_str, cache_dir, int(stream_idx), bin_sizes, info=sinfo)
         self._builder = _PyramidBuilder(sinfo.sample_rate, bin_sizes, int(sinfo.duration_s * sinfo.sample_rate) if sinfo.duration_s > 0 else 0, sinfo.start_time_offset_s, media_str)
         proc = self._process = QProcess(self)
         proc.readyReadStandardOutput.connect(self._on_stdout)
         proc.finished.connect(self._on_finished)
         proc.errorOccurred.connect(self._on_error)
-        proc.start(ffmpeg_bin or "ffmpeg", ["-hide_banner", "-v", "error", "-i", media_str, "-map", f"0:a:{int(stream_idx)}", "-vn", "-ac", "1", "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1"])
+        proc.start(ff_resolved, ["-hide_banner", "-v", "error", "-i", media_str, "-map", f"0:a:{int(stream_idx)}", "-vn", "-ac", "1", "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1"])
         return sinfo
 
     def start(self, media_path: str | Path, ffmpeg_bin: str = "ffmpeg", *, cache_dir: str | Path | None = None, stream_idx: int = 0, bin_sizes: tuple[int, ...] = DEFAULT_BIN_SIZES, info: AudioStreamInfo | None = None) -> AudioStreamInfo:
         self.cancel()
-        media_str, ff = str(media_path), ffmpeg_bin or "ffmpeg"
+        media_str = str(media_path)
+        ff = "" if ffmpeg_bin == "" else (ffmpeg_bin or "ffmpeg")
         self.media_path, self.pyramid, self._emitted_first, self._last_emit_ts = media_str, None, False, 0.0
         if not Path(media_str).is_file():
             self.failed.emit(f"File not found: {media_str}")
             return AudioStreamInfo(0, 0.0, has_audio=False)
         if info is not None:
-            return self._start_with_info(info, media_str, ff, cache_dir, stream_idx, bin_sizes)
+            return self._start_with_info(info, media_str, ff, cache_dir, int(stream_idx), bin_sizes)
+        if _resolve_ffmpeg_bin(ff) is None:
+            if (pkey := media_file_key(media_str, int(stream_idx))) is not None and (hit := _lru(_PROBE_CACHE, pkey)) is not None:
+                return self._start_with_info(hit, media_str, "", cache_dir, int(stream_idx), bin_sizes)
+            return self._start_qt_decoder(media_str, cache_dir, int(stream_idx), bin_sizes)
         sinfo, proc = probe_audio_async(self, ff, media_str, stream_idx, lambda p, si: self._on_probe_info(p, si, media_str, ff, cache_dir, int(stream_idx), bin_sizes))
         if sinfo is not None:
-            return self._start_with_info(sinfo, media_str, ff, cache_dir, stream_idx, bin_sizes)
+            return self._start_with_info(sinfo, media_str, ff, cache_dir, int(stream_idx), bin_sizes)
         self._process = proc
         return AudioStreamInfo(0, 0.0, has_audio=True)
 
@@ -374,10 +585,7 @@ class AudioPeakLoader(QObject):
             return
         if (qba := self._process.readAllStandardOutput()).size() > 0:
             self._builder.feed(memoryview(qba))
-            if self._builder._len0 > 0 and (not self._emitted_first or (time.monotonic() - self._last_emit_ts) >= 0.25):
-                self._emitted_first, self._last_emit_ts = True, time.monotonic()
-                self.pyramid = self._builder.snapshot(complete=False)
-                self.peaks_updated.emit(self.pyramid)
+            self._emit_progress_if_due()
 
     def _on_finished(self, exit_code: int, exit_status: QProcess.ExitStatus) -> None:
         if (proc := self._process) is None or ((sender := self.sender()) is not None and sender is not proc):
@@ -387,16 +595,9 @@ class AudioPeakLoader(QObject):
         stderr = bytes(proc.readAllStandardError()).decode("utf-8", errors="replace").strip()
         self._process, builder, self._builder = None, self._builder, None
         release_qprocess(proc)
-        if exit_code != 0 or exit_status != QProcess.ExitStatus.NormalExit or builder is None or builder.total_samples == 0:
+        if exit_code != 0 or exit_status != QProcess.ExitStatus.NormalExit:
             return self.failed.emit(stderr or f"ffmpeg exited with code {exit_code}")
-        self.pyramid = builder.snapshot(complete=True)
-        if self._cache_path is not None:
-            try:
-                self.pyramid.save_cache(self._cache_path)
-            except OSError:
-                pass
-        self.peaks_updated.emit(self.pyramid)
-        self.finished.emit(self.pyramid)
+        self._finalize_builder(builder, stderr or f"ffmpeg exited with code {exit_code}")
 
     def _on_error(self, err: QProcess.ProcessError) -> None:
         if (proc := self._process) is not None and ((sender := self.sender()) is None or sender is proc) and err == QProcess.ProcessError.FailedToStart:

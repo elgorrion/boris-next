@@ -79,27 +79,20 @@ _WIN_VM_PS_CMD = [
 
 @functools.lru_cache(maxsize=1)
 def _is_windows_vm() -> bool:
-    """Return True if running on a Windows VM where mpv hardware decoding can crash."""
+    """Return True if running on a Windows VM where hardware decoding can crash."""
     if not sys.platform.startswith("win"):
         return False
-    try:
-        res = subprocess.run(["wmic", "bios", "get", "serialnumber"], capture_output=True, shell=False, check=False, timeout=5)
-        if getattr(res, "returncode", 0) == 0:
-            lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-            flag_vm = len(lines) >= 2 and lines[0].lower() == b"serialnumber" and lines[1] == b"0"
-            logger.debug(f"Running on Windows VM: {flag_vm}")
-            return flag_vm
-    except (OSError, subprocess.SubprocessError) as exc:
-        logger.debug(f"Unable to probe Windows VM status via wmic: {exc}")
     try:
         ps = subprocess.run(_WIN_VM_PS_CMD, capture_output=True, shell=False, check=False, timeout=5)
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug(f"Unable to probe Windows VM status via PowerShell: {exc}")
         return False
+    if getattr(ps, "returncode", 0) != 0:
+        return False
     text = ps.stdout.decode("utf-8", errors="ignore") if isinstance(ps.stdout, bytes) else (ps.stdout or "")
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     flag_vm = any(line == "0" or any(m in line.lower() for m in _VM_GPU_MARKERS) for line in lines)
-    logger.debug(f"Running on Windows VM (PowerShell fallback): {flag_vm}")
+    logger.debug(f"Running on Windows VM: {flag_vm}")
     return flag_vm
 
 

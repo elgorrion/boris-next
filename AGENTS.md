@@ -5,7 +5,7 @@
 ## Stack & runtime
 
 - Python `>=3.13,<3.16` managed with `uv` (default `.python-version`: `3.15.3`, stdlib `compression.zstd` active on `3.14+`)
-- Desktop GUI: PySide6 `>=6.10,<7` (`6.12 LTS`, Qt6 Widgets + OpenGL `libmpv` / `ffmpeg`)
+- Desktop GUI & media (100% self-contained, zero required system tools): PySide6 `>=6.10,<7` (`6.12 LTS`, Qt6 Widgets + `QtMultimedia` bundled FFmpeg 9.0.2 + pure-Qt `QPainter` transition diagrams) and `imageio-ffmpeg` core wheel — zero system `libmpv`, `ffmpeg`, `ffprobe`, `dot` (Graphviz), `wmic`, `kdialog`, or `zenity` required
 - Core scientific & export stack: NumPy, Pillow, PyQtGraph, Tablib (`csv`, `tsv`, `html`, `ods`, `xls`, `xlsx`)
 - Optional extras: `[analysis]` (`matplotlib`, `pandas`, `pyreadr`), `[r]` (`pyreadr`, `rpy2`)
 - Entry points: `boris = boris.launcher:main`, `boris_cli = boris.boris_cli:main`

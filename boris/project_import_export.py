@@ -25,8 +25,8 @@ import logging
 import pathlib as pl
 import pickle
 import urllib
+from typing import Any
 
-import pandas as pd
 import tablib
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
@@ -373,7 +373,7 @@ def import_ethogram_from_dict(self, project: dict):
     self.twBehaviors.resizeColumnsToContents()
 
 
-def load_dataframe_into_behaviors_tablewidget(self, df: pd.DataFrame) -> int:
+def load_dataframe_into_behaviors_tablewidget(self, df: Any) -> int:
     """
     Load pandas dataframe into the twBehaviors table widget
 
@@ -513,6 +513,11 @@ def import_behaviors_from_text_file(self):
         return
 
     try:
+        pd = util.require_optional_package("pandas", parent=self, feature="CSV/TSV table import")
+    except ImportError:
+        return
+
+    try:
         df = pd.read_csv(file_name, delimiter=delimiter)
     except Exception:
         QMessageBox.warning(
@@ -563,6 +568,11 @@ def import_behaviors_from_spreadsheet(self):
             QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
             QMessageBox.StandardButton.NoButton,
         )
+        return
+
+    try:
+        pd = util.require_optional_package("pandas", parent=self, feature="Spreadsheet import")
+    except ImportError:
         return
 
     try:
@@ -772,7 +782,7 @@ def import_behaviors_from_repository(self):
     import_ethogram_from_dict(self, boris_project)
 
 
-def load_dataframe_into_subjects_tablewidget(self, df: pd.DataFrame) -> int:
+def load_dataframe_into_subjects_tablewidget(self, df: Any) -> int:
     """
     Load pandas dataframe into the twSubjects table widget
 
@@ -967,6 +977,11 @@ def import_subjects_from_text_file(self):
         return
 
     try:
+        pd = util.require_optional_package("pandas", parent=self, feature="CSV/TSV table import")
+    except ImportError:
+        return
+
+    try:
         df = pd.read_csv(file_name, delimiter=delimiter)
     except Exception:
         QMessageBox.warning(
@@ -1017,6 +1032,11 @@ def import_subjects_from_spreadsheet(self):
             QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
             QMessageBox.StandardButton.NoButton,
         )
+        return
+
+    try:
+        pd = util.require_optional_package("pandas", parent=self, feature="Spreadsheet import")
+    except ImportError:
         return
 
     try:

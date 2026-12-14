@@ -27,16 +27,6 @@ import time
 from decimal import Decimal as dec
 from io import StringIO
 
-import pandas as pd
-
-try:
-    import pyreadr
-
-    flag_pyreadr_loaded = True
-except ModuleNotFoundError:
-    flag_pyreadr_loaded = False
-
-
 import tablib
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -332,7 +322,11 @@ class timeBudgetResults(QWidget):
             data.append(complete(row, max([len(r) for r in rows])))
 
         if filter_ in (cfg.PANDAS_DF, cfg.RDS):
-            pass
+            try:
+                pd = util.require_optional_package("pandas", parent=self, feature="Pandas/RDS export")
+                pyreadr = util.require_optional_package("pyreadr", parent=self, feature="RDS export") if filter_ == cfg.RDS else None
+            except ImportError:
+                return
 
             # build pandas dataframe from the tsv export of tablib dataset
             dtype = {
@@ -371,7 +365,7 @@ class timeBudgetResults(QWidget):
             if filter_ == cfg.PANDAS_DF:
                 df.to_pickle(file_name)
 
-            if flag_pyreadr_loaded and filter_ == cfg.RDS:
+            if filter_ == cfg.RDS and pyreadr is not None:
                 pyreadr.write_rds(file_name, df)
 
             return

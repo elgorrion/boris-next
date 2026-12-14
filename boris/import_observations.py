@@ -24,7 +24,6 @@ import gzip
 import json
 from pathlib import Path
 
-import pandas as pd
 from PySide6.QtWidgets import (
     QFileDialog,
     QMessageBox,
@@ -153,6 +152,11 @@ def load_observations_from_spreadsheet(self, project_file_path: str):
     elif Path(project_file_path).suffix.lower() == ".ods":
         engine = "odf"
     else:
+        return
+
+    try:
+        pd = util.require_optional_package("pandas", parent=self, feature="Spreadsheet import")
+    except ImportError:
         return
 
     try:

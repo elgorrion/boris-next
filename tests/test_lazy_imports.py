@@ -195,9 +195,12 @@ with (
 assert "matplotlib" not in sys.modules, "core.main() should not eagerly import matplotlib"
 assert os.environ.get("MPLBACKEND") == "QtAgg"
 
-import matplotlib
+import importlib.util
 
-assert matplotlib.get_backend().lower() == "qtagg", f"got {matplotlib.get_backend()!r}"
+if importlib.util.find_spec("matplotlib") is not None:
+    import matplotlib
+
+    assert matplotlib.get_backend().lower() == "qtagg", f"got {matplotlib.get_backend()!r}"
 """
     env = os.environ.copy()
     env["PYTHONPATH"] = str(PROJECT_ROOT)

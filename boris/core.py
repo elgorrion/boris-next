@@ -2490,14 +2490,17 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             QMessageBox.warning(self, cfg.programName, "Select subject(s) and behavior(s) to plot")
             return
 
-        plot_events.create_events_plot(
-            self,
-            selected_observations,
-            parameters,
-            plot_colors=self.config_param["plot_colors"],
-            plot_directory=plot_directory,
-            file_format=file_format,
-        )
+        try:
+            plot_events.create_events_plot(
+                self,
+                selected_observations,
+                parameters,
+                plot_colors=self.config_param["plot_colors"],
+                plot_directory=plot_directory,
+                file_format=file_format,
+            )
+        except ImportError as exc:
+            QMessageBox.warning(self, cfg.programName, str(exc))
 
     def behaviors_bar_plot(self, mode: str = "list"):
         """

@@ -816,7 +816,10 @@ def run_plugin(self, plugin_name):
             f"{plugin_module.__plugin_name__} loaded v.{getattr(plugin_module, '__version__')} v. {getattr(plugin_module, '__version_date__')}"
         )
 
-        import pandas as pd
+        try:
+            import pandas as pd
+        except ModuleNotFoundError:
+            pd = None
 
         # check arguments required by the run function of the plugin
         dataframe_required: bool = False
@@ -824,7 +827,9 @@ def run_plugin(self, plugin_name):
         parameters_required: bool = False
         # for param in inspect.signature(plugin_module.run).parameters.values():
         for name, annotation in inspect.getfullargspec(plugin_module.run).annotations.items():
-            if name == "df" and annotation_includes_type(annotation, pd.DataFrame):
+            if name == "df" and (
+                (pd is not None and annotation_includes_type(annotation, pd.DataFrame)) or "DataFrame" in str(annotation)
+            ):
                 dataframe_required = True
             if name == "project" and annotation_includes_type(annotation, dict):
                 project_required = True
@@ -936,14 +941,19 @@ def run_plugin(self, plugin_name):
     if not isinstance(plugin_results, tuple):
         plugin_results = tuple([plugin_results])
 
-    import pandas as pd
+    try:
+        import pandas as pd
+
+        df_types: tuple = (pd.DataFrame,)
+    except ModuleNotFoundError:
+        df_types = ()
 
     self.plugin_visu: list = []
     for result in plugin_results:
         result_title = plugin_name
         result_payload = result
 
-        if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], str) and isinstance(result[1], (str, pd.DataFrame)):
+        if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], str) and isinstance(result[1], (str, *df_types)):
             result_title, result_payload = result
 
         if isinstance(result_payload, str):
@@ -955,7 +965,7 @@ def run_plugin(self, plugin_name):
             self.results_objects[-1].ptText.clear()
             self.results_objects[-1].ptText.appendPlainText(result_payload)
             self.results_objects[-1].show()
-        elif isinstance(result_payload, pd.DataFrame):
+        elif df_types and isinstance(result_payload, df_types):
             from . import view_df
 
             self.remove_closed_results_objects()

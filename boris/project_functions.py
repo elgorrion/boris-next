@@ -1827,7 +1827,10 @@ def project2dataframe(pj: dict, observations_list: list | None = None) -> tuple[
     """
     returns a pandas dataframe containing observations data
     """
-    import pandas as pd
+    try:
+        pd = util.require_optional_package("pandas", feature="DataFrame export / plugins")
+    except ImportError as exc:
+        return str(exc), None
 
     if observations_list is None:
         observations_list = []

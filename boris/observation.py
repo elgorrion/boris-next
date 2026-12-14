@@ -24,7 +24,6 @@ import logging
 import os
 import pathlib as pl
 
-import pandas as pd
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
@@ -46,7 +45,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from . import async_workers, dialog, gui_utilities, plot_data_module, project_functions
+from . import async_workers, dialog, gui_utilities, project_functions
 from . import config as cfg
 from . import utilities as util
 from .observation_ui import Ui_Form
@@ -539,6 +538,12 @@ class Observation(QDialog, Ui_Form):
                 )
                 return
 
+            try:
+                util.require_optional_package("matplotlib", parent=self, feature="External data plotting")
+                from . import plot_data_module
+            except ImportError:
+                return
+
             self.test = plot_data_module.Plot_data(
                 data_file_path,
                 time_interval,  # time interval
@@ -656,6 +661,8 @@ class Observation(QDialog, Ui_Form):
 
         # stats
         try:
+            import pandas as pd
+
             df = pd.read_csv(file_name, sep=file_parameters["separator"], header=None if not file_parameters["has header"] else [0])
             # set columns names to based 1 index
             if not file_parameters["has header"]:
@@ -787,6 +794,8 @@ class Observation(QDialog, Ui_Form):
 
         # stats
         try:
+            import pandas as pd
+
             df = pd.read_csv(
                 data_file_path,
                 sep=file_parameters["separator"],

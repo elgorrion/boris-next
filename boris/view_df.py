@@ -27,15 +27,8 @@ from PySide6.QtWidgets import QFileDialog, QWidget
 
 from . import config as cfg
 from . import dialog
+from . import utilities as util
 from .view_df_ui import Ui_Form
-
-flag_pyreadr_loaded: bool = False
-try:
-    import pyreadr
-
-    flag_pyreadr_loaded = True
-except ModuleNotFoundError:
-    flag_pyreadr_loaded = False
 
 
 class DataFrameModel(QAbstractTableModel):
@@ -127,5 +120,9 @@ class View_df(QWidget, Ui_Form):
         if filter_ == cfg.PANDAS_DF:
             self.df.to_pickle(file_name)
 
-        if filter_ == cfg.RDS and flag_pyreadr_loaded:
+        if filter_ == cfg.RDS:
+            try:
+                pyreadr = util.require_optional_package("pyreadr", parent=self, feature="RDS export")
+            except ImportError:
+                return
             pyreadr.write_rds(file_name, self.df)

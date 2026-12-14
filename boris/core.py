@@ -57,7 +57,6 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSplashScreen,
-    QStyledItemDelegate,
     QTableWidgetItem,
     QWidget,
 )
@@ -368,11 +367,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._last_geom_frame: tuple | None = None
         self._async_task_id: int = 0
 
-        # set painter for tv_events to highlight current row
-        delegate = self.CustomItemDelegate()
-        self.tv_events.setItemDelegate(delegate)
-
-        # PySide6
         self.tv_events.setItemDelegate(events_cursor.StyledItemDelegateTriangle(self.events_current_row, self.tv_events))
 
         self.event_store = None
@@ -403,11 +397,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         plugins.load_plugins(self)
         plugins.add_plugins_to_menu(self)
         self._plugins_loaded = True
-
-    class CustomItemDelegate(QStyledItemDelegate):
-        def paint(self, painter, option, index):
-            # Custom drawing logic here (overriding paint)
-            super().paint(painter, option, index)
 
     def block_dockwidgets(self):
         """

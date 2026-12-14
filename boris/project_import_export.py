@@ -297,20 +297,6 @@ def select_behaviors(
     return []
 
 
-def check_text_file_type(rows: list):
-    """
-    check text file
-    returns separator and number of fields (if unique)
-    """
-    for separator in "\t,;":
-        cs: list = []
-        for row in rows:
-            cs.append(row.count(separator))
-        if len(set(cs)) == 1:
-            return separator, cs[0] + 1
-    return None, None
-
-
 def import_ethogram_from_dict(self, project: dict):
     """
     Import behaviors from a BORIS project dictionary

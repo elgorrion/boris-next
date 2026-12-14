@@ -218,12 +218,12 @@ class EventStore:
 
     __slots__ = (
         "__weakref__", "_before_listeners", "_cursor_vals", "_cursor_xs", "_dirty", "_event_key_counts",
-        "_events", "_first_row", "_has_image_index", "_has_nan_time", "_index_valid", "_is_images",
-        "_listeners", "_nan_time_count", "_obs_type", "_pos_col", "_pos_sorted", "_positions",
-        "_registered_id", "_revision", "_sig", "_state_key_col", "_state_keys", "_state_prefix_max",
-        "_state_sorted", "_subj_code_mod_times", "_subj_code_times", "_time_sorted", "_times",
-        "_unsorted_has_skipped", "_unsorted_ready", "_unsorted_scmt", "_unsorted_sct",
-        "_unsorted_time_scmt", "_weak_self", "_float_cache_rev", "_lane_float_cache",
+        "_events", "_first_row", "_float_cache_rev", "_has_image_index", "_has_nan_time", "_index_valid",
+        "_is_images", "_lane_float_cache", "_listeners", "_nan_time_count", "_obs_type", "_pos_col",
+        "_pos_sorted", "_positions", "_registered_id", "_revision", "_sig", "_state_key_col",
+        "_state_keys", "_state_prefix_max", "_state_sorted", "_subj_code_mod_times", "_subj_code_times",
+        "_time_sorted", "_times", "_unsorted_has_skipped", "_unsorted_ready", "_unsorted_scmt",
+        "_unsorted_sct", "_unsorted_time_scmt", "_weak_self",
     )
 
     def __init__(self, events: list[list[Any]], obs_type: str = cfg.LIVE) -> None:

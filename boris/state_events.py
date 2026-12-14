@@ -26,7 +26,7 @@ from decimal import Decimal as dec
 from PySide6.QtWidgets import QAbstractItemView, QMessageBox
 
 from . import config as cfg
-from . import dialog, project_functions, select_observations
+from . import dialog, event_store, event_undo, project_functions, select_observations
 
 
 def check_state_events(self, mode: str = "all") -> None:
@@ -137,20 +137,18 @@ def fix_unpaired_events(self, silent_mode: bool = False):
                         event[cfg.PJ_OBS_FIELDS[cfg.MEDIA][cfg.FRAME_INDEX]] = frame_idx
                 self.seek_mediaplayer(mem_time)
 
-            self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS].extend(events_to_add)
-            self.project_changed()
-            self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS].sort(key=lambda x: x[:3])
+            store = event_store.for_window(self)
+            with event_undo.capture_deltas(self, store, "'Fix unpaired state events'"):
+                inserted_indices = store.insert_many(events_to_add, keep_sorted=True)
+                self.project_changed()
             self.load_tw_events(self.observationId)
 
-            index = self.tv_events.model().index(
-                [
-                    event_idx
-                    for event_idx, event in enumerate(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS])
-                    if event[cfg.PJ_OBS_FIELDS[self.playerType][cfg.TIME]] == fix_at_time
-                ][0],
-                0,
-            )
-            self.tv_events.scrollTo(index, QAbstractItemView.EnsureVisible)
+            if inserted_indices and self.tv_events.model() is not None:
+                src_row = min(inserted_indices)
+                tv_row = self.map_event_idx_to_tv_row(src_row) if hasattr(self, "map_event_idx_to_tv_row") else src_row
+                if tv_row >= 0:
+                    index = self.tv_events.model().index(tv_row, 0)
+                    self.tv_events.scrollTo(index, QAbstractItemView.EnsureVisible)
 
     # selected observations
     else:
@@ -170,16 +168,19 @@ def fix_unpaired_events(self, silent_mode: bool = False):
                     self.pj[cfg.ETHOGRAM], self.pj[cfg.OBSERVATIONS][obs_id], fix_at_time
                 )
                 if events_to_add:
-                    events_backup = self.pj[cfg.OBSERVATIONS][obs_id][cfg.EVENTS][:]
-                    self.pj[cfg.OBSERVATIONS][obs_id][cfg.EVENTS].extend(events_to_add)
+                    store = event_store.for_window(self, obs_id)
+                    events_backup = [row[:] for row in store.events]
+                    store.insert_many(events_to_add)
 
                     # check if modified obs if fixed
                     r, msg = project_functions.check_state_events_obs(obs_id, self.pj[cfg.ETHOGRAM], self.pj[cfg.OBSERVATIONS][obs_id])
                     if "NOT PAIRED" in msg.upper():
                         out += f"The observation <b>{obs_id}</b> can not be automatically fixed.<br><br>"
-                        self.pj[cfg.OBSERVATIONS][obs_id][cfg.EVENTS] = events_backup
+                        store.replace_all(events_backup)
                     else:
                         out += f"<b>{obs_id}</b><br>"
+                        if obs_id == getattr(self, "observationId", ""):
+                            event_undo.reset_undo_stack(self)
                         self.project_changed()
         if out:
             out = "The following observations were modified to fix the unpaired state events:<br><br>" + out

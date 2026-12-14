@@ -22,16 +22,16 @@ Copyright 2012-2026 Olivier Friard
 import datetime
 import gzip
 import json
-import pandas as pd
 from pathlib import Path
 
+import pandas as pd
 from PySide6.QtWidgets import (
-    QMessageBox,
     QFileDialog,
+    QMessageBox,
 )
 
 from . import config as cfg
-from . import dialog
+from . import dialog, event_store, event_undo
 from . import utilities as util
 
 
@@ -197,7 +197,9 @@ def load_observations_from_spreadsheet(self, project_file_path: str):
         events.append([event["time"], event["subject"], event["code"], event["modifier"], event["comment"]])
 
     if events:
-        self.pj[cfg.OBSERVATIONS][self.observationId]["events"].extend(events)
+        event_store.for_window(self).insert_many(events)
+        event_undo.reset_undo_stack(self)
+        event_undo.mark_external_dirty(self)
         self.load_tw_events(self.observationId)
 
         QMessageBox.information(self, cfg.programName, "Observations imported successfully")

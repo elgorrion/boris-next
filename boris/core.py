@@ -34,12 +34,11 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import deque
 from decimal import ROUND_DOWN
 from decimal import Decimal as dec
 from pathlib import Path
 
-from PySide6.QtCore import QAbstractTableModel, QDateTime, QElapsedTimer, QEvent, QPoint, QSettings, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QDateTime, QElapsedTimer, QEvent, QPoint, QSettings, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QCursor, QDesktopServices, QFont, QIcon, QKeyEvent, QKeySequence, QPainter, QPixmap, QPolygon
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -64,13 +63,16 @@ from . import (
     connections,
     core_qrc,  # noqa: F401
     dialog,
+    event_undo,
     events_cursor,
+    events_table_model,
     gui_utilities,
     media_backend,
     menu_options,
     version,
 )
 from . import config as cfg
+from . import event_store as event_store_mod
 from . import utilities as util
 from .core_ui import Ui_MainWindow
 
@@ -181,45 +183,7 @@ def bootstrap(argv=None):
     return options, args
 
 
-class TableModel(QAbstractTableModel):
-    """
-    class for populating table view with events
-    """
-
-    def __init__(self, data, header: list, time_format: str, observation_type: str, parent=None):
-        super(TableModel, self).__init__(parent)
-        self._data = data
-        self.header = header
-        self.time_format = time_format
-        self.observation_type = observation_type
-
-    def headerData(self, section: int, orientation: Qt.Orientation, role: int):
-        if role == Qt.ItemDataRole.DisplayRole:
-            if orientation == Qt.Orientation.Horizontal:
-                return self.header[section]
-            else:
-                return str(section + 1)
-
-    def rowCount(self, parent=None):
-        return len(self._data)
-
-    def columnCount(self, parent=None):
-        return len(self._data[0]) if self.rowCount() else 0
-
-    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
-        if role == Qt.ItemDataRole.DisplayRole:
-            row = index.row()
-            if 0 <= row < self.rowCount():
-                column = index.column()
-
-                if cfg.TW_EVENTS_FIELDS[self.observation_type][column] == "type":
-                    return self._data[row][-1]
-                else:
-                    event_idx = cfg.PJ_OBS_FIELDS[self.observation_type][cfg.TW_EVENTS_FIELDS[self.observation_type][column]]
-                    if column == 0:  # time
-                        return util.convertTime(self.time_format, self._data[row][event_idx])
-                    elif column < self.columnCount():
-                        return self._data[row][event_idx]
+TableModel = events_table_model.EventsTableModel
 
 
 class MainWindow(QMainWindow, Ui_MainWindow):
@@ -244,9 +208,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     processes: list = []  # list of QProcess processes
     overlays: dict = {}  # dict for storing video overlays
 
-    undo_queue = deque()  # queue for undoing event operations
-    undo_description = deque()  # queue for description of event operations
-
     current_player: int = 0  # id of the selected (left click) video player
 
     mem_media_name: str = ""  # record current media name. Use to check if media changed
@@ -254,6 +215,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     saved_state = None
     user_move_slider: bool = False
     observationId: str = ""  # current observation id
+    event_store: event_store_mod.EventStore | None = None
+    _event_store_obs_id: str = ""
     timeOffset: float = 0.0
     confirmSound: bool = False  # if True each keypress will be confirmed by a beep
     spectro: dict = {}
@@ -444,7 +407,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.tv_events.setItemDelegate(delegate)
 
         # PySide6
-        self.tv_events.setItemDelegate(events_cursor.StyledItemDelegateTriangle(self.events_current_row))
+        self.tv_events.setItemDelegate(events_cursor.StyledItemDelegateTriangle(self.events_current_row, self.tv_events))
+
+        self.event_store = None
+        self._event_store_obs_id = ""
+        event_undo.init_undo_stack(self)
 
         self.automaticBackupTimer = QTimer(self)
         self.automaticBackupTimer.timeout.connect(self.automatic_backup)
@@ -542,6 +509,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
         project was changed
         """
+        if not getattr(self, "_undo_recording_depth", 0):
+            event_undo.mark_external_dirty(self)
         self.projectChanged = True
         menu_options.update_windows_title(self)
 
@@ -2258,78 +2227,129 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
         column_visibility.show_columns_menu(self.tv_events, column_visibility.EVENTS, QCursor.pos())
 
-    def populate_tv_events(self, obs_id: str, header: list, time_format: str, behaviors_filter=tuple, subjects_filter=tuple) -> None:
+    def _events_proxy(self) -> events_table_model.EventsFilterProxyModel | None:
+        model = self.tv_events.model() if hasattr(self, "tv_events") else None
+        return model if isinstance(model, events_table_model.EventsFilterProxyModel) else None
+
+    def _events_source_model(self) -> events_table_model.EventsTableModel | None:
+        proxy = self._events_proxy()
+        source = proxy.sourceModel() if proxy is not None else None
+        return source if isinstance(source, events_table_model.EventsTableModel) else None
+
+    def map_tv_row_to_event_idx(self, tv_row: int) -> int:
+        """Map a visible tv_events proxy row to its authoritative EventStore source row index."""
+        proxy = self._events_proxy()
+        if proxy is not None:
+            return proxy.map_proxy_to_source(tv_row)
+        return self.tv_idx2events_idx[tv_row] if 0 <= tv_row < len(self.tv_idx2events_idx) else -1
+
+    def map_event_idx_to_tv_row(self, event_idx: int) -> int:
+        """Map an authoritative EventStore source row index to its visible tv_events proxy row (-1 if filtered out)."""
+        proxy = self._events_proxy()
+        if proxy is not None:
+            return proxy.map_source_to_proxy(event_idx)
+        try:
+            return self.tv_idx2events_idx.index(event_idx)
+        except ValueError:
+            return -1
+
+    def selected_event_indices(self) -> list[int]:
+        """Return sorted unique authoritative EventStore row indices for the current tv_events selection."""
+        tv_rows = {item.row() for item in self.tv_events.selectedIndexes()}
+        proxy = self._events_proxy()
+        if proxy is not None:
+            return sorted(src for row in tv_rows if (src := proxy.map_proxy_to_source(row)) >= 0)
+        return sorted(self.tv_idx2events_idx[row] for row in tv_rows)
+
+    def populate_tv_events(self, obs_id: str, header: list, time_format: str, behaviors_filter=(), subjects_filter=()) -> None:
         """
-        populate table view with events
+        populate table view with events using one persistent incremental model and filter proxy
         """
+        if hasattr(self, "get_event_store"):
+            store = self.get_event_store(obs_id)
+        else:
+            obs = self.pj[cfg.OBSERVATIONS][obs_id]
+            obs_type = obs.get(cfg.TYPE, getattr(self, "playerType", cfg.LIVE))
+            store = event_store_mod.lookup_store(obs[cfg.EVENTS])
+            if store is None or store.obs_type != obs_type:
+                store = event_store_mod.EventStore(obs[cfg.EVENTS], obs_type)
 
-        model = self.tv_events.model()
-        widths = []
-        if model is not None:
-            # memory of header width
-            # header = self.tv_events.horizontalHeader()
-            widths = [self.tv_events.columnWidth(i) for i in range(self.tv_events.model().columnCount())]
+        proxy = self.tv_events.model()
+        created_model = False
+        if isinstance(proxy, events_table_model.EventsFilterProxyModel) and isinstance(
+            proxy.sourceModel(), events_table_model.EventsTableModel
+        ):
+            source_model = proxy.sourceModel()
+        else:
+            created_model = True
+            if proxy is not None:
+                self.tv_events.setModel(None)
+                proxy.deleteLater()
+            proxy = events_table_model.EventsFilterProxyModel(self.tv_events)
+            source_model = events_table_model.EventsTableModel(proxy)
+            proxy.setSourceModel(source_model)
+            self.tv_events.setSortingEnabled(False)
+            self.tv_events.setModel(proxy)
+            self.tv_events.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
 
-            self.tv_events.setModel(None)
-            model.deleteLater()
-
-        # add behavior type (POINT, START, STOP)
-        mem_behav: dict = {}
-        state_events_codes = set(util.state_behavior_codes(self.pj[cfg.ETHOGRAM]))
-        events = self.pj[cfg.OBSERVATIONS][obs_id][cfg.EVENTS]
-        fields = cfg.PJ_OBS_FIELDS[self.playerType]
-        code_idx = fields[cfg.BEHAVIOR_CODE]
-        subject_idx = fields[cfg.SUBJECT]
-        modifier_idx = fields[cfg.MODIFIER]
-
-        state = [""] * len(events)
-
-        for idx, row in enumerate(events):
-            code = row[code_idx]
-
-            # check if code is state
-            if code in state_events_codes:
-                key = (row[subject_idx], code, row[modifier_idx])
-                was_active = mem_behav.get(key, False)
-                state[idx] = cfg.STOP if was_active else cfg.START
-                mem_behav[key] = not was_active
-
-        self.event_state: list = []
-        self.tv_idx2events_idx: list = []
-        for idx, row in enumerate(self.pj[cfg.OBSERVATIONS][obs_id][cfg.EVENTS]):
-            # filter
-            if subjects_filter and row[cfg.PJ_OBS_FIELDS[self.playerType][cfg.SUBJECT]] not in subjects_filter:
-                continue
-            if behaviors_filter and row[cfg.PJ_OBS_FIELDS[self.playerType][cfg.BEHAVIOR_CODE]] not in behaviors_filter:
-                continue
-
-            if self.playerType in (cfg.MEDIA, cfg.VIEWER_MEDIA) and len(row) == 5:
-                # add frame index if not present
-                self.event_state.append(row[:] + [dec("NaN")] + [state[idx]])
-            else:
-                self.event_state.append(row[:] + [state[idx]])
-            self.tv_idx2events_idx.append(idx)
-
-        self.tv_events.setSortingEnabled(False)
-        model = TableModel(
-            self.event_state,
-            header,
-            time_format,
-            self.playerType,
-            self.tv_events,
+        prev_cols = source_model.columnCount()
+        reset_occurred = source_model.bind(
+            store,
+            header=header,
+            time_format=time_format,
+            observation_type=self.playerType,
+            state_codes=util.state_behavior_codes(self.pj[cfg.ETHOGRAM]),
         )
-        self.tv_events.setModel(model)
 
-        # column width
-        self.tv_events.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        if widths:
-            for i, width in enumerate(widths):
-                self.tv_events.setColumnWidth(i, width)
+        beh_filter = () if behaviors_filter is tuple or not behaviors_filter else behaviors_filter
+        subj_filter = () if subjects_filter is tuple or not subjects_filter else subjects_filter
+        proxy.set_filters(subjects=subj_filter, behaviors=beh_filter)
 
-        # self.tv_events.horizontalHeader().setSectionsMovable(True)
+        if not isinstance(getattr(self, "tv_idx2events_idx", None), events_table_model.ProxyIndexMap) or (
+            self.tv_idx2events_idx._proxy() is not proxy
+        ):
+            self.tv_idx2events_idx = events_table_model.ProxyIndexMap(proxy)
+        if not isinstance(getattr(self, "event_state", None), events_table_model.EventStateView) or (
+            self.event_state._proxy_ref() is not proxy
+        ):
+            self.event_state = events_table_model.EventStateView(source_model, proxy)
 
-        # the hidden columns are reset by the new model
-        column_visibility.apply_hidden_columns(self.tv_events, column_visibility.EVENTS)
+        if created_model or (reset_occurred and source_model.columnCount() != prev_cols):
+            column_visibility.apply_hidden_columns(self.tv_events, column_visibility.EVENTS)
+
+    def get_event_store(self, obs_id: str | None = None) -> event_store_mod.EventStore:
+        """Return the authoritative EventStore for obs_id, rebinding if observation or events list changed."""
+        target_obs_id = self.observationId if obs_id is None else obs_id
+        obs = self.pj[cfg.OBSERVATIONS][target_obs_id]
+        events = obs[cfg.EVENTS]
+        obs_type = obs.get(cfg.TYPE, getattr(self, "playerType", cfg.LIVE))
+        if (
+            self.event_store is not None
+            and self._event_store_obs_id == target_obs_id
+            and self.event_store.events is events
+            and self.event_store.obs_type == obs_type
+        ):
+            return self.event_store
+        if target_obs_id == self.observationId:
+            if self.event_store is not None:
+                self.event_store.detach()
+            store = event_store_mod.EventStore(events, obs_type)
+            self.event_store = store
+            self._event_store_obs_id = target_obs_id
+            return store
+        return event_store_mod.EventStore.for_observation(self.pj, target_obs_id)
+
+    def detach_event_store(self) -> None:
+        """Detach and release the active observation EventStore."""
+        source_model = self._events_source_model()
+        if source_model is not None:
+            source_model.detach()
+        if self.event_store is not None:
+            self.event_store.detach()
+            self.event_store = None
+            self._event_store_obs_id = ""
+        self.event_state = []
+        self.tv_idx2events_idx = []
 
     def load_tw_events(self, obs_id) -> None:
         """
@@ -2343,6 +2363,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
 
         logger.debug(f"begin load events from obs in tableView: {obs_id}")
+
+        self.get_event_store(obs_id)
 
         # t1 = time.time()
         self.populate_tv_events(
@@ -2811,9 +2833,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         Returns:
             None
         """
+        self.detach_event_store()
         self.pj = dict(pj)
         self.clear_interface()
         self.projectChanged = project_changed
+        event_undo.reset_undo_stack(self)
         self.load_behaviors_in_twEthogram([self.pj[cfg.ETHOGRAM][x][cfg.BEHAVIOR_CODE] for x in self.pj[cfg.ETHOGRAM]])
         self.load_subjects_in_twSubjects([self.pj[cfg.SUBJECTS][x][cfg.SUBJECT_NAME] for x in self.pj[cfg.SUBJECTS]])
         self.projectFileName = str(Path(project_path).absolute())
@@ -3013,6 +3037,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
         logger.debug("initialize new project...")
 
+        self.detach_event_store()
+        event_undo.reset_undo_stack(self)
         self.w_logo.setVisible(not flag_new)
         self.dwEthogram.setVisible(flag_new)
         self.dwSubjects.setVisible(flag_new)
@@ -3334,6 +3360,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             project_functions.write_project_json(project_file_name, self.pj, file_indentation)
 
             self.projectChanged = False
+            event_undo.mark_undo_clean(self)
             menu_options.update_windows_title(self)
 
             logger.debug("end save_project_json function")
@@ -3610,7 +3637,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         else:
             if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]:
                 if dialog.MessageDialog(cfg.programName, "Delete the current events?", (cfg.YES, cfg.NO)) == cfg.YES:
-                    self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS] = []
+                    event_store_mod.for_window(self).replace_all([])
+                    event_undo.reset_undo_stack(self)
+                    event_undo.mark_external_dirty(self)
                 self.project_changed()
                 self.load_tw_events(self.observationId)
 
@@ -4033,7 +4062,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         # logger.debug("get_events_current_row")
 
-        if not self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]:
+        store = event_store_mod.for_window(self)
+        if not store.events:
             return
         ct = self.getLaps()
 
@@ -4042,40 +4072,45 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             return
 
         # check if NaN in time column for observation from images
-        if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.IMAGES:
-            for event in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]:
-                if event[0].is_nan():
-                    return
+        if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.IMAGES and store.has_nan_time:
+            return
 
         # add time offset if any
         ct += dec(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TIME_OFFSET])
 
-        if ct >= self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][-1][cfg.TW_OBS_FIELD[self.playerType][cfg.TIME]]:
-            self.events_current_row = len(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS])
-
-            self.tv_events.scrollToBottom()
-            self.tv_events.setItemDelegate(events_cursor.StyledItemDelegateTriangle(len(self.tv_idx2events_idx)))
-
+        row = store.cursor_row(
+            ct,
+            tracking_cursor_above_event=self.config_param["tracking_cursor_above_event"],
+        )
+        if row is None:
             return
+
+        self.events_current_row = row
+        at_end = row == len(store.events)
+        proxy = self._events_proxy()
+        visible_count = len(self.tv_idx2events_idx)
+        if at_end:
+            delegate_row = visible_count
+        elif proxy is not None and proxy.is_filtered:
+            delegate_row = proxy.nearest_proxy_row_for_source(row)
         else:
-            cr_list = [
-                idx
-                for idx, x in enumerate(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][:-1])
-                if x[0] <= ct
-                and self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][idx + 1][cfg.TW_OBS_FIELD[self.playerType][cfg.TIME]] > ct
-            ]
+            delegate_row = row
 
-            if cr_list:
-                self.events_current_row = cr_list[0]
-                if not self.config_param["tracking_cursor_above_event"]:
-                    self.events_current_row += 1
-            else:
-                self.events_current_row = -1
+        delegate = self.tv_events.itemDelegate()
+        if isinstance(delegate, events_cursor.StyledItemDelegateTriangle):
+            if delegate.row != delegate_row:
+                delegate.row = delegate_row
+                self.tv_events.viewport().update()
+        else:
+            self.tv_events.setItemDelegate(events_cursor.StyledItemDelegateTriangle(delegate_row, self.tv_events))
 
-        self.tv_events.setItemDelegate(events_cursor.StyledItemDelegateTriangle(self.events_current_row))
+        if at_end or (visible_count > 0 and delegate_row >= visible_count):
+            self.tv_events.scrollToBottom()
+            return
 
-        index = self.tv_events.model().index(self.events_current_row, 0)
-        self.tv_events.scrollTo(index, QAbstractItemView.EnsureVisible)
+        if delegate_row >= 0 and self.tv_events.model() is not None:
+            index = self.tv_events.model().index(delegate_row, 0)
+            self.tv_events.scrollTo(index, QAbstractItemView.EnsureVisible)
 
     def show_current_states_in_subjects_table(self):
         """
@@ -4347,24 +4382,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         ):
             min_ = self.dw_player[0].cumul_media_durations_sec[self.dw_player[0].player.playlist_pos - 1]
             max_ = self.dw_player[0].cumul_media_durations_sec[self.dw_player[0].player.playlist_pos]
-
-            events = [event for event in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS] if min_ <= event[0] < max_]
-
-            time_to_stop = self.dw_player[0].cumul_media_durations_sec[self.dw_player[0].player.playlist_pos] - dec("0.001")
-
-            events_to_add = project_functions.fix_unpaired_state_events2(self.pj[cfg.ETHOGRAM], events, time_to_stop)
-
-            if events_to_add:
-                self.statusbar.showMessage("The media changed. Some ongoing state events were stopped automatically", 0)
-
-                self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS].extend(events_to_add)
-                self.project_changed()
-                self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS].sort(key=lambda x: x[:3])
-
-                self.load_tw_events(self.observationId)
-
+            time_to_stop = max_ - dec("0.001")
+            if self._auto_stop_unpaired_states(
+                min_, max_, time_to_stop, "The media changed. Some ongoing state events were stopped automatically"
+            ):
                 self.pause_video()
-
                 self.update_visualizations()
 
         self.mem_media_name = current_media_name
@@ -4417,6 +4439,26 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             if scroll_slider and not self.user_move_slider and current_media_time_pos is not None and current_media_duration is not None:
                 self.video_slider.setValue(round(current_media_time_pos / current_media_duration * (cfg.SLIDER_MAXIMUM - 1)))
 
+    def _auto_stop_unpaired_states(self, min_time, max_time, time_to_stop, status_msg: str) -> bool:
+        """Close ongoing state events in [min_time, max_time) via EventStore and record undo deltas."""
+        store = event_store_mod.for_window(self)
+        state_codes = getattr(self, "state_behaviors_codes", None) or [
+            v[cfg.BEHAVIOR_CODE] for v in self.pj[cfg.ETHOGRAM].values() if v.get(cfg.TYPE) in cfg.STATE_EVENT_TYPES
+        ]
+        unpaired = store.unpaired_states_in_range(state_codes, min_time, max_time)
+        if not unpaired:
+            return False
+        events_to_add = [
+            [time_to_stop, subj, code, mod, "Event automatically added by the fix unpaired state events function", cfg.NA]
+            for subj, code, mod in unpaired
+        ]
+        self.statusbar.showMessage(status_msg, 0)
+        with event_undo.capture_deltas(self, store, "Auto-stop state event"):
+            store.insert_many(events_to_add, keep_sorted=True)
+            self.project_changed()
+        self.load_tw_events(self.observationId)
+        return True
+
     def mpv_eof_reached(self):
         """
         mpv file or playlist is at end
@@ -4437,22 +4479,10 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                     self.lb_player_status.setText("End of playlist reached")
 
                     min_ = self.dw_player[0].cumul_media_durations_sec[self.dw_player[0].player.playlist_pos]
-
-                    events = [event for event in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS] if min_ <= event[0]]
-
                     time_to_stop = self.dw_player[0].cumul_media_durations_sec[-1]
-
-                    events_to_add = project_functions.fix_unpaired_state_events2(self.pj[cfg.ETHOGRAM], events, time_to_stop)
-
-                    if events_to_add:
-                        self.statusbar.showMessage("The playlist has finished. Some ongoing state events were stopped automatically", 0)
-
-                        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS].extend(events_to_add)
-                        self.project_changed()
-                        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS].sort(key=lambda x: x[:3])
-
-                        self.load_tw_events(self.observationId)
-
+                    if self._auto_stop_unpaired_states(
+                        min_, None, time_to_stop, "The playlist has finished. Some ongoing state events were stopped automatically"
+                    ):
                         self.update_visualizations()
 
     def load_behaviors_in_twEthogram(self, behaviors_to_show: list) -> None:
@@ -4530,12 +4560,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         observation = self.pj[cfg.OBSERVATIONS][obs_id]
         observation_type = observation[cfg.TYPE]
         if observation_type in (cfg.MEDIA, cfg.LIVE, cfg.IMAGES):
-            fields = cfg.PJ_OBS_FIELDS[observation_type]
-            position_idx = fields[cfg.IMAGE_INDEX if observation_type == cfg.IMAGES else cfg.TIME]
-            subject_idx = fields[cfg.SUBJECT]
-            code_idx = fields[cfg.BEHAVIOR_CODE]
-
-            return (time, subject, code) in ((row[position_idx], row[subject_idx], row[code_idx]) for row in observation[cfg.EVENTS])
+            return event_store_mod.for_window(self, obs_id).has_duplicate(time, subject, code)
 
     def choose_behavior(self, idx_list: list) -> None | str:
         """
@@ -4865,9 +4890,12 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         )
         text_shortcut = event_text if event_text and len(event_text) == 1 and not has_non_shift_modifier else ""
 
-        # manage Undo
+        # manage Undo / Redo
         if seq == QKeySequence("Ctrl+Z"):
             event_operations.undo_event_operation(self)
+            return
+        if seq in (QKeySequence("Ctrl+Shift+Z"), QKeySequence("Ctrl+Y")):
+            event_operations.redo_event_operation(self)
             return
 
         logger.debug(f"key: {key}    event text: #{ek_text=}#    event key: {ek}   Modifier: {event.modifiers()}")
@@ -5360,9 +5388,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                     ):
                         self.find_dialog.currentIdx = event_idx
 
-                        index = self.tv_events.model().index(event_idx, 0)
-                        self.tv_events.scrollTo(index, QAbstractItemView.EnsureVisible)
-                        self.tv_events.selectRow(event_idx)
+                        tv_row = self.map_event_idx_to_tv_row(event_idx)
+                        if tv_row >= 0:
+                            index = self.tv_events.model().index(tv_row, 0)
+                            self.tv_events.scrollTo(index, QAbstractItemView.EnsureVisible)
+                            self.tv_events.selectRow(tv_row)
                         return
 
         if msg != "FIND_FROM_BEGINING":
@@ -5424,80 +5454,70 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if self.find_replace_dialog.combo_fields.currentText() == "Comment":
             fields_list.append(cfg.PJ_OBS_FIELDS[self.playerType][cfg.COMMENT])
 
-        # if self.find_replace_dialog.cbSubject.isChecked():
-        #    fields_list.append(cfg.PJ_OBS_FIELDS[self.playerType][cfg.SUBJECT])
-        # if self.find_replace_dialog.cbBehavior.isChecked():
-        #    fields_list.append(cfg.PJ_OBS_FIELDS[self.playerType][cfg.BEHAVIOR_CODE])
-        # if self.find_replace_dialog.cbModifier.isChecked():
-        #    fields_list.append(cfg.PJ_OBS_FIELDS[self.playerType][cfg.MODIFIER])
-        # if self.find_replace_dialog.cbComment.isChecked():
-        #    fields_list.append(cfg.PJ_OBS_FIELDS[self.playerType][cfg.COMMENT])
-
+        store = event_store_mod.for_window(self)
         number_replacement: int = 0
         insensitive_re = re.compile(re.escape(self.find_replace_dialog.findText.text()), re.IGNORECASE)
-        for event_idx, event in enumerate(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]):
-            # apply modif only to filtered subjects
-            if self.filtered_subjects:
-                if (
-                    self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][event_idx][cfg.EVENT_SUBJECT_FIELD_IDX]
-                    not in self.filtered_subjects
+        with event_undo.capture_deltas(self, store, "Find/Replace operations"):
+            for event_idx, event in enumerate(list(store.events)):
+                # apply modif only to filtered subjects
+                if self.filtered_subjects and event[cfg.EVENT_SUBJECT_FIELD_IDX] not in self.filtered_subjects:
+                    continue
+                # apply modif only to filtered behaviors
+                if self.filtered_behaviors and event[cfg.EVENT_BEHAVIOR_FIELD_IDX] not in self.filtered_behaviors:
+                    continue
+
+                if event_idx < self.find_replace_dialog.currentIdx:
+                    continue
+
+                if (not self.find_replace_dialog.cbFindInSelectedEvents.isChecked()) or (
+                    self.find_replace_dialog.cbFindInSelectedEvents.isChecked() and event_idx in self.find_replace_dialog.rowsToFind
                 ):
-                    continue
-            # apply modif only to filtered behaviors
-            if self.filtered_behaviors:
-                if (
-                    self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][event_idx][cfg.EVENT_BEHAVIOR_FIELD_IDX]
-                    not in self.filtered_behaviors
-                ):
-                    continue
-
-            if event_idx < self.find_replace_dialog.currentIdx:
-                continue
-
-            if (not self.find_replace_dialog.cbFindInSelectedEvents.isChecked()) or (
-                self.find_replace_dialog.cbFindInSelectedEvents.isChecked() and event_idx in self.find_replace_dialog.rowsToFind
-            ):
-                # search only on selected events
-                if event_idx not in self.tv_idx2events_idx:
-                    continue
-
-                for idx1 in fields_list:
-                    if idx1 <= self.find_replace_dialog.currentIdx_idx:
+                    # search only on selected events
+                    if event_idx not in self.tv_idx2events_idx:
                         continue
 
-                    if (
-                        self.find_replace_dialog.cb_case_sensitive.isChecked() and self.find_replace_dialog.findText.text() in event[idx1]
-                    ) or (
-                        not self.find_replace_dialog.cb_case_sensitive.isChecked()
-                        and self.find_replace_dialog.findText.text().upper() in event[idx1].upper()
-                    ):
-                        number_replacement += 1
-                        self.find_replace_dialog.currentIdx = event_idx
-                        self.find_replace_dialog.currentIdx_idx = idx1
-                        if self.find_replace_dialog.cb_case_sensitive.isChecked():
-                            event[idx1] = event[idx1].replace(
-                                self.find_replace_dialog.findText.text(),
-                                self.find_replace_dialog.replaceText.text(),
-                            )
-                        if not self.find_replace_dialog.cb_case_sensitive.isChecked():
-                            event[idx1] = insensitive_re.sub(self.find_replace_dialog.replaceText.text(), event[idx1])
+                    for idx1 in fields_list:
+                        if idx1 <= self.find_replace_dialog.currentIdx_idx:
+                            continue
 
-                        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][event_idx] = event
+                        if (
+                            self.find_replace_dialog.cb_case_sensitive.isChecked()
+                            and self.find_replace_dialog.findText.text() in event[idx1]
+                        ) or (
+                            not self.find_replace_dialog.cb_case_sensitive.isChecked()
+                            and self.find_replace_dialog.findText.text().upper() in event[idx1].upper()
+                        ):
+                            number_replacement += 1
+                            self.find_replace_dialog.currentIdx = event_idx
+                            self.find_replace_dialog.currentIdx_idx = idx1
+                            updated_event = list(event)
+                            if self.find_replace_dialog.cb_case_sensitive.isChecked():
+                                updated_event[idx1] = updated_event[idx1].replace(
+                                    self.find_replace_dialog.findText.text(),
+                                    self.find_replace_dialog.replaceText.text(),
+                                )
+                            if not self.find_replace_dialog.cb_case_sensitive.isChecked():
+                                updated_event[idx1] = insensitive_re.sub(
+                                    self.find_replace_dialog.replaceText.text(), updated_event[idx1]
+                                )
 
-                        self.load_tw_events(self.observationId)
-                        # self.twEvents.scrollToItem(self.twEvents.item(event_idx, 0))
-                        # self.twEvents.selectRow(event_idx)
+                            store.replace(event_idx, updated_event)
+                            event = updated_event
 
-                        index = self.tv_events.model().index(event_idx, 0)
-                        self.tv_events.scrollTo(index, QAbstractItemView.EnsureVisible)
-                        self.tv_events.selectRow(event_idx)
+                            self.load_tw_events(self.observationId)
 
-                        self.project_changed()
+                            tv_row = self.map_event_idx_to_tv_row(event_idx)
+                            if tv_row >= 0:
+                                index = self.tv_events.model().index(tv_row, 0)
+                                self.tv_events.scrollTo(index, QAbstractItemView.EnsureVisible)
+                                self.tv_events.selectRow(tv_row)
 
-                        if msg == "FIND_REPLACE":
-                            return
+                            self.project_changed()
 
-                self.find_replace_dialog.currentIdx_idx = -1
+                            if msg == "FIND_REPLACE":
+                                return
+
+                    self.find_replace_dialog.currentIdx_idx = -1
 
         if msg == "FIND_REPLACE":
             if (
@@ -5581,6 +5601,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if "refresh_preferences" not in self.config_param:
             config_file.save(self)
 
+        event_undo.reset_undo_stack(self)
+        self.detach_event_store()
         self.close_tool_windows()
 
     def actionQuit_activated(self):

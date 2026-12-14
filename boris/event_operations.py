@@ -32,7 +32,7 @@ from PySide6.QtGui import QClipboard
 from PySide6.QtWidgets import QAbstractItemView, QApplication, QInputDialog, QLineEdit, QMessageBox
 
 from . import config as cfg
-from . import dialog, select_modifiers, select_subj_behav, write_event
+from . import dialog, event_store, event_undo, select_modifiers, select_subj_behav, write_event
 from . import utilities as util
 from .edit_event import DlgEditEvent, EditSelectedEvents
 
@@ -121,26 +121,6 @@ def add_event(self):
                     break
 
             self.update_realtime_plot(force_plot=True)
-            """
-            if hasattr(self, "plot_events"):
-                if not self.plot_events.visibleRegion().isEmpty():
-                    self.plot_events.events_list = self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]
-                    self.plot_events.plot_events(float(self.getLaps()))
-            """
-
-            """
-            # update subjects table
-            self.currentStates = util.get_current_states_modifiers_by_subject(
-                util.state_behavior_codes(self.pj[cfg.ETHOGRAM]),
-                self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS],
-                dict(self.pj[cfg.SUBJECTS], **{"": {"name": ""}}),  # add no focal subject
-                newTime,
-                include_modifiers=True,
-            )
-            subject_idx = self.subject_name_index[self.currentSubject] if self.currentSubject else ""
-            self.lbCurrentStates.setText(", ".join(self.currentStates[subject_idx]))
-            self.show_current_states_in_subjects_table()
-            """
 
         # IMAGES
         if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.IMAGES:
@@ -259,57 +239,92 @@ def show_all_events(self) -> None:
 
 
 def fill_events_undo_list(self, operation_description: str) -> None:
-    """
-    fill the undo events list for Undo function (CTRL + Z)
-    """
-    logger.debug("fill_events_undo_list function")
-
+    """Fill the legacy undo queue for stub windows without QUndoStack."""
+    if event_undo.has_undo_stack(self):
+        return
     self.undo_queue.append(copy.deepcopy(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]))
-
     self.undo_description.append(operation_description)
-
     self.actionUndo.setText(operation_description)
     self.actionUndo.setEnabled(True)
-
-    logger.debug(f"{operation_description} added to undo events list")
-
     if len(self.undo_queue) > cfg.MAX_UNDO_QUEUE:
         self.undo_queue.popleft()
         self.undo_description.popleft()
-        logger.debug("Max events undo ")
+
+
+def _refresh_active_states(self) -> None:
+    if not getattr(self, "observationId", "") or not hasattr(self, "getLaps") or not hasattr(self, "pj"):
+        return
+    obs = self.pj.get(cfg.OBSERVATIONS, {}).get(self.observationId)
+    if obs is None:
+        return
+    obs_type = obs.get(cfg.TYPE)
+    time_pos = self.getLaps()
+    if obs_type in (cfg.IMAGES, cfg.VIEWER_IMAGES) and hasattr(self, "image_idx"):
+        if (isinstance(time_pos, dec) and time_pos.is_nan()) or event_store.for_window(self).has_nan_time:
+            time_pos = dec(self.image_idx + 1)
+    elif obs_type in (cfg.MEDIA, cfg.VIEWER_MEDIA) and isinstance(time_pos, dec) and not time_pos.is_nan():
+        time_pos = time_pos + dec(obs.get(cfg.TIME_OFFSET, 0))
+    self.currentStates = util.get_current_states_modifiers_by_subject(
+        getattr(self, "state_behaviors_codes", []),
+        obs[cfg.EVENTS],
+        dict(self.pj.get(cfg.SUBJECTS, {}), **{"": {"name": ""}}),
+        time_pos,
+        include_modifiers=True,
+    )
+    current_subj = getattr(self, "currentSubject", "")
+    subject_idx = getattr(self, "subject_name_index", {}).get(current_subj, "") if current_subj else ""
+    if hasattr(self, "lbCurrentStates"):
+        self.lbCurrentStates.setText(f"Observed behaviors: {', '.join(self.currentStates.get(subject_idx, ()))}")
+    if hasattr(self, "show_current_states_in_subjects_table"):
+        self.show_current_states_in_subjects_table()
+
+
+def _finish_undo_redo(self, message: str) -> None:
+    self.statusbar.showMessage(message, 5000)
+    logger.debug(message)
+    self.load_tw_events(self.observationId)
+    _refresh_active_states(self)
+    if hasattr(self, "update_realtime_plot"):
+        self.update_realtime_plot(force_plot=True)
 
 
 def undo_event_operation(self) -> None:
-    """
-    undo operation on event(s)
-    """
-
+    """Undo operation on event(s)."""
     logger.debug("Undo event operation function")
+    if event_undo.has_undo_stack(self):
+        stack = self.undo_stack
+        if not stack.canUndo():
+            self.statusbar.showMessage("The Undo buffer is empty", 5000)
+            return
+        desc = stack.undoText()
+        stack.undo()
+        _finish_undo_redo(self, f"Undo {desc}" if desc else "Undo")
+        return
 
     if len(self.undo_queue) == 0:
         self.statusbar.showMessage("The Undo buffer is empty", 5000)
         return
-
     events = self.undo_queue.pop()
-
     operation_description = self.undo_description.pop()
-    self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS] = events[:]
+    event_store.for_window(self).replace_all(events[:])
     self.project_changed()
-
-    self.statusbar.showMessage(operation_description, 5000)
-
-    logger.debug(operation_description)
-
-    # reload all events in tw
-    self.load_tw_events(self.observationId)
-
-    self.update_realtime_plot(force_plot=True)
-
+    _finish_undo_redo(self, operation_description)
     if not len(self.undo_queue):
         self.actionUndo.setText("Undo")
         self.actionUndo.setEnabled(False)
     else:
         self.actionUndo.setText(self.undo_description[-1])
+
+
+def redo_event_operation(self) -> None:
+    """Redo operation on event(s)."""
+    logger.debug("Redo event operation function")
+    if not event_undo.has_undo_stack(self) or not self.undo_stack.canRedo():
+        self.statusbar.showMessage("The Redo buffer is empty", 5000)
+        return
+    desc = self.undo_stack.redoText()
+    self.undo_stack.redo()
+    _finish_undo_redo(self, f"Redo {desc}" if desc else "Redo")
 
 
 def delete_all_events(self):
@@ -333,19 +348,14 @@ def delete_all_events(self):
         )
         == cfg.YES
     ):
-        # fill the undo list
         fill_events_undo_list(self, "Undo 'Delete all events'")
-
-        indices_to_delete = set(self.tv_idx2events_idx)
-        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS] = [
-            event
-            for event_idx, event in enumerate(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS])
-            if event_idx not in indices_to_delete
-        ]
+        store = event_store.for_window(self)
+        with event_undo.capture_deltas(self, store, "'Delete all events'"):
+            store.delete_indices(self.tv_idx2events_idx)
 
         self.update_realtime_plot(force_plot=True)
 
-        self.project_changed()
+        event_undo.mark_undoable_change(self)
         self.load_tw_events(self.observationId)
 
 
@@ -363,23 +373,19 @@ def delete_selected_events(self):
     if not self.tv_events.selectedIndexes():
         QMessageBox.warning(self, cfg.programName, "No event selected!")
     else:
-        # list of rows to delete (set for unique)
-        # fill the undo list
         fill_events_undo_list(self, "Undo 'Delete selected events'")
-
-        rows_to_delete: list = []
-        for row in set([item.row() for item in self.tv_events.selectedIndexes()]):
-            rows_to_delete.append(self.tv_idx2events_idx[row])
-
-        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS] = [
-            event
-            for event_idx, event in enumerate(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS])
-            if event_idx not in rows_to_delete
-        ]
+        rows_to_delete = (
+            self.selected_event_indices()
+            if hasattr(self, "selected_event_indices")
+            else [self.tv_idx2events_idx[row] for row in {item.row() for item in self.tv_events.selectedIndexes()}]
+        )
+        store = event_store.for_window(self)
+        with event_undo.capture_deltas(self, store, "'Delete selected events'"):
+            store.delete_indices(rows_to_delete)
 
         self.update_realtime_plot(force_plot=True)
 
-        self.project_changed()
+        event_undo.mark_undoable_change(self)
         self.load_tw_events(self.observationId)
 
 
@@ -496,15 +502,16 @@ def add_comment(self):
     if not ok:
         return
 
-    # fill the undo list
     fill_events_undo_list(self, "Undo last comment operation")
 
-    for tvevents_row in tvevents_rows_to_edit:
-        pj_event_idx = self.tv_idx2events_idx[tvevents_row]
-
-        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][pj_event_idx][
-            cfg.PJ_OBS_FIELDS[self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE]][cfg.COMMENT]
-        ] = new_comment
+    store = event_store.for_window(self)
+    comment_col = cfg.PJ_OBS_FIELDS[self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE]][cfg.COMMENT]
+    with event_undo.capture_deltas(self, store, "last comment operation"):
+        for tvevents_row in tvevents_rows_to_edit:
+            pj_event_idx = self.tv_idx2events_idx[tvevents_row]
+            updated = list(store.events[pj_event_idx])
+            updated[comment_col] = new_comment
+            store.replace(pj_event_idx, updated)
 
     # reload all events in tw
     self.load_tw_events(self.observationId)
@@ -533,82 +540,72 @@ def edit_selected_events(self):
         ]
 
         if dialog_window.exec_():
-            # fill the undo list
             fill_events_undo_list(self, "Undo 'Edit selected event(s)'")
 
-            tsb_to_edit: list = []
-            for row in tvevents_rows_to_edit:
-                tsb_to_edit.append(self.tv_idx2events_idx[row])
+            store = event_store.for_window(self)
+            tsb_to_edit_set = {self.tv_idx2events_idx[row] for row in tvevents_rows_to_edit}
 
             behavior_codes: list = []
             modifiers_mem: list = []
             mem_event_idx: list = []
-            for idx, event in enumerate(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]):
-                if idx in tsb_to_edit:
-                    new_event = list(event)
-                    if dialog_window.rbSubject.isChecked():
-                        if dialog_window.newText.selectedItems()[0].text() == cfg.NO_FOCAL_SUBJECT:
-                            new_event[cfg.EVENT_SUBJECT_FIELD_IDX] = ""
-                        else:
-                            new_event[cfg.EVENT_SUBJECT_FIELD_IDX] = dialog_window.newText.selectedItems()[0].text()
-                    if dialog_window.rbBehavior.isChecked():
-                        new_event[cfg.EVENT_BEHAVIOR_FIELD_IDX] = dialog_window.newText.selectedItems()[0].text()
-                    if dialog_window.rbComment.isChecked():
-                        new_event[cfg.EVENT_COMMENT_FIELD_IDX] = dialog_window.commentText.text()
+            with event_undo.capture_deltas(self, store, "'Edit selected event(s)'"):
+                for idx, event in enumerate(list(store.events)):
+                    if idx in tsb_to_edit_set:
+                        new_event = list(event)
+                        if dialog_window.rbSubject.isChecked():
+                            if dialog_window.newText.selectedItems()[0].text() == cfg.NO_FOCAL_SUBJECT:
+                                new_event[cfg.EVENT_SUBJECT_FIELD_IDX] = ""
+                            else:
+                                new_event[cfg.EVENT_SUBJECT_FIELD_IDX] = dialog_window.newText.selectedItems()[0].text()
+                        if dialog_window.rbBehavior.isChecked():
+                            new_event[cfg.EVENT_BEHAVIOR_FIELD_IDX] = dialog_window.newText.selectedItems()[0].text()
+                        if dialog_window.rbComment.isChecked():
+                            new_event[cfg.EVENT_COMMENT_FIELD_IDX] = dialog_window.commentText.text()
 
-                    if new_event[cfg.EVENT_BEHAVIOR_FIELD_IDX] not in behavior_codes:
-                        behavior_codes.append(new_event[cfg.EVENT_BEHAVIOR_FIELD_IDX])
+                        if new_event[cfg.EVENT_BEHAVIOR_FIELD_IDX] not in behavior_codes:
+                            behavior_codes.append(new_event[cfg.EVENT_BEHAVIOR_FIELD_IDX])
 
-                    if new_event[cfg.EVENT_MODIFIER_FIELD_IDX] not in modifiers_mem:
-                        modifiers_mem.append(new_event[cfg.EVENT_MODIFIER_FIELD_IDX])
+                        if new_event[cfg.EVENT_MODIFIER_FIELD_IDX] not in modifiers_mem:
+                            modifiers_mem.append(new_event[cfg.EVENT_MODIFIER_FIELD_IDX])
 
-                    self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][idx] = list(new_event)
-                    mem_event_idx.append(idx)
-                    self.project_changed()
+                        store.replace(idx, new_event)
+                        mem_event_idx.append(idx)
+                        self.project_changed()
 
-            # check if behavior is unique for editing modifiers
-            if len(behavior_codes) == 1:
-                # get behavior index
-                for idx in self.pj[cfg.ETHOGRAM]:
-                    if self.pj[cfg.ETHOGRAM][idx][cfg.BEHAVIOR_CODE] == behavior_codes[0]:
-                        break
-                else:
-                    return
+                # check if behavior is unique for editing modifiers
+                if len(behavior_codes) == 1:
+                    # get behavior index
+                    for idx in self.pj[cfg.ETHOGRAM]:
+                        if self.pj[cfg.ETHOGRAM][idx][cfg.BEHAVIOR_CODE] == behavior_codes[0]:
+                            break
+                    else:
+                        return
 
-                event = self.full_event(idx)
+                    event = self.full_event(idx)
+                    current_modifier = modifiers_mem[0] if len(modifiers_mem) == 1 else ""
 
-                if len(modifiers_mem) == 1:
-                    current_modifier = modifiers_mem[0]
-                else:
-                    current_modifier = ""
-
-                modifier_str = ""
-                if event["modifiers"]:
-                    modifiers_selector = select_modifiers.ModifiersList(behavior_codes[0], eval(str(event["modifiers"])), current_modifier)
-
-                    r = modifiers_selector.exec_()
-                    if r:
-                        selected_modifiers = modifiers_selector.get_modifiers()
-
-                        modifier_str = ""
-                        for idx1 in util.sorted_keys(selected_modifiers):
-                            if modifier_str:
-                                modifier_str += "|"
-                            if selected_modifiers[idx1]["type"] in (cfg.SINGLE_SELECTION, cfg.MULTI_SELECTION):
-                                modifier_str += ",".join(selected_modifiers[idx1].get("selected", ""))
-                            if selected_modifiers[idx1]["type"] in (cfg.NUMERIC_MODIFIER, cfg.EXTERNAL_DATA_MODIFIER):
-                                modifier_str += selected_modifiers[idx1].get("selected", "NA")
-
-                else:  # delete current modifier(s)
                     modifier_str = ""
+                    if event["modifiers"]:
+                        modifiers_selector = select_modifiers.ModifiersList(
+                            behavior_codes[0], eval(str(event["modifiers"])), current_modifier
+                        )
+                        if modifiers_selector.exec_():
+                            selected_modifiers = modifiers_selector.get_modifiers()
+                            for idx1 in util.sorted_keys(selected_modifiers):
+                                if modifier_str:
+                                    modifier_str += "|"
+                                if selected_modifiers[idx1]["type"] in (cfg.SINGLE_SELECTION, cfg.MULTI_SELECTION):
+                                    modifier_str += ",".join(selected_modifiers[idx1].get("selected", ""))
+                                if selected_modifiers[idx1]["type"] in (cfg.NUMERIC_MODIFIER, cfg.EXTERNAL_DATA_MODIFIER):
+                                    modifier_str += selected_modifiers[idx1].get("selected", "NA")
 
-                # set new modifier
-                for idx, event in enumerate(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]):
-                    if idx in mem_event_idx:
-                        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][idx][cfg.EVENT_MODIFIER_FIELD_IDX] = modifier_str
+                    # set new modifier
+                    for idx in mem_event_idx:
+                        updated = list(store.events[idx])
+                        updated[cfg.EVENT_MODIFIER_FIELD_IDX] = modifier_str
+                        store.replace(idx, updated)
 
             self.load_tw_events(self.observationId)
-
             self.update_realtime_plot(force_plot=True)
 
 
@@ -725,23 +722,13 @@ def edit_event(self):
         f"original modifiers: {self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][pj_event_idx][cfg.EVENT_MODIFIER_FIELD_IDX]}"
     )
 
-    # # frame index
-    # frame_idx = read_event_field(
-    #     self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][pj_event_idx],
-    #     self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE],
-    #     cfg.FRAME_INDEX,
-    # )
-    # edit_window.sb_frame_idx.setValue(0 if frame_idx in (cfg.NA, None) else frame_idx)
-    # if frame_idx in (cfg.NA, None):
-    #     edit_window.cb_set_frame_idx_na.setChecked(True)
-
     # comment
     edit_window.leComment.setPlainText(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][pj_event_idx][cfg.EVENT_COMMENT_FIELD_IDX])
 
     flag_ok = False  # for looping until event is OK or Cancel pressed
     while True:
         if edit_window.exec():  # button OK
-            self.project_changed()
+            event_undo.mark_undoable_change(self)
 
             new_time = edit_window.time_widget.get_time()
 
@@ -784,9 +771,14 @@ def edit_event(self):
 
                         r = write_event.write_event(self, event, new_time)
 
-                        # scroll tv events
-                        index = self.tv_events.model().index(pj_event_idx, 0)
-                        self.tv_events.scrollTo(index, QAbstractItemView.ScrollHint.EnsureVisible)
+                        # scroll tv events to updated row index
+                        target_idx = event["row"]
+                        tv_row = self.map_event_idx_to_tv_row(target_idx) if hasattr(self, "map_event_idx_to_tv_row") else target_idx
+                        if tv_row >= 0 and self.tv_events.model() is not None:
+                            index = self.tv_events.model().index(tv_row, 0)
+                            self.tv_events.scrollTo(index, QAbstractItemView.ScrollHint.EnsureVisible)
+                            if target_idx != pj_event_idx:
+                                self.tv_events.selectRow(tv_row)
 
                         if r == 1:  # same event already present
                             continue
@@ -881,36 +873,44 @@ def edit_time_selected_events(self):
     ):
         return
 
-    # fill the undo list
     fill_events_undo_list(self, "Undo 'Edit time'")
 
+    store = event_store.for_window(self)
+    time_col = cfg.PJ_OBS_FIELDS[self.playerType][cfg.TIME]
     mem_time = self.getLaps()
-    for tw_event_idx in tvevents_rows_to_shift:
-        pj_event_idx = self.tv_idx2events_idx[tw_event_idx]
-
-        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][pj_event_idx][cfg.PJ_OBS_FIELDS[self.playerType][cfg.TIME]] += dec(
-            f"{d:.3f}"
-        )
-        # set new frame index
-        if self.playerType == cfg.MEDIA and not self.seek_mediaplayer(
-            self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][pj_event_idx][cfg.PJ_OBS_FIELDS[self.playerType][cfg.TIME]]
-        ):
-            # determine the new frame index
+    selected_indices = sorted(self.tv_idx2events_idx[tw_event_idx] for tw_event_idx in tvevents_rows_to_shift)
+    updated_rows: list = []
+    for pj_event_idx in selected_indices:
+        updated = list(store.events[pj_event_idx])
+        updated[time_col] += dec(f"{d:.3f}")
+        if self.playerType == cfg.MEDIA and not self.seek_mediaplayer(updated[time_col]):
             time.sleep(0.1)
             frame_idx = self.get_frame_index()
-            if len(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][pj_event_idx]) == 6:
-                self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][pj_event_idx][-1] = frame_idx
-            elif len(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][pj_event_idx]) == 5:
-                self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][pj_event_idx].append(frame_idx)
-
-        self.project_changed()
+            if len(updated) == 6:
+                updated[-1] = frame_idx
+            elif len(updated) == 5:
+                updated.append(frame_idx)
+        updated_rows.append(updated)
 
     if self.playerType == cfg.MEDIA:
         self.seek_mediaplayer(mem_time)
 
-    self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS] = sorted(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS])
+    if self.playerType in (cfg.IMAGES, cfg.VIEWER_IMAGES):
+        with event_undo.capture_deltas(self, store, "'Edit time'"):
+            for pj_event_idx, updated in zip(selected_indices, updated_rows):
+                store.replace(pj_event_idx, updated)
+    elif store._index_valid and store._pos_sorted:
+        removed = store.delete_indices(selected_indices)
+        inserted = sorted((idx, store.events[idx][:]) for idx in store.insert_many(updated_rows, keep_sorted=True))
+        event_undo.push_delta(self, "'Edit time'", removed=removed, inserted=inserted)
+    else:
+        with event_undo.capture_deltas(self, store, "'Edit time'"):
+            for pj_event_idx, updated in zip(selected_indices, updated_rows):
+                store.replace(pj_event_idx, updated)
+            store.sort()
+    if updated_rows:
+        event_undo.mark_undoable_change(self)
     self.load_tw_events(self.observationId)
-
     self.update_realtime_plot(force_plot=True)
 
 
@@ -972,6 +972,12 @@ def paste_clipboard_to_events(self):
 
         return
 
+    store = event_store.for_window(self)
+    def _row_key(r: list) -> tuple:
+        return tuple(event_store._NAN_SENTINEL if event_store._is_nan(x) else x for x in r)
+
+    existing_keys = {_row_key(r) for r in store.events}
+    rows_to_add: list = []
     for event in content:
         # convert time in decimal
         event[cfg.EVENT_TIME_FIELD_IDX] = dec(event[cfg.EVENT_TIME_FIELD_IDX])
@@ -982,15 +988,20 @@ def paste_clipboard_to_events(self):
                 except ValueError:
                     pass
 
-        # skip if event already present
-        if event in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]:
+        # skip if event already present (NaN-safe for untimed IMAGES rows)
+        key = _row_key(event)
+        if key in existing_keys:
             continue
+        existing_keys.add(key)
 
-        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS].append(event)
+        rows_to_add.append(event)
 
+    if not rows_to_add:
+        return
+
+    with event_undo.capture_deltas(self, store, "'Paste events'"):
+        store.insert_many(rows_to_add, keep_sorted=True)
         self.project_changed()
-
-    self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS] = sorted(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS])
     self.load_tw_events(self.observationId)
 
     self.update_realtime_plot(force_plot=True)
@@ -1017,15 +1028,20 @@ def add_frame_indexes(self):
     if self.playerType != cfg.MEDIA:
         return
 
+    store = event_store.for_window(self)
+    frame_col = cfg.PJ_OBS_FIELDS[cfg.MEDIA][cfg.FRAME_INDEX]
     mem_time = self.getLaps()
-    for idx, event in enumerate(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]):
-        if event[0] == "NA":
-            continue
-        if not self.seek_mediaplayer(event[0]):
-            time.sleep(0.1)
-            self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][idx][cfg.PJ_OBS_FIELDS[cfg.MEDIA][cfg.FRAME_INDEX]] = (
-                self.get_frame_index()
-            )
+    with event_undo.capture_deltas(self, store, "'Add frame indexes'"):
+        for idx, event in enumerate(list(store.events)):
+            if event[0] == "NA":
+                continue
+            if not self.seek_mediaplayer(event[0]):
+                time.sleep(0.1)
+                updated = list(event)
+                if len(updated) <= frame_col:
+                    updated.extend([cfg.NA] * (frame_col - len(updated) + 1))
+                updated[frame_col] = self.get_frame_index()
+                store.replace(idx, updated)
 
     self.seek_mediaplayer(mem_time)
 

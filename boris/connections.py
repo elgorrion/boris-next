@@ -102,6 +102,9 @@ def connections(self):
     self.actionEdit_event.triggered.connect(lambda: _call("event_operations", "edit_event", self))
     self.actionUndo.setEnabled(False)
     self.actionUndo.triggered.connect(lambda: _call("event_operations", "undo_event_operation", self))
+    if hasattr(self, "actionRedo"):
+        self.actionRedo.setEnabled(False)
+        self.actionRedo.triggered.connect(lambda: _call("event_operations", "redo_event_operation", self))
     self.actionFilter_events.triggered.connect(lambda: _call("event_operations", "filter_events", self))
     self.actionShow_all_events.triggered.connect(lambda: _call("event_operations", "show_all_events", self))
 

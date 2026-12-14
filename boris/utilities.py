@@ -44,6 +44,7 @@ from PySide6.QtCore import qVersion
 from PySide6.QtGui import QImage, QPixmap
 
 from . import config as cfg
+from . import event_store as event_store_mod
 from . import media_backend, version
 
 logger = logging.getLogger(__name__)
@@ -637,56 +638,26 @@ def get_current_states_modifiers_by_subject(
         dict: current states by subject. dict of list
     """
     current_states: dict = {}
-    if time_.is_nan():
+    if (isinstance(time_, dec) and time_.is_nan()) or (isinstance(time_, float) and math.isnan(time_)):
         for idx in subjects:
             current_states[idx] = []
         return current_states
 
-    # check if time contains NA
-    # if [x for x in events if x[cfg.EVENT_TIME_FIELD_IDX].is_nan()]:
-    if any(isinstance(x[cfg.EVENT_TIME_FIELD_IDX], float) and math.isnan(x[cfg.EVENT_TIME_FIELD_IDX]) for x in events):
-        check_index = cfg.PJ_OBS_FIELDS[cfg.IMAGES][cfg.IMAGE_INDEX]
-    else:
-        check_index = cfg.EVENT_TIME_FIELD_IDX
+    store = event_store_mod.lookup_store(events)
+    if store is not None:
+        return store.active_states_at(time_, state_codes=state_behaviors_codes, subjects=subjects, include_modifiers=include_modifiers)
 
-    if include_modifiers:
-        for idx in subjects:
-            current_states[subjects[idx]["name"]] = {}
-        for x in events:
-            if x[check_index] > time_:
-                break
-            if x[cfg.EVENT_BEHAVIOR_FIELD_IDX] in state_behaviors_codes:
-                if (x[cfg.EVENT_BEHAVIOR_FIELD_IDX], x[cfg.EVENT_MODIFIER_FIELD_IDX]) not in current_states[x[cfg.EVENT_SUBJECT_FIELD_IDX]]:
-                    current_states[x[cfg.EVENT_SUBJECT_FIELD_IDX]][(x[cfg.EVENT_BEHAVIOR_FIELD_IDX], x[cfg.EVENT_MODIFIER_FIELD_IDX])] = (
-                        False
-                    )
-
-                current_states[x[cfg.EVENT_SUBJECT_FIELD_IDX]][
-                    (x[cfg.EVENT_BEHAVIOR_FIELD_IDX], x[cfg.EVENT_MODIFIER_FIELD_IDX])
-                ] = not current_states[x[cfg.EVENT_SUBJECT_FIELD_IDX]][(x[cfg.EVENT_BEHAVIOR_FIELD_IDX], x[cfg.EVENT_MODIFIER_FIELD_IDX])]
-
-        r: dict = {}
-        for idx in subjects:
-            r[idx] = [f"{bm[0]} ({bm[1]})" for bm in current_states[subjects[idx]["name"]] if current_states[subjects[idx]["name"]][bm]]
-
-    else:
-        for idx in subjects:
-            current_states[subjects[idx]["name"]] = {}
-            for b in state_behaviors_codes:
-                current_states[subjects[idx]["name"]][b] = False
-        for x in events:
-            if x[check_index] > time_:
-                break
-            if x[cfg.EVENT_BEHAVIOR_FIELD_IDX] in state_behaviors_codes:
-                current_states[x[cfg.EVENT_SUBJECT_FIELD_IDX]][x[cfg.EVENT_BEHAVIOR_FIELD_IDX]] = not current_states[
-                    x[cfg.EVENT_SUBJECT_FIELD_IDX]
-                ][x[cfg.EVENT_BEHAVIOR_FIELD_IDX]]
-
-        r: dict = {}
-        for idx in subjects:
-            r[idx] = [b for b in state_behaviors_codes if current_states[subjects[idx]["name"]][b]]
-
-    return r
+    img_col = cfg.PJ_OBS_FIELDS[cfg.IMAGES][cfg.IMAGE_INDEX]
+    path_col = cfg.PJ_OBS_FIELDS[cfg.IMAGES][cfg.IMAGE_PATH]
+    is_images = any(
+        len(x) > path_col
+        and event_store_mod._is_nan(x[cfg.EVENT_TIME_FIELD_IDX])
+        and isinstance(x[img_col], int)
+        and not isinstance(x[img_col], bool)
+        and isinstance(x[path_col], str)
+        for x in events
+    )
+    return event_store_mod._legacy_active_states(state_behaviors_codes, events, subjects, time_, include_modifiers, is_images)
 
 
 def get_current_states_modifiers_by_subject_2(state_behaviors_codes: list, events: list, subjects: dict, time: dec) -> dict:

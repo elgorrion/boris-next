@@ -166,6 +166,15 @@ def _create_and_register_player(self, player_idx: int):
     return dw
 
 
+def _schedule_fit_floating_docks(win) -> None:
+    """Queue fit_floating_dock_widgets bound to win's lifetime, with 2-arg mock fallback."""
+    cb = getattr(win, "_fit_floating_docks_safe", None) or (lambda: gui_utilities.fit_floating_dock_widgets(win))
+    try:
+        QTimer.singleShot(0, win, cb)
+    except TypeError:
+        QTimer.singleShot(0, cb)
+
+
 def _cleanup_media_docks(self) -> None:
     """Shut down and detach all created media player docks."""
     _disconnect_media_signals(self)
@@ -1964,7 +1973,7 @@ def initialize_new_media_observation(self) -> bool:
             player.setVisible(True)
 
     # bring back on screen the floating players restored out of reach (e.g. monitor disconnected)
-    QTimer.singleShot(0, self, lambda: gui_utilities.fit_floating_dock_widgets(self))
+    _schedule_fit_floating_docks(self)
 
     self.load_tw_events(self.observationId)
 
@@ -2161,7 +2170,7 @@ def initialize_new_images_observation(self):
             self.restoreState(self.saved_state)
 
     # bring back on screen the floating players restored out of reach (e.g. monitor disconnected)
-    QTimer.singleShot(0, self, lambda: gui_utilities.fit_floating_dock_widgets(self))
+    _schedule_fit_floating_docks(self)
 
     self.extract_frame(self.dw_player[i])
     self.w_obs_info.setVisible(True)

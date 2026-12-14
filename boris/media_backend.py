@@ -1,0 +1,138 @@
+"""
+BORIS — Lazy libmpv backend probing, recovery, and IPC mode selection.
+Copyright 2012-2026 Olivier Friard (GPL-3.0-or-later)
+"""
+
+from __future__ import annotations
+
+import importlib
+import logging
+import shutil
+import subprocess
+import sys
+import urllib.request
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+_MPV_DLL_URL = "https://github.com/boris-behav-obs/boris-behav-obs.github.io/releases/download/files/libmpv-2.dll"
+_LINUX_MISSING_MPV_TEXT = (
+    "The MPV library was not found!\nInstall it\n\n"
+    "With Debian/Ubuntu/Mint:\nsudo apt install libmpv2\n\n"
+    "With Fedora:\nsudo dnf install mpv-libs\n\n"
+    "With OpenSUSE:\nsudo zypper install mpv\n\n"
+    "Arch Linux / Manjaro:\nsudo pacman -S mpv\n\n"
+)
+
+_UNSET = object()
+_cached_mpv: Any = _UNSET
+
+
+def reset_cache() -> None:
+    """Clear the cached libmpv probe result."""
+    global _cached_mpv
+    _cached_mpv = _UNSET
+
+
+def is_ipc_requested(argv: Sequence[str] | None = None) -> bool:
+    """Return True if the user requested MPV IPC mode via -i/--ipc."""
+    args = sys.argv[1:] if argv is None else argv
+    return ("-i" in args) or ("--ipc" in args)
+
+
+def _import_mpv2() -> Any:
+    return importlib.import_module(".mpv2", __package__)
+
+
+def _recover_windows_mpv() -> Any:
+    import ctypes
+
+    logger.info("The MPV library was not found!\nIt will be downloaded from the BORIS GitHub repository")
+    msg_box_timeout = ctypes.windll.user32.MessageBoxTimeoutW
+    msg_box_timeout.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
+    msg_box_timeout(
+        None,
+        "The MPV library was not found.\nIt will be downloaded from the BORIS GitHub repository.",
+        "MPV library",
+        0,
+        0,
+        10000,
+    )
+
+    external_files_dir = Path(__file__).parent / "misc"
+    external_files_dir.mkdir(parents=True, exist_ok=True)
+    local_filename = external_files_dir / "libmpv-2.dll"
+    logger.info("Downloading libmpv-2.dll into %s...", external_files_dir)
+    try:
+        urllib.request.urlretrieve(_MPV_DLL_URL, local_filename)
+        logger.info("File downloaded as %s", local_filename)
+    except Exception:  # noqa: BLE001
+        logger.critical("The MPV library can not be downloaded! Check your connection.")
+        ctypes.windll.user32.MessageBoxW(0, "The MPV library can not be downloaded!\nCheck your connection.", "BORIS", 0)
+        sys.exit(5)
+
+    sys.modules.pop(f"{__package__}.mpv2", None)
+    try:
+        return _import_mpv2()
+    except Exception:  # noqa: BLE001
+        logger.critical("MPV library not found after downloading")
+        sys.exit(5)
+
+
+def _notify_linux_missing_mpv() -> None:
+    dialogs = (
+        ("zenity", ["zenity", "--error", f"--text={_LINUX_MISSING_MPV_TEXT}"]),
+        ("kdialog", ["kdialog", "--msgbox", _LINUX_MISSING_MPV_TEXT]),
+        ("gxmessage", ["gxmessage", _LINUX_MISSING_MPV_TEXT]),
+        ("xmessage", ["xmessage", _LINUX_MISSING_MPV_TEXT]),
+    )
+    for binary, cmd in dialogs:
+        if shutil.which(binary) is not None:
+            subprocess.run(cmd, check=False)
+            break
+    sys.exit(5)
+
+
+def probe_mpv(allow_interactive_recovery: bool = False) -> Any:
+    """Lazily import boris.mpv2 and cache the result without import-time side effects."""
+    global _cached_mpv
+    if _cached_mpv is not _UNSET and (_cached_mpv is not None or not allow_interactive_recovery):
+        return _cached_mpv
+
+    try:
+        _cached_mpv = _import_mpv2()
+        return _cached_mpv
+    except Exception:  # noqa: BLE001
+        _cached_mpv = None
+
+    if sys.platform.startswith("darwin"):
+        logger.warning("MPV library not found. BORIS will use the mpv IPC mode")
+        return None
+
+    logger.warning("MPV library not found")
+    if not allow_interactive_recovery:
+        return None
+
+    if sys.platform.startswith("win"):
+        _cached_mpv = _recover_windows_mpv()
+        return _cached_mpv
+    if sys.platform.startswith("linux"):
+        _notify_linux_missing_mpv()
+    sys.exit(5)
+
+
+def load_mpv(allow_interactive_recovery: bool = True) -> Any:
+    """Return the loaded boris.mpv2 module or raise RuntimeError if unavailable."""
+    mpv_mod = probe_mpv(allow_interactive_recovery=allow_interactive_recovery)
+    if mpv_mod is None:
+        raise RuntimeError("MPV library not found")
+    return mpv_mod
+
+
+def mpv_ipc_mode_required(argv: Sequence[str] | None = None) -> bool:
+    """Return True if MPV IPC mode is requested (-i/--ipc) or required on macOS without libmpv."""
+    if is_ipc_requested(argv):
+        return True
+    return sys.platform.startswith("darwin") and probe_mpv(allow_interactive_recovery=False) is None

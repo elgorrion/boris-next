@@ -29,12 +29,10 @@ import math
 import os
 import platform
 import re
-import shutil
 import socket
 import subprocess
 import sys
 import urllib.parse
-import urllib.request
 import wave
 from decimal import ROUND_DOWN, getcontext
 from decimal import Decimal as dec
@@ -51,98 +49,17 @@ from PySide6.QtCore import qVersion
 from PySide6.QtGui import QImage, QPixmap
 
 from . import config as cfg
-from . import version
+from . import media_backend, version
 
 logger = logging.getLogger(__name__)
 
-if (sys.platform.startswith("win") or sys.platform.startswith("linux")) and ("-i" not in sys.argv) and ("--ipc" not in sys.argv):
-    try:
-        from . import mpv2 as mpv
-    except Exception:  # noqa: BLE001
-        logger.warning("MPV library not found")
 
-        if sys.platform.startswith("win"):
-            import ctypes
-
-            logger.info("The MPV library was not found!\nIt will be downloaded from the BORIS GitHub repository")
-            # ctypes.windll.user32.MessageBoxW(0, "The MPV library was not found!\nIt will be downloaded.", "BORIS", 0)
-
-            # test if following function works on windows
-            MessageBoxTimeoutW = ctypes.windll.user32.MessageBoxTimeoutW
-            MessageBoxTimeoutW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
-            ctypes.windll.user32.MessageBoxTimeoutW(
-                None, "The MPV library was not found.\nIt will be downloaded from the BORIS GitHub repository.", "MPV library", 0, 0, 10000
-            )  # time out
-
-            # download libmpv2.dll from https://github.com/boris-behav-obs/boris-behav-obs.github.io/releases/download/files/
-
-            url: str = "https://github.com/boris-behav-obs/boris-behav-obs.github.io/releases/download/files/"
-
-            external_files_dir = ""
-            # search where to download libmpv-2.dll
-
-            external_files_dir = Path(__file__).parent / "misc"
-            if not external_files_dir.is_dir():
-                logger.info(f"Creating {external_files_dir} directory")
-                external_files_dir.mkdir(parents=True, exist_ok=True)
-
-            logger.info(f"MPV library directory: {external_files_dir}")
-
-            local_filename = external_files_dir / "libmpv-2.dll"
-            logger.info("Downloading libmpv-2.dll...")
-            try:
-                urllib.request.urlretrieve(url + "libmpv-2.dll", local_filename)
-                logger.info(f"File downloaded as {local_filename}")
-            except Exception:  # noqa: BLE001
-                logger.critical("The MPV library can not be downloaded! Check your connection.")
-                ctypes.windll.user32.MessageBoxW(0, "The MPV library can not be downloaded!\nCheck your connection.", "BORIS", 0)
-                sys.exit(5)
-            # reload package
-            try:
-                from . import mpv2 as mpv
-            except Exception:  # noqa: BLE001
-                logger.critical("MPV library not found after dowloading")
-                sys.exit(5)
-
-        elif sys.platform.startswith("linux"):
-            text = (
-                "The MPV library was not found!\nInstall it\n\n"
-                "With Debian/Ubuntu/Mint:\nsudo apt install libmpv2\n\n"
-                "With Fedora:\nsudo dnf install mpv-libs\n\n"
-                "With OpenSUSE:\nsudo zypper install mpv\n\n"
-                "Arch Linux / Manjaro:\nsudo pacman -S mpv\n\n"
-            )
-            if shutil.which("zenity") is not None:
-                subprocess.run(["zenity", "--error", f"--text={text}"])
-            elif shutil.which("kdialog"):
-                subprocess.run(["kdialog", "--msgbox", text])
-            elif shutil.which("gxmessage"):
-                subprocess.run(["gxmessage", text])
-            elif shutil.which("xmessage"):
-                subprocess.run(["xmessage", text])
-
-            sys.exit(5)
-        else:
-            sys.exit(5)
-
-if sys.platform.startswith("darwin") and ("-i" not in sys.argv) and ("--ipc" not in sys.argv):
-    # macOS: libmpv is used for displaying the video in the BORIS window.
-    # If libmpv is not available BORIS uses the mpv IPC mode (video in mpv windows)
-    try:
-        from . import mpv2 as mpv
-    except Exception:  # noqa: BLE001
-        mpv = None
-        logger.warning("MPV library not found. BORIS will use the mpv IPC mode")
-
-
-def mpv_ipc_mode_required() -> bool:
+def mpv_ipc_mode_required(argv=None) -> bool:
     """
     returns True if mpv must be used in IPC mode: requested by the user (-i/--ipc)
     or libmpv not available on macOS
     """
-    if ("-i" in sys.argv) or ("--ipc" in sys.argv):
-        return True
-    return sys.platform.startswith("darwin") and mpv is None
+    return media_backend.mpv_ipc_mode_required(argv)
 
 
 def is_subdir(a: Path, b: Path) -> bool:
@@ -257,17 +174,21 @@ def extract_date_time_from_file_name(file_path: str) -> int | None:
     return None
 
 
-def mpv_lib_version() -> tuple[str, str, str]:
+def mpv_lib_version(argv=None) -> tuple[str, str, str]:
     """
     Version of MPV library
 
     Returns:
-        str: MPV library version
+        tuple[str, str, str]: MPV library version, library path, API version
     """
-    if mpv_ipc_mode_required():
+    if mpv_ipc_mode_required(argv):
         return "MPV IPC mode", "", ""
 
-    mpv_lib_file = None
+    mpv = media_backend.probe_mpv(allow_interactive_recovery=False)
+    if mpv is None:
+        return "Not found", "", ""
+
+    mpv_lib_file = ""
     if sys.platform.startswith("linux") or sys.platform.startswith("darwin"):
         mpv_lib_file = mpv.sofile
     if sys.platform.startswith("win"):
@@ -276,10 +197,15 @@ def mpv_lib_version() -> tuple[str, str, str]:
     return (".".join([str(x) for x in mpv._mpv_client_api_version()]), mpv_lib_file, mpv.MPV_VERSION)
 
 
-def python_mpv_script_version() -> str:
+def python_mpv_script_version(argv=None) -> str:
     """
     version of python-mpv script
     """
+    if mpv_ipc_mode_required(argv):
+        return "Not found"
+    mpv = media_backend.probe_mpv(allow_interactive_recovery=False)
+    if mpv is None:
+        return "Not found"
     try:
         return mpv.__version__
     except Exception:  # noqa: BLE001
@@ -1378,12 +1304,12 @@ def smart_size_format(n: float | int | str | None) -> str:
     return f"{n / 1_000_000_000:,.1f} Gb"
 
 
-def get_systeminfo() -> str:
+def get_systeminfo(argv=None) -> str:
     """
     returns info about the system
     """
 
-    mpv_lib_version_, mpv_lib_file_path, mpv_api_version = mpv_lib_version()
+    mpv_lib_version_, mpv_lib_file_path, mpv_api_version = mpv_lib_version(argv)
 
     system_info = (
         f"BORIS version: {version.__version__}\n"

@@ -2,6 +2,7 @@
 
 import ctypes
 import importlib.util
+import sys
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,20 +10,28 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from boris import mpv2, player_dock_widget
+import boris
+from boris import player_dock_widget
 
 
 @pytest.fixture
 def renderer(monkeypatch):
-    """Load the renderer with a stand-in for the macOS OpenGL framework.
+    """Load the renderer with stand-ins for libmpv and the macOS OpenGL framework.
 
     Function written by Codex - ChatGPT 6.
     """
     path = Path(__file__).resolve().parents[1] / "boris" / "video_render_widget.py"
     spec = importlib.util.spec_from_file_location("boris._test_video_render_widget", path)
     module = importlib.util.module_from_spec(spec)
+    fake_mpv = SimpleNamespace(
+        MPV=object,
+        MpvGlGetProcAddressFn=lambda fn: fn,
+        strict_decoder=object(),
+    )
     with monkeypatch.context() as patch:
         patch.setattr(ctypes, "CDLL", Mock())
+        patch.setitem(sys.modules, "boris.mpv2", fake_mpv)
+        patch.setattr(boris, "mpv2", fake_mpv, raising=False)
         spec.loader.exec_module(module)
     return module
 
@@ -79,5 +88,5 @@ def test_screenshot_waits_for_render_work_instead_of_blocking_the_gui(renderer):
     result = renderer.EmbeddedMPV.command(player, "screenshot-to-file", "frame.png")
 
     assert result == "screenshot"
-    player.command_async.assert_called_once_with("screenshot-to-file", "frame.png", decoder=mpv2.strict_decoder)
+    player.command_async.assert_called_once_with("screenshot-to-file", "frame.png", decoder=renderer.mpv.strict_decoder)
     video.process_render_work_until_done.assert_called_once_with(future)

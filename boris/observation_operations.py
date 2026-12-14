@@ -1826,81 +1826,47 @@ def initialize_new_media_observation(self) -> bool:
     video_operations.display_play_rate(self)
     video_operations.display_zoom_level(self)
 
-    for media, display_type in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO].get(cfg.PLAYER_PLOT_DISPLAY, {}).items():
-        if cfg.SPECTROGRAM_PLOT in display_type or cfg.WAVEFORM_PLOT in display_type:
-            wav_file_path = self.generate_wav_file_from_media_file(media)
-
-            media_full_path = project_functions.full_path(
-                media,
-                self.projectFileName,
-            )
-
+    plot_display = self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO].get(cfg.PLAYER_PLOT_DISPLAY, {})
+    if plot_display:
+        active_media = {self.current_media_path(int(p) - 1)[1] for p, ml in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE].items() if ml}
+        cache_dir = self._audio_cache_dir() if hasattr(self, "_audio_cache_dir") else None
+    for media, display_type in plot_display.items():
+        if cfg.SPECTROGRAM_PLOT not in display_type and cfg.WAVEFORM_PLOT not in display_type:
+            continue
+        media_full_path = project_functions.full_path(media, self.projectFileName)
+        if not Path(media_full_path).is_file():
+            QMessageBox.warning(self, cfg.programName, f"<b>{media_full_path}</b> file not found")
+            continue
+        is_active = (not active_media) or (media_full_path in active_media)
         if cfg.SPECTROGRAM_PLOT in display_type:
-            from matplotlib import pyplot
-
             from . import plot_spectrogram_rt
 
-            self.spectro[media_full_path] = plot_spectrogram_rt.Plot_spectrogram_RT()
-            self.spectro[media_full_path].setWindowFlags(Qt.WindowType.WindowStaysOnTopHint)
-            self.spectro[media_full_path].setWindowFlags(
-                self.spectro[media_full_path].windowFlags() & ~Qt.WindowType.WindowMinimizeButtonHint
-            )
-            self.spectro[media_full_path].interval = self.config_param["spectrogram_time_interval"]
-            self.spectro[media_full_path].cursor_color = cfg.REALTIME_PLOT_CURSOR_COLOR
-            self.spectro[media_full_path].config_param = self.config_param
-
-            # color palette
-            try:
-                self.spectro[media_full_path].spectro_color_map = pyplot.get_cmap(self.config_param["spectrogram_color_map"])
-            except ValueError:
-                self.spectro[media_full_path].spectro_color_map = pyplot.get_cmap("viridis")
-
-            r = self.spectro[media_full_path].load_wav(wav_file_path)
-            if "error" in r:
-                logger.warning(f"spectro_load_wav error: {r['error']}")
-                QMessageBox.warning(
-                    self,
-                    cfg.programName,
-                    f"Error in spectrogram generation: {r['error']}",
-                    QMessageBox.StandardButton.Ok,
-                    QMessageBox.StandardButton.NoButton,
-                )
-                del self.spectro[media_full_path]
+            sp = plot_spectrogram_rt.Plot_spectrogram_RT()
+            sp.setWindowFlags((sp.windowFlags() | Qt.WindowType.WindowStaysOnTopHint) & ~Qt.WindowType.WindowMinimizeButtonHint)
+            sp.interval, sp.cursor_color, sp.config_param = self.config_param["spectrogram_time_interval"], cfg.REALTIME_PLOT_CURSOR_COLOR, self.config_param
+            sp.set_colormap(self.config_param.get("spectrogram_color_map", cfg.SPECTROGRAM_DEFAULT_COLOR_MAP))
+            if is_active and "error" in (r := sp.load_media(media_full_path, self.ffmpeg_bin)):
+                logger.warning(f"spectro load_media error: {r['error']}")
+                QMessageBox.warning(self, cfg.programName, f"Error in spectrogram generation: {r['error']}", QMessageBox.StandardButton.Ok, QMessageBox.StandardButton.NoButton)
                 return
-
+            self.spectro[media_full_path] = sp
             self.pj[cfg.OBSERVATIONS][self.observationId][cfg.VISUALIZE_SPECTROGRAM] = True
-            self.spectro[media_full_path].sendEvent.connect(self.signal_from_widget)
-            self.spectro[media_full_path].sb_freq_min.setValue(0)
-            self.spectro[media_full_path].sb_freq_max.setValue(int(self.spectro[media_full_path].frame_rate / 2))
-
+            sp.sendEvent.connect(self.signal_from_widget)
             self.actionShow_spectrogram.setChecked(True)
-
         if cfg.WAVEFORM_PLOT in display_type:
             from . import plot_waveform_rt
 
-            self.waveform[media_full_path] = plot_waveform_rt.Plot_waveform_RT()
-            self.waveform[media_full_path].setWindowFlags(Qt.WindowType.WindowStaysOnTopHint)
-            self.waveform[media_full_path].setWindowFlags(
-                self.waveform[media_full_path].windowFlags() & ~Qt.WindowType.WindowMinimizeButtonHint
-            )
-            self.waveform[media_full_path].interval = self.config_param["spectrogram_time_interval"]
-            self.waveform[media_full_path].cursor_color = cfg.REALTIME_PLOT_CURSOR_COLOR
-
-            r = self.waveform[media_full_path].load_wav(wav_file_path)
-            if "error" in r:
-                logger.warning(f"waveform: load wav error: {r['error']}")
-                QMessageBox.warning(
-                    self,
-                    cfg.programName,
-                    f"Error in waveform generation: {r['error']}",
-                    QMessageBox.StandardButton.Ok,
-                    QMessageBox.StandardButton.NoButton,
-                )
-                del self.waveform[media_full_path]
+            wf = plot_waveform_rt.Plot_waveform_RT()
+            wf.setWindowFlags((wf.windowFlags() | Qt.WindowType.WindowStaysOnTopHint) & ~Qt.WindowType.WindowMinimizeButtonHint)
+            wf.interval, wf.cursor_color = self.config_param["spectrogram_time_interval"], cfg.REALTIME_PLOT_CURSOR_COLOR
+            wf.peaks_ready.connect(lambda pyr, mp=media_full_path: self._on_waveform_peaks_ready(mp, pyr))
+            if is_active and "error" in (r := wf.load_media(media_full_path, self.ffmpeg_bin, cache_dir=cache_dir)):
+                logger.warning(f"waveform load_media error: {r['error']}")
+                QMessageBox.warning(self, cfg.programName, f"Error in waveform generation: {r['error']}", QMessageBox.StandardButton.Ok, QMessageBox.StandardButton.NoButton)
                 return
-
+            self.waveform[media_full_path] = wf
             self.pj[cfg.OBSERVATIONS][self.observationId][cfg.VISUALIZE_WAVEFORM] = True
-            self.waveform[media_full_path].sendEvent.connect(self.signal_from_widget)
+            wf.sendEvent.connect(self.signal_from_widget)
             self.actionShow_the_sound_waveform.setChecked(True)
 
     self.show_plot_widget(cfg.SPECTROGRAM_PLOT)

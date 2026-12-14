@@ -1,4 +1,8 @@
-import wave
+"""Real-time audio waveform widget backed by progressive streaming AudioPeakLoader."""
+
+from __future__ import annotations
+
+from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
@@ -6,257 +10,126 @@ from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
+from . import audio_stream
 from . import config as cfg
 
 
 class Plot_waveform_RT(QWidget):
-    # Send keypress events to mainwindow
-    sendEvent = Signal(QEvent)
+    sendEvent, peaks_ready = Signal(QEvent), Signal(object)
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("Waveform")
-
-        self.hidden: bool = False
-
-        self.interval = 60  # visualization window (seconds)
-        self.time_mem = -1
-
-        self.cursor_color: str = cfg.REALTIME_PLOT_CURSOR_COLOR
-
-        # ---- PyQtGraph setup ----
+        self.hidden, self.interval, self.time_mem, self.cursor_color = False, 60, -1, cfg.REALTIME_PLOT_CURSOR_COLOR
         pg.setConfigOptions(antialias=False)
-
         self.plot_widget = pg.PlotWidget()
         self.plot_widget.setBackground(None)
         self.plot_widget.showGrid(x=True, y=False, alpha=0.25)
         self.plot_widget.setLabel("bottom", "Time", units="s")
-
-        # Performance-oriented options (good for ~5 FPS)
         self.plot_widget.setClipToView(True)
-        self.plot_widget.setDownsampling(mode="peak")  # let pyqtgraph handle decimation
         self.plot_widget.setAutoVisible(y=True)
-
-        # Curve item (updated with setData)
         self.curve = self.plot_widget.plot([], [], pen=pg.mkPen(width=1))
-
-        # Cursor line (absolute time)
-        self.cursor_line = pg.InfiniteLine(
-            angle=90,
-            movable=False,
-            pen=pg.mkPen(self.cursor_color, width=1),
-        )
+        self.cursor_line = pg.InfiniteLine(angle=90, movable=False, pen=pg.mkPen(self.cursor_color, width=1))
         self.plot_widget.addItem(self.cursor_line)
         self.cursor_line.hide()
-
-        layout = QVBoxLayout()
+        layout, bar, nf = QVBoxLayout(self), QHBoxLayout(), Qt.FocusPolicy.NoFocus
         layout.addWidget(self.plot_widget)
-
-        hlayout1 = QHBoxLayout()
-        hlayout1.addWidget(QLabel("Time interval"))
-        hlayout1.addWidget(
-            QPushButton(
-                "+",
-                self,
-                clicked=lambda: self.time_interval_changed(1),
-                focusPolicy=Qt.NoFocus,
-            )
-        )
-        hlayout1.addWidget(
-            QPushButton(
-                "-",
-                self,
-                clicked=lambda: self.time_interval_changed(-1),
-                focusPolicy=Qt.NoFocus,
-            )
-        )
-        hlayout1.addStretch()
-
-        layout.addLayout(hlayout1)
-        self.setLayout(layout)
-
+        bar.addWidget(QLabel("Time interval"))
+        bar.addWidget(QPushButton("+", self, clicked=lambda: self.time_interval_changed(1), focusPolicy=nf))
+        bar.addWidget(QPushButton("-", self, clicked=lambda: self.time_interval_changed(-1), focusPolicy=nf))
+        bar.addStretch()
+        layout.addLayout(bar)
         self.installEventFilter(self)
-
         self._x_axis = self.plot_widget.getAxis("bottom")
+        self.frame_rate, self.media_length, self.waveform_max = 0, 0.0, 1.0
+        self.media_path = self.wav_file_path = ""
+        self.pyramid: audio_stream.AudioPeakPyramid | None = None
+        self.loader = audio_stream.AudioPeakLoader(self)
+        self.loader.peaks_updated.connect(self._on_peaks_updated)
 
-        # Storage
-        self.sound_info = np.array([], dtype=np.int16)
-        self.frame_rate = 0
-        self.media_length = 0.0
-        self.waveform_max = 1.0
-        self.wav_file_path = ""
+    def cancel(self) -> None:
+        self.loader.cancel()
+        self.media_path = self.wav_file_path = ""
 
-    def closeEvent(self, event: QCloseEvent):
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self.cancel()
         self.hidden = True
         event.accept()
 
-    def eventFilter(self, receiver, event):
-        """
-        Forward keypress events to the main window.
-        """
+    def eventFilter(self, receiver, event) -> bool:
         if event.type() == QEvent.Type.KeyPress:
             self.sendEvent.emit(event)
             return True
         return False
 
-    def get_wav_info(self, wav_file: str):
-        """
-        Read a WAV file and return (signal, frame_rate).
-        """
-        try:
-            wav = wave.open(wav_file, "r")
-            frames = wav.readframes(-1)
-            signal = np.frombuffer(frames, dtype=np.int16)
-            frame_rate = wav.getframerate()
-            wav.close()
-            return signal, frame_rate
-        except Exception:
-            return np.array([]), 0
-
-    def load_wav(self, wav_file_path: str) -> dict:
-        """
-        Load a WAV file into memory.
-        Returns a dict with either "error" or ("media_length", "frame_rate").
-        """
-        try:
-            self.sound_info, self.frame_rate = self.get_wav_info(wav_file_path)
-            if not self.frame_rate:
-                return {"error": f"unknown format for file {wav_file_path}"}
-        except FileNotFoundError:
-            return {"error": "File not found: {}".format(wav_file_path)}
-
-        self.media_length = len(self.sound_info) / self.frame_rate
-        self.wav_file_path = wav_file_path
-        self.waveform_max = float(np.max(np.abs(self.sound_info))) if self.sound_info.size else 1.0
-
+    def load_media(self, media_path: str, ffmpeg_bin: str = "ffmpeg", *, cache_dir: str | None = None, stream_idx: int = 0) -> dict:
+        self.cancel()
+        self.pyramid = None
+        if not media_path or not Path(media_path).is_file():
+            return {"error": f"File not found: {media_path}"}
+        info = self.loader.start(media_path, ffmpeg_bin or "ffmpeg", cache_dir=cache_dir, stream_idx=stream_idx)
+        if not info.has_audio or info.sample_rate <= 0:
+            return {"error": f"unknown format for file {media_path}"}
+        self.frame_rate = info.sample_rate
+        self.media_length = self.pyramid.duration_s if (self.pyramid and self.pyramid.complete) else max(info.duration_s, self.pyramid.duration_s if self.pyramid else 0.0)
+        self.media_path = self.wav_file_path = str(media_path)
         return {"media_length": self.media_length, "frame_rate": self.frame_rate}
 
+    def load_wav(self, wav_file_path: str, ffmpeg_bin: str = "ffmpeg", cache_dir: str | None = None) -> dict:
+        return self.load_media(wav_file_path, ffmpeg_bin=ffmpeg_bin, cache_dir=cache_dir)
+
+    def _on_peaks_updated(self, pyramid: audio_stream.AudioPeakPyramid) -> None:
+        self.pyramid, self.frame_rate = pyramid, pyramid.sample_rate
+        self.media_length = pyramid.duration_s if pyramid.complete else max(self.media_length, pyramid.duration_s)
+        self.waveform_max = max(1.0, pyramid.max_abs)
+        self.peaks_ready.emit(pyramid)
+        self.plot_waveform(current_time=self.time_mem if (self.time_mem is not None and self.time_mem >= 0) else 0.0, force_plot=True)
+
     def time_interval_changed(self, action: int) -> None:
-        """
-        Increase/decrease the plotted time window by 5 seconds.
-        """
         if action == -1 and self.interval <= 5:
             return
         self.interval += 5 * action
         self.plot_waveform(current_time=self.time_mem, force_plot=True)
 
-    def _nice_step(self, raw_step: float) -> float:
-        """
-        Round a step to a 'nice' value: 1, 2, 5 * 10^k.
-        """
-        if raw_step <= 0:
-            return 0.5
-        exp = np.floor(np.log10(raw_step))
+    def _set_x_ticks_auto(self, start_time: float, end_time: float) -> None:
+        if (span := float(end_time - start_time)) <= 0:
+            return
+        axis_w, decimals = int(self._x_axis.width()) or 600, 2 if span <= 2 else (1 if span <= 20 else 0)
+        raw_step = ((6 + (1 if decimals else 0) + decimals) * 7 + 12) / max(axis_w / span, 1e-9)
+        exp = np.floor(np.log10(max(raw_step, 1e-9)))
         base = raw_step / (10**exp)
-        if base <= 1:
-            nice = 1
-        elif base <= 2:
-            nice = 2
-        elif base <= 5:
-            nice = 5
-        else:
-            nice = 10
-        return float(nice * (10**exp))
-
-    def _estimate_label_px(self, decimals: int) -> int:
-        """
-        Rough estimate of tick label width in pixels.
-        Fast heuristic to avoid calling font metrics at ~5 FPS.
-        """
-        # Conservative worst-case like '12345.67'
-        chars = 6 + (1 if decimals > 0 else 0) + decimals
-        px_per_char = 7
-        return chars * px_per_char
-
-    def _set_x_ticks_auto(self, start_time: float, end_time: float):
-        """
-        Set X ticks with an adaptive step to reduce label overlap.
-        """
-        if end_time <= start_time:
-            return
-
-        axis_width_px = int(self._x_axis.width())
-        if axis_width_px <= 0:
-            axis_width_px = 600
-
-        span = float(end_time - start_time)
-        if span <= 0:
-            return
-
-        # Choose label precision based on visible span
-        if span <= 2:
-            decimals = 2
-        elif span <= 20:
-            decimals = 1
-        else:
-            decimals = 0
-
-        label_px = self._estimate_label_px(decimals)
-        min_spacing_px = label_px + 12  # padding between labels
-
-        px_per_sec = axis_width_px / span
-        raw_step = min_spacing_px / max(px_per_sec, 1e-9)
-        step = self._nice_step(raw_step)
-
-        first = np.ceil(start_time / step) * step
-        ticks = np.arange(first, end_time + 1e-9, step)
-
+        step = float((1 if base <= 1 else (2 if base <= 2 else (5 if base <= 5 else 10))) * (10**exp))
         fmt = f"{{:.{decimals}f}}"
-        major = [(float(t), fmt.format(t)) for t in ticks]
-        self._x_axis.setTicks([major])
+        self._x_axis.setTicks([[(float(t), fmt.format(t)) for t in np.arange(np.ceil(start_time / step) * step, end_time + 1e-9, step)]])
 
     def plot_waveform(self, current_time: float | None, force_plot: bool = False, window_title: str = "") -> None:
-        """
-        Plot the waveform centered on current_time (absolute seconds).
-        No manual downsampling: pyqtgraph handles decimation/clipping.
-        Called ~5 times per second.
-        """
         if not force_plot and current_time == self.time_mem:
             return
-
         if window_title:
             self.setWindowTitle(window_title)
-
         self.time_mem = current_time
-
-        if current_time is None or self.sound_info.size == 0 or self.frame_rate <= 0:
+        if current_time is None or self.pyramid is None or self.frame_rate <= 0:
             self.curve.setData([], [])
             self.cursor_line.hide()
             return
-
         half = self.interval / 2.0
-        start_time = max(0.0, current_time - half)
-        end_time = min(self.media_length, current_time + half)
-
-        i0 = int(round(start_time * self.frame_rate))
-        i1 = int(round(end_time * self.frame_rate))
-        i0 = max(0, min(i0, len(self.sound_info)))
-        i1 = max(0, min(i1, len(self.sound_info)))
-
-        chunk = self.sound_info[i0:i1]
-        if chunk.size == 0:
+        start_time = max(0.0, float(current_time) - half)
+        max_end = self.media_length if self.media_length > start_time else start_time + self.interval
+        end_time = min(max_end, float(current_time) + half)
+        end_time = end_time if end_time > start_time else start_time + max(1.0, float(self.interval))
+        times, mins, maxs = self.pyramid.slice_window(start_time, end_time, width_px=max(200, int(self.plot_widget.width())))
+        if times.size == 0:
             self.curve.setData([], [])
             self.cursor_line.hide()
             return
-
-        # Build absolute time axis without linspace (faster, fewer temporaries)
-        n = chunk.shape[0]
-        x = (np.arange(n, dtype=np.float32) / self.frame_rate) + np.float32(start_time)
-        y = chunk.astype(np.float32, copy=False)
-
-        # Fast update
-        self.curve.setData(x, y)
-
-        # Keep view stable and predictable
+        y = np.empty(times.size * 2, dtype=np.float32)
+        y[0::2], y[1::2] = mins, maxs
+        self.curve.setData(np.repeat(times, 2), y)
         self.plot_widget.setXRange(start_time, end_time, padding=0.0)
         self.plot_widget.setYRange(-self.waveform_max, self.waveform_max, padding=0.05)
-
-        # Cursor (absolute time)
         if start_time <= current_time <= end_time:
             self.cursor_line.setValue(float(current_time))
             self.cursor_line.show()
         else:
             self.cursor_line.hide()
-
-        # Adaptive major ticks to reduce overlap
         self._set_x_ticks_auto(start_time, end_time)

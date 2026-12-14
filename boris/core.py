@@ -840,43 +840,27 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 ]
                 self.subjects_pad.compose()
 
-    def generate_wav_file_from_media_file(self, media: str) -> str | None:
-        """
-        extract wav from all media file
-        """
+    def _audio_cache_dir(self) -> str | None:
+        return self.ffmpeg_cache_dir if self.ffmpeg_cache_dir and os.path.isdir(self.ffmpeg_cache_dir) else None
 
-        logger.debug("function: create wav file from media file")
+    def _on_waveform_peaks_ready(self, media_path: str, pyramid) -> None:
+        if not hasattr(self, "plot_events") or self.plot_events is None:
+            return
+        if self.dw_player and self.current_media_path(0)[1] != media_path:
+            return
+        mins, maxs, dur = pyramid.normalized_overview()
+        self.plot_events.set_audio_peaks(mins, maxs, dur, media_path=media_path)
 
-        # check temp dir
-        tmp_dir = self.ffmpeg_cache_dir if self.ffmpeg_cache_dir and os.path.isdir(self.ffmpeg_cache_dir) else tempfile.gettempdir()
-
-        # w = dialog.Info_widget()
-        # w.lwi.setVisible(False)
-        # w.resize(350, 100)
-        # w.setWindowFlags(Qt.WindowType.WindowStaysOnTopHint)
-        # w.setWindowTitle(cfg.programName)
-        # w.label.setText("Extracting WAV from media file...")
-
-        # for media in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE][player]:
-        media_file_path = project_functions.full_path(media, self.projectFileName)
-        if Path(media_file_path).is_file():
-            # w.show()
-            # QApplication.processEvents()
-
-            wav_file_path = util.extract_wav(self.ffmpeg_bin, media_file_path, tmp_dir)
-            if not wav_file_path:
-                QMessageBox.critical(
-                    self,
-                    cfg.programName,
-                    f"Error during extracting WAV of the media file {media_file_path}",
-                )
-                return None
-            return wav_file_path
-            # w.hide()
-
+    def _sync_timeline_audio_peaks(self) -> None:
+        if not hasattr(self, "plot_events") or self.plot_events is None:
+            return
+        cur_path = self.current_media_path(0)[1] if self.dw_player else ""
+        wf = self.waveform.get(cur_path)
+        if wf is not None and getattr(wf, "pyramid", None) is not None:
+            mins, maxs, dur = wf.pyramid.normalized_overview()
+            self.plot_events.set_audio_peaks(mins, maxs, dur, media_path=cur_path)
         else:
-            QMessageBox.warning(self, cfg.programName, f"<b>{media_file_path}</b> file not found")
-            return None
+            self.plot_events.set_audio_peaks(None, None, 0.0)
 
     def show_plot_widget_action_triggered(self, plot_type: str, warning: bool = False) -> None:
         if plot_type == cfg.SPECTROGRAM_PLOT:
@@ -915,55 +899,28 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             )
             return
 
-        if plot_type == cfg.SPECTROGRAM_PLOT:
-            for player, media_list in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE].items():
-                if not media_list:
-                    continue
-                _, current_media_path_ = self.current_media_path(int(player) - 1)
-
-                for media in media_list:
-                    media_full_path = project_functions.full_path(
-                        media,
-                        self.projectFileName,
-                    )
-                    if media_full_path == current_media_path_:
-                        if media_full_path in self.spectro:
-                            if not self.spectro[media_full_path].hidden:
-                                self.spectro[media_full_path].show()
-                    else:
-                        if media_full_path in self.spectro:
-                            self.spectro[media_full_path].hide()
-
-        if plot_type == cfg.WAVEFORM_PLOT:
-            if not self.actionShow_the_sound_waveform.isChecked():  # hide
-                for media in self.waveform:
-                    self.waveform[media].hidden = True
-                return
-
-            # all waveform widgets visible
-            for media in self.waveform:
-                self.waveform[media].hidden = False
-
+        if plot_type in (cfg.SPECTROGRAM_PLOT, cfg.WAVEFORM_PLOT):
+            widgets = self.spectro if plot_type == cfg.SPECTROGRAM_PLOT else self.waveform
+            if plot_type == cfg.WAVEFORM_PLOT:
+                visible = self.actionShow_the_sound_waveform.isChecked()
+                for w in widgets.values():
+                    w.hidden = not visible
+                if not visible:
+                    return
             for player, media_list in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE].items():
                 if not media_list:
                     continue
                 _, current_media_path_ = self.current_media_path(int(player) - 1)
                 for media in media_list:
-                    media_full_path = project_functions.full_path(
-                        media,
-                        self.projectFileName,
-                    )
-                    if media_full_path == current_media_path_:
-                        if media_full_path in self.waveform:
-                            if not self.waveform[media_full_path].hidden:
-                                self.waveform[media_full_path].show()
-                    else:
-                        if media_full_path in self.waveform:
-                            self.waveform[media_full_path].hide()
+                    media_full_path = project_functions.full_path(media, self.projectFileName)
+                    if (w := widgets.get(media_full_path)) is not None:
+                        w.show() if (media_full_path == current_media_path_ and not w.hidden) else w.hide()
 
         if plot_type == cfg.EVENTS_PLOT:
             if hasattr(self, "plot_events"):
                 self._bind_timeline_widget(self.plot_events)
+                if hasattr(self, "_sync_timeline_audio_peaks"):
+                    self._sync_timeline_audio_peaks()
                 self.plot_events.show()
                 self.update_realtime_plot(force_plot=True)
             else:
@@ -992,6 +949,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                     for idx, behavior in enumerate(util.all_behaviors(self.pj[cfg.ETHOGRAM]))
                 }
                 self._bind_timeline_widget(self.plot_events)
+                if hasattr(self, "_sync_timeline_audio_peaks"):
+                    self._sync_timeline_audio_peaks()
 
                 self.plot_events.sendEvent.connect(self.signal_from_widget)
 
@@ -1060,54 +1019,35 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if self.playerType != cfg.MEDIA:
             return
 
-        # multiple waveform
         if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO].get(cfg.PLAYER_PLOT_DISPLAY, {}):
-            if not self.actionShow_the_sound_waveform.isChecked():
-                for media in self.waveform:
-                    self.waveform[media].hidden = True
-                    self.waveform[media].hide()
-            else:
-                current_media_path_list = {}
-                for player, media_list in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE].items():
-                    if not media_list:
-                        continue
-                    _, current_media_path_ = self.current_media_path(int(player) - 1)
-                    current_media_path_list[current_media_path_] = player
-                for media in self.waveform:
-                    if media in current_media_path_list:
-                        self.waveform[media].plot_waveform(
-                            self.dw_player[int(current_media_path_list[media]) - 1].player.time_pos,
-                            window_title=f"Waveform of {Path(media).name}",
-                        )
-                        if not self.waveform[media].hidden:
-                            self.waveform[media].show()
+            active = {
+                self.current_media_path(int(p) - 1)[1]: p
+                for p, ml in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE].items()
+                if ml
+            }
+            cache_dir = self._audio_cache_dir()
+            for checked, widgets, plot_fn, label, use_cache in (
+                (self.actionShow_the_sound_waveform.isChecked(), self.waveform, "plot_waveform", "Waveform", True),
+                (self.actionShow_spectrogram.isChecked(), self.spectro, "plot_spectro", "Spectrogram", False),
+            ):
+                if not checked:
+                    for w in widgets.values():
+                        w.hidden = True
+                        w.hide()
+                    continue
+                for media, w in widgets.items():
+                    if media in active:
+                        if getattr(w, "media_path", "") != media:
+                            w.load_media(media, self.ffmpeg_bin, cache_dir=cache_dir) if use_cache else w.load_media(media, self.ffmpeg_bin)
+                        getattr(w, plot_fn)(self.dw_player[int(active[media]) - 1].player.time_pos, window_title=f"{label} of {Path(media).name}")
+                        if not w.hidden:
+                            w.show()
                     else:
-                        self.waveform[media].hide()
-
-        # multiple spectrogram
-        if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO].get(cfg.PLAYER_PLOT_DISPLAY, {}):
-            if not self.actionShow_spectrogram.isChecked():
-                for media in self.spectro:
-                    self.spectro[media].hidden = True
-                    self.spectro[media].hide()
-            else:
-                current_media_path_list = {}
-                for player, media_list in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE].items():
-                    if not media_list:
-                        continue
-                    _, current_media_path_ = self.current_media_path(int(player) - 1)
-                    current_media_path_list[current_media_path_] = player
-
-                for media in self.spectro:
-                    if media in current_media_path_list:
-                        self.spectro[media].plot_spectro(
-                            self.dw_player[int(current_media_path_list[media]) - 1].player.time_pos,
-                            window_title=f"Spectrogram of {Path(media).name}",
-                        )
-                        if not self.spectro[media].hidden:
-                            self.spectro[media].show()
-                    else:
-                        self.spectro[media].hide()
+                        if hasattr(w, "cancel"):
+                            w.cancel()
+                        w.hide()
+            if hasattr(self, "plot_events") and self.dw_player and getattr(self.plot_events, "_audio_media_path", "") != self.current_media_path(0)[1]:
+                self._sync_timeline_audio_peaks()
 
     def show_data_files(self):
         """
@@ -2281,12 +2221,16 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         logger.debug("function: close_observation_tools")
 
         for widget in self.spectro.values():
+            if hasattr(widget, "cancel"):
+                widget.cancel()
             widget.setParent(None)
             widget.close()
             widget.deleteLater()
         self.spectro.clear()
 
         for widget in self.waveform.values():
+            if hasattr(widget, "cancel"):
+                widget.cancel()
             widget.setParent(None)
             widget.close()
             widget.deleteLater()

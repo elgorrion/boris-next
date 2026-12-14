@@ -12,5 +12,4 @@ boris_behav_obs.egg-info
 uv.lock
 .zed
 .codex
-AGENTS.md
 .coverage

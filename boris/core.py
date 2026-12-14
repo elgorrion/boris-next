@@ -2289,7 +2289,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 try:
                     getattr(self, attr).close()
                     delattr(self, attr)
-                except Exception:
+                except (RuntimeError, AttributeError):
                     logger.warning(f"Error closing {label} window")
 
         # delete behavior coding map
@@ -5412,7 +5412,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 + self.dw_player[0].player.playback_time
                 + direction * step
             )
-        except Exception:
+        except (TypeError, IndexError, ValueError, AttributeError):
             return
         if direction < 0 and new_time < step:
             new_time = 0

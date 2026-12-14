@@ -1231,6 +1231,121 @@ def test_r2_c_d_e_f_discard_open_timeout_save_as_stale_error_and_precommit_archi
         _teardown_window(qapp, win)
 
 
+def test_r3_older_checkpoint_keeps_newer_error_timed_out_save_as_keeps_source_and_failed_commit_restores_dest(qapp, tmp_path: Path, monkeypatch):
+    # (1) Older checkpoint (rev 1) must NOT clear journal failure on newer edit (rev 2)
+    proj1 = tmp_path / "r3_a.boris"
+    _write_initial_project(proj1, _make_project(2))
+    win1 = _open_window_with_project(proj1)
+    try:
+        st1 = win1.get_event_store(OBS_ID)
+        st1.insert([dec("10.000"), "Alice", "Call", "", "r1"], keep_sorted=True)
+        assert win1.persistence.journal.wait_acknowledged(1, timeout_s=5.0) is True
+
+        hook_hit, hook_release = threading.Event(), threading.Event()
+        win1.persistence.after_commit_hook = lambda _rev: (hook_hit.set(), hook_release.wait(timeout=5.0))
+        assert win1.save_project_json(str(proj1)) == 0
+        assert hook_hit.wait(timeout=5.0)
+
+        orig_fsync = project_persistence.os.fsync
+        fail_rev2 = {"fail": True}
+
+        def _fail_once(fd: int) -> None:
+            if fail_rev2["fail"]:
+                fail_rev2["fail"] = False
+                raise OSError("rev2 disk fail")
+            orig_fsync(fd)
+
+        monkeypatch.setattr(project_persistence.os, "fsync", _fail_once)
+        st1.insert([dec("11.000"), "Alice", "Call", "", "r2_failed"], keep_sorted=True)
+        assert win1.persistence.journal.wait_acknowledged(2, timeout_s=5.0) is False
+        hook_release.set()
+        assert win1.persistence.flush_and_wait(timeout_s=5.0)[0] is False
+
+        st1.insert([dec("12.000"), "Alice", "Call", "", "r3_after_gap"], keep_sorted=True)
+        assert win1.persistence.journal.wait_acknowledged(3, timeout_s=5.0) is False
+        assert win1.persistence.journal.acknowledged_revision < 2
+    finally:
+        monkeypatch.setattr(project_persistence.os, "fsync", os.fsync)
+        win1.persistence.after_commit_hook = None
+        _teardown_window(qapp, win1)
+
+    # (2) Timed-out Save As must NOT retire active source recovery records
+    proj_s, proj_t = tmp_path / "r3_src.boris", tmp_path / "r3_dst.boris"
+    _write_initial_project(proj_s, _make_project(2))
+    _write_initial_project(proj_t, _make_project(2))
+    win2 = _open_window_with_project(proj_s)
+    try:
+        st2 = win2.get_event_store(OBS_ID)
+        st2.insert([dec("10.000"), "Alice", "Call", "", "src_r1"], keep_sorted=True)
+        assert win2.persistence.journal.wait_acknowledged(1, timeout_s=5.0) is True
+        ent, rel = threading.Event(), threading.Event()
+
+        class SlowT(QSaveFile):
+            def write(self, data):
+                ent.set()
+                rel.wait(timeout=5.0)
+                return super().write(data)
+
+        win2.persistence.save_file_cls = SlowT
+        orig_flush = win2.persistence.flush_and_wait
+        with (
+            patch.object(win2, "_resolve_save_path", return_value=str(proj_t)),
+            patch.object(win2.persistence, "flush_and_wait", side_effect=lambda *, timeout_s=30.0, rekey_target=None: orig_flush(timeout_s=0.02 if rekey_target else timeout_s, rekey_target=rekey_target)),
+            patch.object(core.QMessageBox, "critical"),
+        ):
+            assert win2.save_project_as_activated() == "Not saved"
+        assert ent.wait(timeout=5.0)
+        rel.set()
+        assert orig_flush(timeout_s=5.0)[0] is True
+        st2.insert([dec("11.000"), "Alice", "Call", "", "src_r2"], keep_sorted=True)
+        assert win2.persistence.journal.wait_acknowledged(2, timeout_s=5.0) is True
+        win2.persistence.journal.close()
+        _, _, fresh_s, _ = project_functions.open_project_json(str(proj_s))
+        plan_s = project_persistence.inspect_recovery(str(proj_s), fresh_s)
+        assert plan_s is not None and plan_s.has_pending and [r["revision"] for r in plan_s.records] == [1, 2]
+    finally:
+        _teardown_window(qapp, win2)
+
+    # (3) Failed Save As commit restores unchanged destination's pending journal
+    proj_x, proj_y = tmp_path / "r3_x.boris", tmp_path / "r3_y.boris"
+    _write_initial_project(proj_x, _make_project(2))
+    _write_initial_project(proj_y, _make_project(2))
+    win_y = _open_window_with_project(proj_y)
+    try:
+        st_y = win_y.get_event_store(OBS_ID)
+        for i in range(3):
+            st_y.insert([dec(f"{20 + i}.000"), "Alice", "Call", "", f"y_{i}"], keep_sorted=True)
+        assert win_y.persistence.journal.wait_acknowledged(3, timeout_s=5.0) is True
+        win_y.persistence.journal.close()
+    finally:
+        _teardown_window(qapp, win_y)
+
+    win_x = _open_window_with_project(proj_x)
+    try:
+        st_x = win_x.get_event_store(OBS_ID)
+        st_x.insert([dec("15.000"), "Alice", "Call", "", "x_1"], keep_sorted=True)
+        assert win_x.persistence.journal.wait_acknowledged(1, timeout_s=5.0) is True
+
+        class FailCommit(QSaveFile):
+            def commit(self) -> bool:
+                self.cancelWriting()
+                return False
+
+        win_x.persistence.save_file_cls = FailCommit
+        with (
+            patch.object(win_x, "_resolve_save_path", return_value=str(proj_y)),
+            patch.object(project_persistence.QMessageBox, "critical"),
+        ):
+            assert win_x.save_project_as_activated() == "Not saved"
+            qapp.processEvents()
+        _, _, fresh_y, _ = project_functions.open_project_json(str(proj_y))
+        plan_y = project_persistence.inspect_recovery(str(proj_y), fresh_y)
+        assert plan_y is not None and plan_y.has_pending and [r["revision"] for r in plan_y.records] == [1, 2, 3]
+    finally:
+        with patch.object(project_persistence.QMessageBox, "critical"):
+            _teardown_window(qapp, win_x)
+
+
 # ---------------------------------------------------------------------------
 # Real-Subprocess SIGKILL Fault Suite (Windows a, b, c1, c2, d across .boris & .boris.gz)
 # ---------------------------------------------------------------------------

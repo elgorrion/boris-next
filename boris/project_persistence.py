@@ -183,7 +183,7 @@ class ProjectJournalWriter:
         self._in_flight, self._stopping = False, False
         self._queued_revision = self._acked_revision = 0
         self._last_io_error: str | None = None
-        self._chain_broken = False
+        self._broken_at_revision: int | None = None
         self._writer_thread: threading.Thread | None = None
         self._fsync_ms: deque[float] = deque(maxlen=256)
         self._known_obs_list_ids: dict[str, int] = {}
@@ -259,7 +259,7 @@ class ProjectJournalWriter:
             self._project_id, self._project_path, self._base_revision = project_id, project_path, base_revision
             self._base_sha256 = base_sha256
             self._queued_revision = self._acked_revision = base_revision
-            self._last_io_error, self._chain_broken = None, False
+            self._last_io_error, self._broken_at_revision = None, None
             obs_map = pj.get(cfg.OBSERVATIONS, {}) if isinstance(pj, dict) else {}
             self._known_obs_list_ids = {oid: id(obs.get(cfg.EVENTS, [])) for oid, obs in obs_map.items()}
 
@@ -290,12 +290,12 @@ class ProjectJournalWriter:
             with self._lock:
                 if ms is not None:
                     self._fsync_ms.append(ms)
-                    if item[0] == self._project_id and not self._chain_broken:
+                    if item[0] == self._project_id and self._broken_at_revision is None:
                         self._last_io_error = None
                         self._acked_revision = max(self._acked_revision, item[4])
                 elif item[0] == self._project_id:
                     self._last_io_error = io_err or "Journal write failed"
-                    self._chain_broken = True
+                    self._broken_at_revision = item[4] if self._broken_at_revision is None else min(self._broken_at_revision, item[4])
                 self._in_flight = False
                 self._q_cond.notify_all()
 
@@ -365,22 +365,40 @@ class ProjectJournalWriter:
 
     def record_precommit_hash(
         self, pid: str, path: str, digest: str, snap_rev: int, base_rev: int, base_sha: str | None, *, rekey_from_id: str | None = None
-    ) -> None:
+    ) -> tuple[Path | None, str | None] | None:
         """Atomically record digest -> snap_rev in meta.json BEFORE QSaveFile.commit()."""
         with self._io_lock:
             is_new_dest = rekey_from_id is not None and pid != rekey_from_id
             if is_new_dest:
                 if pid == self._fp_pid:
                     self._close_io_locked()
-                self._archive_path_locked(pid, "replaced")
+                mpath = self.meta_path(pid)
+                prev_meta = mpath.read_text(encoding="utf-8") if mpath.is_file() else None
+                archived = self._archive_path_locked(pid, "replaced")
                 self._update_meta_locked(pid, path, add_hashes={digest: snap_rev}, saved_rev=snap_rev, reset=True, default_rev=snap_rev)
-                return
+                return (archived, prev_meta)
             add = {digest: snap_rev}
             if base_sha:
                 meta = _read_meta(self.meta_path(pid))
                 if not meta or base_sha not in meta.get("by_sha256", {}):
                     add[base_sha] = base_rev
             self._update_meta_locked(pid, path, add_hashes=add, default_rev=base_rev)
+            return None
+
+    def rollback_precommit_dest(self, pid: str, rollback: tuple[Path | None, str | None] | None) -> None:
+        """Restore destination journal/meta if Save As failed before QSaveFile.commit()."""
+        if rollback is None:
+            return
+        archived, prev_meta = rollback
+        with self._io_lock:
+            if pid == self._fp_pid:
+                self._close_io_locked()
+            if archived is not None and archived.is_file():
+                os.replace(archived, self.journal_path(pid))
+            mpath = self.meta_path(pid)
+            _atomic_write_text(mpath, prev_meta) if prev_meta is not None else mpath.unlink(missing_ok=True)
+            if self._meta_initialized_pid == pid:
+                self._meta_initialized_pid = ""
 
     def _archive_path_locked(self, pid: str, label: str) -> Path | None:
         if not (jpath := self.journal_path(pid)).is_file():
@@ -397,6 +415,12 @@ class ProjectJournalWriter:
             remaining = [line + "\n" for line, rec in rows if int(rec.get("revision", 0)) > snap_rev]
             _atomic_write_text(jpath, "".join(remaining)) if remaining else jpath.unlink(missing_ok=True)
 
+    def retire_source_after_rekey(self, source_pid: str, snap_rev: int) -> None:
+        """Retire source journal records <= snap_rev only after Save As rebind succeeds."""
+        self.wait_acknowledged()
+        with self._io_lock:
+            self._retire_records_locked(source_pid, snap_rev)
+
     def finalize_commit(self, pid: str, path: str, digest: str, snap_rev: int, *, rekey_from_id: str | None = None) -> None:
         """Update saved_revision and retire ONLY journal records with revision <= snap_rev."""
         self.wait_acknowledged()
@@ -408,14 +432,14 @@ class ProjectJournalWriter:
                     self._close_io_locked()
                 if pid != rekey_from_id:
                     self._archive_path_locked(pid, "replaced")
-                self._retire_records_locked(rekey_from_id, snap_rev)
             else:
                 self._retire_records_locked(pid, snap_rev)
         with self._lock:
             if pid == self._project_id:
                 self._base_sha256 = digest
-                self._last_io_error, self._chain_broken = None, False
-                self._acked_revision = max(self._acked_revision, snap_rev)
+                if self._broken_at_revision is None or snap_rev >= self._broken_at_revision:
+                    self._last_io_error, self._broken_at_revision = None, None
+                    self._acked_revision = max(self._acked_revision, snap_rev)
 
     def _reset_journal_state(self, pid: str, path: str, file_sha: str | None, revision: int, *, archive_label: str | None) -> Path | None:
         self.wait_acknowledged()
@@ -430,7 +454,7 @@ class ProjectJournalWriter:
             self._meta_initialized_pid = ""
         with self._lock:
             if pid == self._project_id:
-                self._last_io_error, self._chain_broken = None, False
+                self._last_io_error, self._broken_at_revision = None, None
                 self._queued_revision = self._acked_revision = revision
         return archived
 
@@ -470,10 +494,7 @@ def inspect_recovery(project_path: str, loaded_pj: dict[str, Any] | None = None)
     if (
         not external_mod
         and pending
-        and (
-            int(pending[0].get("base_revision", 0)) > loaded_rev
-            or any(int(rec["revision"]) != loaded_rev + i + 1 for i, rec in enumerate(pending))
-        )
+        and any(int(rec.get("base_revision", 0)) > loaded_rev or int(rec["revision"]) != loaded_rev + i + 1 for i, rec in enumerate(pending))
     ):
         external_mod = True
     if not pending and not external_mod:
@@ -738,8 +759,11 @@ class ProjectSaveCoordinator(QObject):
                 err_cls = self._last_error[3] if (self._last_error and self._last_error[4] == self.bind_generation) else OSError
                 raise err_cls(err)
             if is_rekey:
+                old_pid = self.project_id
                 self.project_path, self.project_id, self.base_revision = target_path, new_pid, snap_rev
                 self._apply_completed_results(expected_target=target_path)
+                if old_pid and old_pid != new_pid:
+                    self.journal.retire_source_after_rekey(old_pid, snap_rev)
                 self.journal.configure(new_pid, target_path, base_revision=snap_rev, base_sha256=self.base_file_sha256, pj=pj)
         return 0
 
@@ -766,17 +790,22 @@ class ProjectSaveCoordinator(QObject):
 
     def _execute_job(self, job: tuple[Any, ...]) -> None:
         target_path, payload_bytes, compress_gz, snap_rev, is_autosave, pid, base_rev, base_sha, rekey_from_id, job_gen = job
+        precommit_rollback: tuple[Path | None, str | None] | None = None
+        committed = False
         try:
             file_bytes = gzip.compress(payload_bytes, compresslevel=9) if compress_gz else payload_bytes
             digest = sha256_bytes(file_bytes)
-            self.journal.record_precommit_hash(pid, target_path, digest, snap_rev, base_rev, base_sha, rekey_from_id=rekey_from_id)
+            precommit_rollback = self.journal.record_precommit_hash(pid, target_path, digest, snap_rev, base_rev, base_sha, rekey_from_id=rekey_from_id)
             atomic_write_qsavefile(target_path, file_bytes, save_file_cls=self.save_file_cls)
+            committed = True
             if self.after_commit_hook is not None:
                 self.after_commit_hook(snap_rev)
             self.journal.finalize_commit(pid, target_path, digest, snap_rev, rekey_from_id=rekey_from_id)
             self._finish_job(completed=(target_path, snap_rev, digest, is_autosave, job_gen))
             self.save_completed.emit(target_path, snap_rev, is_autosave)
         except Exception as exc:  # noqa: BLE001
+            if not committed and precommit_rollback is not None:
+                self.journal.rollback_precommit_dest(pid, precommit_rollback)
             logger.error("Background project save failed for %s: %s", target_path, exc)
             self._finish_job(error=(target_path, snap_rev, str(exc), type(exc), job_gen))
             self.save_failed.emit(target_path, snap_rev, str(exc), is_autosave, job_gen)

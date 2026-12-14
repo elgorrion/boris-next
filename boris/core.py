@@ -3084,21 +3084,22 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             newProjectWindow.pj = copy.deepcopy(cfg.EMPTY_PROJECT)
 
         # warning
-        if mode == cfg.EDIT and self.pj[cfg.OBSERVATIONS]:
-            if (
-                dialog.MessageDialog(
-                    cfg.programName,
-                    (
-                        "Please note that editing the project may interfere with the coded events in your previous observations.<br>"
-                        "For example modifying a behavior code, renaming a subject or modifying the modifiers sets "
-                        "can invalidate your previous observations.<br>"
-                        "Remember to make a backup of your project."
-                    ),
-                    (cfg.CANCEL, "Edit"),
-                )
-                == cfg.CANCEL
-            ):
-                return
+        if (
+            mode == cfg.EDIT
+            and self.pj[cfg.OBSERVATIONS]
+            and dialog.MessageDialog(
+                cfg.programName,
+                (
+                    "Please note that editing the project may interfere with the coded events in your previous observations.<br>"
+                    "For example modifying a behavior code, renaming a subject or modifying the modifiers sets "
+                    "can invalidate your previous observations.<br>"
+                    "Remember to make a backup of your project."
+                ),
+                (cfg.CANCEL, "Edit"),
+            )
+            == cfg.CANCEL
+        ):
+            return
 
         if newProjectWindow.exec_():  # button OK returns True
             changed = mode == cfg.NEW or (self.pj != newProjectWindow.pj)

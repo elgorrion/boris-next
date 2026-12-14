@@ -21,6 +21,7 @@ This file is part of BORIS.
 """
 
 import datetime
+import importlib
 import json
 import locale
 import logging
@@ -33,20 +34,13 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
-import zipfile
 from collections import deque
 from decimal import ROUND_DOWN
 from decimal import Decimal as dec
 from pathlib import Path
 
-import matplotlib
-import PIL.Image
-import PIL.ImageEnhance
-from PIL.ImageQt import Image
 from PySide6.QtCore import QAbstractTableModel, QDateTime, QElapsedTimer, QEvent, QPoint, QSettings, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QCursor, QDesktopServices, QFont, QIcon, QKeyEvent, QKeySequence, QPainter, QPixmap, QPolygon
-from PySide6.QtMultimedia import QSoundEffect
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -65,41 +59,67 @@ from PySide6.QtWidgets import (
 )
 
 from . import (
-    advanced_event_filtering,
-    cmd_arguments,
     column_visibility,
     config_file,
     connections,
-    core_qrc,
+    core_qrc,  # noqa: F401
     dialog,
-    event_operations,
     events_cursor,
-    geometric_measurement,
     gui_utilities,
-    keyboard_utils,
     media_backend,
     menu_options,
-    modifier_coding_map_creator,
-    modifiers_coding_map,
-    observation_operations,
-    otx_parser,
-    param_panel,
-    plot_events,
-    plot_events_rt,
-    plot_spectrogram_rt,
-    plugins,
-    project,
-    project_functions,
-    select_observations,
-    select_subj_behav,
-    subjects_pad,
     version,
-    video_operations,
-    write_event,
 )
 from . import config as cfg
 from . import utilities as util
 from .core_ui import Ui_MainWindow
+
+
+class _LazyModule:
+    __slots__ = ("_attr", "_mod")
+
+    def __init__(self, mod: str, attr: str | None = None):
+        object.__setattr__(self, "_mod", mod)
+        object.__setattr__(self, "_attr", attr or mod.lstrip("."))
+
+    def _load(self):
+        mod_name = object.__getattribute__(self, "_mod")
+        attr = object.__getattribute__(self, "_attr")
+        mod = importlib.import_module(mod_name, __package__ if mod_name.startswith(".") else None)
+        if globals().get(attr) is self:
+            globals()[attr] = mod
+        return mod
+
+    def __getattr__(self, name: str):
+        return getattr(self._load(), name)
+
+    def __setattr__(self, name: str, value):
+        setattr(self._load(), name, value)
+
+    def __delattr__(self, name: str):
+        delattr(self._load(), name)
+
+
+advanced_event_filtering = _LazyModule(".advanced_event_filtering")
+cmd_arguments = _LazyModule(".cmd_arguments")
+event_operations = _LazyModule(".event_operations")
+geometric_measurement = _LazyModule(".geometric_measurement")
+keyboard_utils = _LazyModule(".keyboard_utils")
+modifier_coding_map_creator = _LazyModule(".modifier_coding_map_creator")
+modifiers_coding_map = _LazyModule(".modifiers_coding_map")
+observation_operations = _LazyModule(".observation_operations")
+otx_parser = _LazyModule(".otx_parser")
+param_panel = _LazyModule(".param_panel")
+plot_events = _LazyModule(".plot_events")
+plot_events_rt = _LazyModule(".plot_events_rt")
+plugins = _LazyModule(".plugins")
+project = _LazyModule(".project")
+project_functions = _LazyModule(".project_functions")
+select_observations = _LazyModule(".select_observations")
+select_subj_behav = _LazyModule(".select_subj_behav")
+subjects_pad = _LazyModule(".subjects_pad")
+video_operations = _LazyModule(".video_operations")
+write_event = _LazyModule(".write_event")
 
 logger = logging.getLogger(__name__)
 
@@ -440,8 +460,15 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             lambda screen: QTimer.singleShot(1000, lambda: gui_utilities.fit_floating_dock_widgets(self))
         )
 
+        self._plugins_loaded = False
+        self.menu_plugins.aboutToShow.connect(self._ensure_plugins_loaded)
+
+    def _ensure_plugins_loaded(self):
+        if self._plugins_loaded:
+            return
         plugins.load_plugins(self)
         plugins.add_plugins_to_menu(self)
+        self._plugins_loaded = True
 
     class CustomItemDelegate(QStyledItemDelegate):
         def paint(self, painter, option, index):
@@ -1326,6 +1353,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         ask user for updating
         """
 
+        import urllib.request
+        import zipfile
+
         version_URL = "https://www.boris.unito.it/static/ver4.dat"
         try:
             last_version = urllib.request.urlopen(version_URL).read().strip().decode("utf-8")
@@ -1985,6 +2015,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             opacity = 1 -> 0% transparent
             opacity = 0 -> 100% transparent
             """
+            import PIL.ImageEnhance
+
             if im.mode != "RGBA":
                 im = im.convert("RGBA")
             else:
@@ -2007,6 +2039,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             return
 
         try:
+            from PIL.ImageQt import Image
+
             img = Image.open(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO][cfg.OVERLAY][str(dw_id + 1)]["file name"])
         except Exception:
             return
@@ -4751,6 +4785,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         logger.debug(f"sound: {sound_type}")
 
+        from PySide6.QtMultimedia import QSoundEffect
+
         self.sound = QSoundEffect()
         self.sound.setSource(f"qrc:{sound_type}")
         self.sound.play()
@@ -5811,8 +5847,13 @@ def main(argv=None):
 
     qt_argv = sys.argv if argv is None else [sys.argv[0], *argv]
     app = QApplication(qt_argv)
-    if matplotlib.get_backend().lower() != "qtagg":
-        matplotlib.use("QtAgg")
+    if "matplotlib" in sys.modules:
+        import matplotlib
+
+        if matplotlib.get_backend().lower() != "qtagg":
+            matplotlib.use("QtAgg")
+    else:
+        os.environ["MPLBACKEND"] = "QtAgg"
     app.setStyle("Fusion")
 
     locale.setlocale(locale.LC_NUMERIC, "C")
@@ -5847,6 +5888,8 @@ def main(argv=None):
             if not ffmpeg_dir.is_dir():
                 logger.info(f"Creating {ffmpeg_dir} directory")
                 ffmpeg_dir.mkdir(parents=True, exist_ok=True)
+
+            import urllib.request
 
             for file_ in ("ffmpeg.exe", "ffprobe.exe"):
                 local_filename = ffmpeg_dir / file_

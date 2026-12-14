@@ -25,21 +25,20 @@ import importlib
 import inspect
 import json
 import logging
+import math
 import re
 import shutil
 import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path
-from typing import get_args, get_origin
+from typing import Any, get_args, get_origin
 
-import numpy as np
-import pandas as pd
 from PySide6.QtGui import QAction, QFont, QTextOption
 from PySide6.QtWidgets import QMessageBox
 
 from . import config as cfg
-from . import dialog, project_functions, version, view_df
+from . import dialog, project_functions, version
 
 
 def add_plugins_to_menu(self):
@@ -83,6 +82,8 @@ def add_plugins_to_menu(self):
         personal_submenu = self.menu_plugins.addMenu("Personal plugins")
         for plugin_name in personal_plugin_names:
             add_plugin_action(plugin_name, personal_submenu)
+
+    self._plugins_loaded = True
 
 
 def get_plugin_name(plugin_path: str) -> str | None:
@@ -607,6 +608,7 @@ def load_plugins(self):
                 self.config_param[cfg.ANALYSIS_PLUGINS][plugin_name] = str(file_)
 
     self.menu_plugins.clear()
+    self._plugins_loaded = False
     self.config_param[cfg.ANALYSIS_PLUGINS] = {}
 
     # load official BORIS plugins from the external repository
@@ -635,7 +637,7 @@ def load_plugins(self):
     logging.debug(f"{self.config_param.get(cfg.ANALYSIS_PLUGINS, {})=}")
 
 
-def plugin_df_filter(df: pd.DataFrame, observations_list: list = [], parameters: dict = {}) -> pd.DataFrame:
+def plugin_df_filter(df: Any, observations_list: list | None = None, parameters: dict | None = None) -> Any:
     """
     filter the dataframe following parameters
 
@@ -644,6 +646,10 @@ def plugin_df_filter(df: pd.DataFrame, observations_list: list = [], parameters:
     filter by selected behaviors.
     filter by time interval.
     """
+    if observations_list is None:
+        observations_list = []
+    if parameters is None:
+        parameters = {}
 
     # filter selected observations
     df = df[df["Observation id"].isin(observations_list)]
@@ -670,7 +676,7 @@ def plugin_df_filter(df: pd.DataFrame, observations_list: list = [], parameters:
             df_interval.loc[df["Start (s)"] < df["Observation interval start"], "Start (s)"] = df["Observation interval start"]
             df_interval.loc[df["Stop (s)"] > df["Observation interval stop"], "Stop (s)"] = df["Observation interval stop"]
 
-            df_interval.loc[:, "Duration (s)"] = (df_interval["Stop (s)"] - df_interval["Start (s)"]).replace(0, np.nan)
+            df_interval.loc[:, "Duration (s)"] = (df_interval["Stop (s)"] - df_interval["Start (s)"]).replace(0, math.nan)
 
             df = df_interval
 
@@ -693,7 +699,7 @@ def plugin_df_filter(df: pd.DataFrame, observations_list: list = [], parameters:
                 df_interval.loc[df["Start (s)"] < MIN_TIME, "Start (s)"] = MIN_TIME
                 df_interval.loc[df["Stop (s)"] > MAX_TIME, "Stop (s)"] = MAX_TIME
 
-                df_interval.loc[:, "Duration (s)"] = (df_interval["Stop (s)"] - df_interval["Start (s)"]).replace(0, np.nan)
+                df_interval.loc[:, "Duration (s)"] = (df_interval["Stop (s)"] - df_interval["Start (s)"]).replace(0, math.nan)
 
                 df = df_interval
 
@@ -809,6 +815,8 @@ def run_plugin(self, plugin_name):
         logging.info(
             f"{plugin_module.__plugin_name__} loaded v.{getattr(plugin_module, '__version__')} v. {getattr(plugin_module, '__version_date__')}"
         )
+
+        import pandas as pd
 
         # check arguments required by the run function of the plugin
         dataframe_required: bool = False
@@ -928,6 +936,8 @@ def run_plugin(self, plugin_name):
     if not isinstance(plugin_results, tuple):
         plugin_results = tuple([plugin_results])
 
+    import pandas as pd
+
     self.plugin_visu: list = []
     for result in plugin_results:
         result_title = plugin_name
@@ -946,6 +956,8 @@ def run_plugin(self, plugin_name):
             self.results_objects[-1].ptText.appendPlainText(result_payload)
             self.results_objects[-1].show()
         elif isinstance(result_payload, pd.DataFrame):
+            from . import view_df
+
             self.remove_closed_results_objects()
             self.results_objects.append(view_df.View_df(result_title, f"{plugin_version} ({plugin_version_date})", result_payload))
             self.results_objects[-1].show()

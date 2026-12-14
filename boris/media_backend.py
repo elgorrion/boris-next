@@ -11,7 +11,6 @@ import os
 import shutil
 import subprocess
 import sys
-import urllib.request
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -58,30 +57,34 @@ def _import_mpv2() -> Any:
     return importlib.import_module(".mpv2", __package__)
 
 
+def __getattr__(name: str) -> Any:
+    if name == "urllib":
+        import urllib.request
+
+        globals()["urllib"] = urllib
+        return urllib
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def _recover_windows_mpv() -> Any:
     import ctypes
 
+    urllib_mod = globals().get("urllib") or __getattr__("urllib")
     logger.info("The MPV library was not found!\nIt will be downloaded from the BORIS GitHub repository")
     msg_box_timeout = ctypes.windll.user32.MessageBoxTimeoutW
     msg_box_timeout.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
-    msg_box_timeout(
-        None,
-        "The MPV library was not found.\nIt will be downloaded from the BORIS GitHub repository.",
-        "MPV library", 0, 0, 10000,
-    )
-
+    msg_box_timeout(None, "The MPV library was not found.\nIt will be downloaded from the BORIS GitHub repository.", "MPV library", 0, 0, 10000)
     external_files_dir = ensure_misc_on_path()
     external_files_dir.mkdir(parents=True, exist_ok=True)
     local_filename = external_files_dir / "libmpv-2.dll"
     logger.info("Downloading libmpv-2.dll into %s...", external_files_dir)
     try:
-        urllib.request.urlretrieve(_MPV_DLL_URL, local_filename)
+        urllib_mod.request.urlretrieve(_MPV_DLL_URL, local_filename)
         logger.info("File downloaded as %s", local_filename)
     except Exception:  # noqa: BLE001
         logger.critical("The MPV library can not be downloaded! Check your connection.")
         ctypes.windll.user32.MessageBoxW(0, "The MPV library can not be downloaded!\nCheck your connection.", "BORIS", 0)
         sys.exit(5)
-
     sys.modules.pop(f"{__package__}.mpv2", None)
     try:
         return _import_mpv2()
@@ -91,13 +94,12 @@ def _recover_windows_mpv() -> Any:
 
 
 def _notify_linux_missing_mpv() -> None:
-    dialogs = (
+    for binary, cmd in (
         ("zenity", ["zenity", "--error", f"--text={_LINUX_MISSING_MPV_TEXT}"]),
         ("kdialog", ["kdialog", "--msgbox", _LINUX_MISSING_MPV_TEXT]),
         ("gxmessage", ["gxmessage", _LINUX_MISSING_MPV_TEXT]),
         ("xmessage", ["xmessage", _LINUX_MISSING_MPV_TEXT]),
-    )
-    for binary, cmd in dialogs:
+    ):
         if shutil.which(binary) is not None:
             subprocess.run(cmd, check=False)
             break

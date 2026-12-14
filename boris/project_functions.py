@@ -22,20 +22,18 @@ Copyright 2012-2026 Olivier Friard
 import gzip
 import json
 import logging
+import math
 import sys
 from decimal import Decimal as dec
 from pathlib import Path
 from shutil import copyfile
+from typing import Any
 
-import numpy as np
-import pandas as pd
-import tablib
 from PySide6.QtCore import QFileDevice, QIODevice, QSaveFile, Qt
 from PySide6.QtWidgets import QAbstractItemView, QMessageBox, QTableWidgetItem
 
 from . import config as cfg
-from . import db_functions, dialog, observation_operations, version
-from . import portion as I
+from . import dialog, version
 from . import utilities as util
 
 logger = logging.getLogger(__name__)
@@ -54,7 +52,9 @@ def check_observation_exhaustivity(
         ethogram (list):
     """
 
-    def interval_len(interval: I) -> dec:
+    from . import portion as I
+
+    def interval_len(interval: Any) -> dec:
         """ "
         returns duration of an interval or a set of intervals
         """
@@ -649,6 +649,8 @@ def create_subtitles(pj: dict, selected_observations: list, parameters: dict, ex
                 "</font>",
             )
 
+    from . import db_functions
+
     ok, msg, db_connector = db_functions.load_aggregated_events_in_db(
         pj,
         parameters[cfg.SELECTED_SUBJECTS],
@@ -875,6 +877,8 @@ def export_observations_list(pj: dict, selected_observations: list, file_name: s
     Returns:
         bool: True if OK else False
     """
+
+    import tablib
 
     data = tablib.Dataset()
     data.headers = [
@@ -1805,26 +1809,28 @@ def event_source_info(observation: dict, event_time) -> tuple[object, object, ob
     """
 
     if observation[cfg.TYPE] == cfg.MEDIA:
+        from . import observation_operations
+
         try:
             media_file = observation_operations.event2media_file_name(observation, dec(str(event_time)))
         except Exception:
             media_file = None
 
         if media_file is None:
-            return "Not found", np.nan, np.nan
+            return "Not found", math.nan, math.nan
 
         media_info = observation.get(cfg.MEDIA_INFO, {})
-        media_duration = media_info.get(cfg.LENGTH, {}).get(media_file, np.nan)
-        fps = media_info.get(cfg.FPS, {}).get(media_file, np.nan)
+        media_duration = media_info.get(cfg.LENGTH, {}).get(media_file, math.nan)
+        fps = media_info.get(cfg.FPS, {}).get(media_file, math.nan)
         return media_file, media_duration, fps
 
     if observation[cfg.TYPE] == cfg.LIVE:
-        return "Live observation", np.nan, np.nan
+        return "Live observation", math.nan, math.nan
 
     if observation[cfg.TYPE] == cfg.IMAGES:
-        return ";".join(observation.get(cfg.DIRECTORIES_LIST, [])), np.nan, np.nan
+        return ";".join(observation.get(cfg.DIRECTORIES_LIST, [])), math.nan, math.nan
 
-    return "", np.nan, np.nan
+    return "", math.nan, math.nan
 
 
 def explore_project(self) -> None:
@@ -1836,6 +1842,8 @@ def explore_project(self) -> None:
         """
         manage double-click on tablewidget of explore project results
         """
+        from . import observation_operations
+
         observation_operations.load_observation(self, obs_id, cfg.VIEW)
 
         self.tv_events.selectRow(event_idx - 1)
@@ -1911,10 +1919,14 @@ def explore_project(self) -> None:
         QMessageBox.information(self, cfg.programName, "No events found")
 
 
-def project2dataframe(pj: dict, observations_list: list = []) -> tuple[str, pd.DataFrame]:
+def project2dataframe(pj: dict, observations_list: list | None = None) -> tuple[str, Any]:
     """
     returns a pandas dataframe containing observations data
     """
+    import pandas as pd
+
+    if observations_list is None:
+        observations_list = []
 
     indep_variables = dict(
         [(pj[cfg.INDEPENDENT_VARIABLES][idx]["label"], pj[cfg.INDEPENDENT_VARIABLES][idx]["type"]) for idx in pj[cfg.INDEPENDENT_VARIABLES]]
@@ -2074,7 +2086,7 @@ def project2dataframe(pj: dict, observations_list: list = []) -> tuple[str, pd.D
                         return f"Modifier error for {event[2]} in observation {obs_id}", pd.DataFrame()
                     count_set += 1
                 else:
-                    data[modifier_set].append(np.nan)
+                    data[modifier_set].append(math.nan)
 
             data["Behavior type"].append(cfg.STATE_EVENT if event[2] in state_behaviors else cfg.POINT_EVENT)
             data["Start (s)"].append(float(event[0]))
@@ -2096,7 +2108,7 @@ def project2dataframe(pj: dict, observations_list: list = []) -> tuple[str, pd.D
 
             else:  # point
                 data["Stop (s)"].append(float(event[0]))
-                data["Duration (s)"].append(np.nan)
+                data["Duration (s)"].append(math.nan)
                 data["Comment start"].append(event[4])
                 data["Comment stop"].append(event[4])
 

@@ -308,7 +308,7 @@ def _is_dock_enabled(self, idx: int, dw) -> bool:
 
 def _geom_frame_state(self) -> tuple:
     return tuple(
-        (_is_dock_enabled(self, idx, dw), getattr(dw.player, "estimated_frame_number", None))
+        (_is_dock_enabled(self, idx, dw), getattr(dw.player, "playlist_pos", None), getattr(dw.player, "estimated_frame_number", None))
         for idx, dw in enumerate(self.dw_player)
     )
 
@@ -324,9 +324,9 @@ def refresh_overlays_if_changed(self, *, force: bool = False) -> bool:
     self._last_geom_frame = geom_frames
     if getattr(self, "measurement_w", None) is not None:
         for idx, dw in enumerate(self.dw_player):
-            enabled, frame_no = geom_frames[idx]
+            enabled, pl_pos, frame_no = geom_frames[idx]
             prev_entry = prev_frames[idx] if isinstance(prev_frames, tuple) and idx < len(prev_frames) else None
-            if enabled and hasattr(dw, "frame_viewer") and not _is_opengl_video_dock(self, dw) and (force or prev_entry != (enabled, frame_no)):
+            if enabled and hasattr(dw, "frame_viewer") and not _is_opengl_video_dock(self, dw) and (force or prev_entry != (enabled, pl_pos, frame_no)):
                 self.extract_frame(dw)
     redraw_measurements(self)
     return True
@@ -402,8 +402,9 @@ def _record_measurement(
     angle=cfg.NA,
 ) -> None:
     mw = self.measurement_w
+    pl_pos = getattr(self.dw_player[n_player].player, "playlist_pos", None) if getattr(self, "playerType", None) == cfg.MEDIA else None
     mw.draw_mem.setdefault(current_frame, []).append(
-        {"player": n_player, "object_type": object_type, "color": mw.mark_color, "coordinates": coordinates}
+        {"player": n_player, "playlist_pos": pl_pos, "object_type": object_type, "color": mw.mark_color, "coordinates": coordinates}
     )
     append_results(
         self,
@@ -662,12 +663,13 @@ def redraw_measurements(self) -> None:
 
     for idx, dw in enumerate(self.dw_player):
         current_frame = _current_frame(self, dw)
+        cur_pl_pos = getattr(dw.player, "playlist_pos", None) if obs_type == cfg.MEDIA else None
         elements = [
             {**element, "frame": frame}
             for frame, frame_elements in mw.draw_mem.items()
             if persistent or frame == current_frame
             for element in frame_elements
-            if element["player"] == idx
+            if element["player"] == idx and (persistent or element.get("playlist_pos") in (None, cur_pl_pos))
         ]
         if _uses_opengl_overlay(self, dw):
             owner = mw.mem_player if mw.mem_player is not None else getattr(self, "mem_player", -1)

@@ -802,3 +802,66 @@ def test_r2_6_legacy_wid_reentry_extracts_after_seek_and_skips_disabled_step(qap
     finally:
         _teardown_window(win)
 
+
+def test_r3_3_same_local_frame_across_playlist_clips_refreshes_legacy_and_hides_gl_mark(qapp, monkeypatch):
+    """R3-3: Switching clips at identical local frame 90 re-extracts legacy wid and hides nonpersistent GL mark."""
+    from tests.test_playback_sync import FakeMpvPlayer, _build_media_window, _teardown_window
+
+    # 1. Legacy wid re-extracts on clip 0 frame 90 -> clip 1 frame 90
+    p0 = FakeMpvPlayer([10.0, 10.0], fps=30.0)
+    container = QWidget()
+    stack = QStackedWidget(container)
+    vf = Clickable_video_frame(0, container)
+    fv = Clickable_label(0, container)
+    fv.resize(320, 180)
+    stack.addWidget(vf)
+    stack.addWidget(fv)
+    stack.setCurrentIndex(cfg.VIDEO_VIEWER)
+    d0 = SimpleNamespace(
+        id_=0, videoframe=vf, frame_viewer=fv, stack=stack, player=p0,
+        media_durations=[10000, 10000], cumul_media_durations=[0, 10000, 20000],
+        cumul_media_durations_sec=[dec(0), dec(10), dec(20)],
+        _media_enabled=True, _user_muted=False, _mute_forced_by_disable=False, setWindowTitle=Mock(), _container=container,
+    )
+    win = _build_media_window(qapp, [d0])
+    extracted: list[tuple[int, int]] = []
+    win.extract_frame = lambda dw: extracted.append((dw.player.playlist_pos, dw.player.estimated_frame_number))
+    try:
+        win.seek_mediaplayer(dec("3.0"), player=0)
+        geometric_measurement.show_widget(win)
+        try:
+            assert extracted == [(0, 90)]
+            extracted.clear()
+            win.seek_mediaplayer(dec("13.0"), player=0)
+            assert extracted == [(1, 90)]
+        finally:
+            win.measurement_w.flag_saved = True
+            win.measurement_w.close()
+            qapp.processEvents()
+    finally:
+        _teardown_window(win)
+
+    # 2. Nonpersistent GL mark from clip 0 frame 90 is hidden on clip 1 frame 90
+    gl0 = _make_gl_dock(qapp, 0, filename="clip0.mp4")
+    gl0.player.playlist = [{"filename": "clip0.mp4"}, {"filename": "clip1.mp4"}]
+    gl0.player.playlist_pos = 0
+    gl0.player.estimated_frame_number = 90
+    harness = _make_harness(monkeypatch, obs_type=cfg.MEDIA, docks=[gl0], files_map={"1": ["clip0.mp4", "clip1.mp4"]})
+    harness.getLaps = lambda: dec("3.000")
+    geometric_measurement.show_widget(harness)
+    try:
+        mw = harness.measurement_w
+        mw.cbPersistentMeasurements.setChecked(False)
+        mw.rb_point.setChecked(True)
+        vp0, vw0, vh0 = gl0.videoframe.video_viewport()
+        gl0.videoframe.mousePressEvent(_make_mouse_event(video_to_widget_px(100, 100, vp0, vw0, vh0)))
+        assert len(gl0.videoframe._geometric_elements) == 1
+
+        gl0.player.playlist_pos = 1
+        assert geometric_measurement.refresh_overlays_if_changed(harness) is True
+        assert gl0.videoframe._geometric_elements == []
+    finally:
+        harness.measurement_w.flag_saved = True
+        harness.measurement_w.close()
+        qapp.processEvents()
+

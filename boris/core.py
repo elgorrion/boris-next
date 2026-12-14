@@ -3764,7 +3764,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         transition = enable != prev_enabled
         dw._media_enabled = enable
         if not enable:
-            if transition:
+            if transition and not getattr(dw, "_mute_forced_by_disable", False):
                 dw._user_muted = bool(getattr(dw.player, "mute", False))
             if dw.player.audio_bitrate:
                 dw.player.mute = True
@@ -3915,8 +3915,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             elif value is not None and getattr(self, "_applied_master_seek", None) is not None:
                 applied_idx, applied_local = self._applied_master_seek
                 live_pos = player0.time_pos
-                if player0.playlist_pos == applied_idx and live_pos is not None and abs(float(live_pos) - applied_local) <= 0.25:
-                    if abs(float(value) - float(live_pos)) > 0.25:
+                if player0.playlist_pos == applied_idx and live_pos is not None and abs(float(live_pos) - applied_local) <= 0.05:
+                    if abs(float(value) - float(live_pos)) > 0.005:
                         value = live_pos
                 else:
                     self._applied_master_seek = None

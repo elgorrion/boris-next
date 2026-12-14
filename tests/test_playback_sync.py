@@ -1007,28 +1007,33 @@ def test_eof_not_consumed_before_core_idle_qualifies(qapp):
 
 
 def test_r2_1_queued_stale_master_observer_after_retry_preserves_secondary(qapp):
-    """R2-1: A queued stale value=0.0 arriving after retry flushes master seek must not move secondary."""
+    """R2-1 & R3-1: Queued stale value=0.0 after retry flushes master seek must not move secondary even at 0.1 s into clip."""
     from PySide6.QtCore import QTimer
 
-    mp0 = FakeMpvPlayer([10.0, 15.0, 20.0], async_playlist_switch=True)
-    mp1 = FakeMpvPlayer([10.0, 15.0, 20.0])
-    win = _build_media_window(qapp, [FakeDock(mp0), FakeDock(mp1)], offsets={"2": -2.0})
-    try:
-        win.time_observer_signal.connect(win.mpv_timer_out)
-        assert win.seek_mediaplayer(dec("27.5"), player=0) == 0
-        mp0.finish_async_playlist_switch()
-        QTimer.singleShot(0, lambda: win.time_observer_signal.emit(0.0))
-        deadline = time.monotonic() + 0.5
-        while (0 in win._pending_playlist_seek) and time.monotonic() < deadline:
-            qapp.processEvents()
-            time.sleep(0.005)
-        for _ in range(5):
-            qapp.processEvents()
-            time.sleep(0.005)
-        assert mp0.playlist_pos == 2 and mp0.time_pos == pytest.approx(2.5)
-        assert mp1.playlist_pos == 2 and mp1.time_pos == pytest.approx(4.5)
-    finally:
-        _teardown_window(win)
+    for target_str, expected_master_local, expected_sec_local in (
+        ("25.100", 0.100, 2.100),
+        ("25.250", 0.250, 2.250),
+        ("27.500", 2.500, 4.500),
+    ):
+        mp0 = FakeMpvPlayer([10.0, 15.0, 20.0], async_playlist_switch=True)
+        mp1 = FakeMpvPlayer([10.0, 15.0, 20.0])
+        win = _build_media_window(qapp, [FakeDock(mp0), FakeDock(mp1)], offsets={"2": -2.0})
+        try:
+            win.time_observer_signal.connect(win.mpv_timer_out)
+            assert win.seek_mediaplayer(dec(target_str), player=0) == 0
+            mp0.finish_async_playlist_switch()
+            QTimer.singleShot(0, lambda w=win: w.time_observer_signal.emit(0.0))
+            deadline = time.monotonic() + 0.5
+            while (0 in win._pending_playlist_seek) and time.monotonic() < deadline:
+                qapp.processEvents()
+                time.sleep(0.005)
+            for _ in range(5):
+                qapp.processEvents()
+                time.sleep(0.005)
+            assert mp0.playlist_pos == 2 and mp0.time_pos == pytest.approx(expected_master_local)
+            assert mp1.playlist_pos == 2 and mp1.time_pos == pytest.approx(expected_sec_local)
+        finally:
+            _teardown_window(win)
 
 
 def test_r2_2_early_clip_index_and_transient_error_preserve_pending_secondary_seek(qapp):
@@ -1145,6 +1150,17 @@ def test_r2_5_late_audio_video_metadata_reconciles_mute_and_stack(qapp):
         p1.video_format = "h264"
         win.mpv_timer_out(force=True)
         assert p1.mute is True and d1.stack.current_index == cfg.PICTURE_VIEWER
+
+        # R3-2: Two offset crossings while metadata is absent must not save forced mute as user mute
+        p1.audio_bitrate = None
+        p1.video_format = None
+        win.seek_mediaplayer(dec("5.0"), player=0)
+        win.seek_mediaplayer(dec("1.0"), player=0)
+        p1.audio_bitrate = 128000
+        p1.video_format = "h264"
+        win.seek_mediaplayer(dec("5.0"), player=0)
+        win.mpv_timer_out(force=True)
+        assert d1._user_muted is False and p1.mute is False and d1.stack.current_index == cfg.VIDEO_VIEWER
     finally:
         _teardown_window(win)
 

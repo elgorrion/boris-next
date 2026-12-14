@@ -228,7 +228,7 @@ def get_cooccurence(self):
 
     logging.debug(cooccurence_results)
 
-    out = f"<b>Co-occurence of behaviors: {','.join(parameters[cfg.SELECTED_BEHAVIORS])}</b><br><br>"
+    out = f"<b>Co-occurrence of behaviors: {','.join(parameters[cfg.SELECTED_BEHAVIORS])}</b><br><br>"
     for subject in parameters[cfg.SELECTED_SUBJECTS]:
         out += f"<br>Subject <b>{subject}</b><br><br>"
         for combination in cooccurence_results[subject]:
@@ -239,7 +239,7 @@ def get_cooccurence(self):
 
     self.remove_closed_results_objects()
     self.results_objects.append(dialog.Results_widget())
-    self.results_objects[-1].setWindowTitle("Behaviors co-occurence")
+    self.results_objects[-1].setWindowTitle("Behaviors co-occurrence")
     self.results_objects[-1].ptText.setFont(QFont("Courier", 12))
     self.results_objects[-1].ptText.setWordWrapMode(QTextOption.WrapMode.NoWrap)
     self.results_objects[-1].ptText.setReadOnly(True)

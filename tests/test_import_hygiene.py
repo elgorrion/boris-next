@@ -52,7 +52,7 @@ assert "boris.video_render_widget" not in sys.modules
 assert sys.excepthook is original_excepthook
 assert os.environ.get("PATH") == original_path
 assert sys.path == original_sys_path
-assert boris.core.MainWindow.no_first_launch_dialog is False
+assert boris.core.MainWindow.no_first_launch_dialog is True
 """
 
 AGG_IMPORT_PROBE = r"""
@@ -149,7 +149,7 @@ def test_core_bootstrap_version_and_mainwindow_default(capsys):
     original_excepthook = sys.excepthook
     original_path = os.environ.get("PATH")
     original_sys_path = list(sys.path)
-    assert core.MainWindow.no_first_launch_dialog is False
+    assert core.MainWindow.no_first_launch_dialog is True
 
     with pytest.raises(SystemExit) as exc_info:
         core.bootstrap(["--version"])

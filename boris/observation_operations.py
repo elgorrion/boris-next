@@ -169,6 +169,8 @@ def _create_and_register_player(self, player_idx: int):
 def _cleanup_media_docks(self) -> None:
     """Shut down and detach all created media player docks."""
     _disconnect_media_signals(self)
+    if (stage := getattr(self, "studio_stage", None)) is not None:
+        stage.release_players()
     for idx, dock in enumerate(self.dw_player):
         _shutdown_mpv_player(dock.player, idx + 1, release_video_output=getattr(dock, "release_video_output", None))
         if hasattr(dock, "setObjectName"):
@@ -263,7 +265,10 @@ def close_observation(self, *, check_unpaired: bool = True) -> bool:
                     release_video_output=getattr(player_dock, "release_video_output", None),
                 )
 
-        self.verticalLayout_9.removeWidget(self.video_slider)
+        if (stage := getattr(self, "studio_stage", None)) is not None:
+            stage.unmount_video_slider(self.video_slider)
+        else:
+            self.verticalLayout_9.removeWidget(self.video_slider)
 
         if self.video_slider is not None:
             self.video_slider.setVisible(False)
@@ -298,6 +303,8 @@ def close_observation(self, *, check_unpaired: bool = True) -> bool:
         self._reset_playback_sync()
 
     if self.playerType in (cfg.MEDIA, cfg.IMAGES):
+        if (stage := getattr(self, "studio_stage", None)) is not None:
+            stage.release_players()
         for dw in self.dw_player:
             logger.info("remove dock widget")
             dw.setObjectName("")
@@ -329,6 +336,8 @@ def close_observation(self, *, check_unpaired: bool = True) -> bool:
     self.play_rate, self.playerType = 1, ""
 
     menu_options.update_menu(self)
+    if (stage := getattr(self, "studio_stage", None)) is not None:
+        stage.sync_state(self)
 
     logger.info(f"Observation {self.playerType} closed")
     return True
@@ -543,8 +552,11 @@ def load_observation(self, obs_id: str, mode: str = cfg.OBS_START) -> str:
 
     menu_options.update_menu(self)
     # title of dock widget  “  ”
-    self.dwEvents.setWindowTitle(f"Events for “{self.observationId}” observation")
+    if not getattr(self, "blind_mode_enabled", False):
+        self.dwEvents.setWindowTitle(f"Events for “{self.observationId}” observation")
     self.dw_info.setWindowTitle("Information")
+    if (stage := getattr(self, "studio_stage", None)) is not None:
+        stage.sync_state(self)
 
     logger.debug("end load observation")
     return ""
@@ -1482,6 +1494,8 @@ def new_observation(self, mode: str = cfg.NEW, obsId: str = "") -> None:
 
             self.load_tw_events(self.observationId)
             menu_options.update_menu(self)
+            if (stage := getattr(self, "studio_stage", None)) is not None:
+                stage.sync_state(self)
 
 
 def check_creation_date(self) -> tuple[int, dict]:
@@ -1544,6 +1558,8 @@ def initialize_new_media_observation(self) -> bool:
 
     for dw in (self.dwEthogram, self.dwSubjects, self.dwEvents, self.dw_info):
         dw.setVisible(True)
+    if getattr(self, "studio_stage", None) is not None:
+        self.dw_info.setVisible(False)
 
     ok, msg = project_functions.check_if_media_available(self.pj[cfg.OBSERVATIONS][self.observationId], self.projectFileName)
 
@@ -1582,8 +1598,10 @@ def initialize_new_media_observation(self) -> bool:
     self.video_slider.setMaximum(cfg.SLIDER_MAXIMUM)
     self.video_slider.sliderMoved.connect(self.video_slider_sliderMoved)
     self.video_slider.sliderReleased.connect(self.video_slider_sliderReleased)
-    # self.verticalLayout_3.addWidget(self.video_slider)
-    self.verticalLayout_9.addWidget(self.video_slider)
+    if (stage := getattr(self, "studio_stage", None)) is not None:
+        stage.mount_video_slider(self.video_slider)
+    else:
+        self.verticalLayout_9.addWidget(self.video_slider)
 
     # add all media files to media lists
     self.setDockOptions(QMainWindow.DockOption.AnimatedDocks | QMainWindow.DockOption.AllowNestedDocks)
@@ -1607,16 +1625,19 @@ def initialize_new_media_observation(self) -> bool:
         dw.setVisible(False)
         dw.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetFloatable | QDockWidget.DockWidgetFeature.DockWidgetMovable)
 
-        # place 4 players at the top of the main window and 4 at the bottom
-        self.addDockWidget(
-            Qt.DockWidgetArea.TopDockWidgetArea if i < 4 else Qt.DockWidgetArea.BottomDockWidgetArea,
-            dw,
-        )
+        if (stage := getattr(self, "studio_stage", None)) is not None:
+            stage.mount_media_players(self.dw_player)
+        else:
+            # place 4 players at the top of the main window and 4 at the bottom
+            self.addDockWidget(
+                Qt.DockWidgetArea.TopDockWidgetArea if i < 4 else Qt.DockWidgetArea.BottomDockWidgetArea,
+                dw,
+            )
 
-        # share the width of the dock area between the players (a new player is squeezed to its minimum width)
-        # the video widget can not display the video with a null width (macOS)
-        same_area = [dock for dock in self.dw_player if self.dockWidgetArea(dock) == self.dockWidgetArea(dw)]
-        self.resizeDocks(same_area, [self.width() // len(same_area)] * len(same_area), Qt.Orientation.Horizontal)
+            # share the width of the dock area between the players (a new player is squeezed to its minimum width)
+            # the video widget can not display the video with a null width (macOS)
+            same_area = [dock for dock in self.dw_player if self.dockWidgetArea(dock) == self.dockWidgetArea(dw)]
+            self.resizeDocks(same_area, [self.width() // len(same_area)] * len(same_area), Qt.Orientation.Horizontal)
 
         dw.setVisible(True)
 
@@ -1747,9 +1768,13 @@ def initialize_new_media_observation(self) -> bool:
         active_media = {self.current_media_path(int(p) - 1)[1] for p, ml in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE].items() if ml}
         cache_dir = self._audio_cache_dir() if hasattr(self, "_audio_cache_dir") else None
     for media, display_type in plot_display.items():
-        if cfg.SPECTROGRAM_PLOT not in display_type and cfg.WAVEFORM_PLOT not in display_type:
+        if not isinstance(media, str) or not media.strip():
+            continue
+        if not display_type or (cfg.SPECTROGRAM_PLOT not in display_type and cfg.WAVEFORM_PLOT not in display_type):
             continue
         media_full_path = project_functions.full_path(media, self.projectFileName)
+        if not media_full_path or not str(media_full_path).strip():
+            continue
         if not Path(media_full_path).is_file():
             QMessageBox.warning(self, cfg.programName, f"<b>{media_full_path}</b> file not found")
             continue
@@ -1913,7 +1938,11 @@ def initialize_new_media_observation(self) -> bool:
         self.load_behaviors_in_twEthogram(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILTERED_BEHAVIORS])
 
     # restore windows state: dockwidget positions ...
-    if self.saved_state is None:
+    first_layout = self.saved_state is None
+    if first_layout:
+        if getattr(self, "studio_stage", None) is not None:
+            self.dw_info.setVisible(False)
+            self.resizeDocks([self.dwEthogram, self.dwEvents], [320, 380], Qt.Orientation.Horizontal)
         self.saved_state = self.saveState()
         self.restoreState(self.saved_state)
     else:
@@ -1924,8 +1953,12 @@ def initialize_new_media_observation(self) -> bool:
             self.saved_state = self.saveState()
             self.restoreState(self.saved_state)
 
-    for player in self.dw_player:
-        player.setVisible(True)
+    if (stage := getattr(self, "studio_stage", None)) is not None:
+        self.dw_info.setVisible(False)
+        stage.mount_media_players(self.dw_player)
+    else:
+        for player in self.dw_player:
+            player.setVisible(True)
 
     # bring back on screen the floating players restored out of reach (e.g. monitor disconnected)
     QTimer.singleShot(0, lambda: gui_utilities.fit_floating_dock_widgets(self))
@@ -1956,6 +1989,8 @@ def initialize_new_live_observation(self):
 
     for dw in (self.dwEthogram, self.dwSubjects, self.dwEvents, self.dw_info):
         dw.setVisible(True)
+    if getattr(self, "studio_stage", None) is not None:
+        self.dw_info.setVisible(False)
 
     # button start enabled
     self.pb_live_obs.setEnabled(True)
@@ -2002,6 +2037,8 @@ def initialize_new_images_observation(self):
 
     for dw in (self.dwEthogram, self.dwSubjects, self.dwEvents, self.dw_info):
         dw.setVisible(True)
+    if getattr(self, "studio_stage", None) is not None:
+        self.dw_info.setVisible(False)
     # disable start live button
     self.pb_live_obs.setEnabled(False)
     self.w_live.setVisible(False)
@@ -2076,7 +2113,10 @@ def initialize_new_images_observation(self):
     from . import player_dock_widget
 
     self.dw_player.append(player_dock_widget.DW_player(i, self))
-    self.addDockWidget(Qt.DockWidgetArea.TopDockWidgetArea, self.dw_player[i])
+    if (stage := getattr(self, "studio_stage", None)) is not None:
+        stage.mount_image_player(self.dw_player[i])
+    else:
+        self.addDockWidget(Qt.DockWidgetArea.TopDockWidgetArea, self.dw_player[i])
     self.dw_player[i].setFeatures(QDockWidget.DockWidgetFeature.DockWidgetFloatable | QDockWidget.DockWidgetFeature.DockWidgetMovable)
 
     self.dw_player[i].setVisible(True)
@@ -2121,6 +2161,10 @@ def initialize_new_images_observation(self):
 
     self.extract_frame(self.dw_player[i])
     self.w_obs_info.setVisible(True)
+    if (stage := getattr(self, "studio_stage", None)) is not None:
+        self.dw_info.setVisible(False)
+        stage.mount_image_player(self.dw_player[i])
+        stage.sync_state(self)
 
     self.get_events_current_row()
 

@@ -1044,7 +1044,7 @@ class Ui_MainWindow(object):
         self.actionConfigure_twEvents_columns.setText(QCoreApplication.translate("MainWindow", u"Configure columns", None))
         self.actionRotate_current_video.setText(QCoreApplication.translate("MainWindow", u"Rotate video", None))
         self.action_deinterlace.setText(QCoreApplication.translate("MainWindow", u"Deinterlace", None))
-        self.action_cooccurence.setText(QCoreApplication.translate("MainWindow", u"Co-occurence", None))
+        self.action_cooccurence.setText(QCoreApplication.translate("MainWindow", u"Co-occurrence", None))
         self.action_create_observations.setText(QCoreApplication.translate("MainWindow", u"Create observations from media files", None))
         self.actionConfigure_tvevents_columns.setText(QCoreApplication.translate("MainWindow", u"Configure columns", None))
         self.actionAdd_frame_indexes.setText(QCoreApplication.translate("MainWindow", u"Add frame indexes", None))

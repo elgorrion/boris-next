@@ -73,7 +73,8 @@ class observationsList_widget(QDialog):
         self.setWindowTitle(f"Observations list - {cfg.programName}")
         self.label = QLabel("")
 
-        self.mode = cfg.SINGLE
+        self._mode = cfg.SINGLE
+        self._auto_selected_row0 = False
 
         self.lineEdit = QLineEdit(self)
         self.lineEdit.textChanged.connect(self.view_filter)
@@ -141,6 +142,7 @@ class observationsList_widget(QDialog):
         self.gridLayout.addLayout(hbox2, 3, 0, 1, 3)
 
         self.view.doubleClicked.connect(self.view_doubleClicked)
+        self.view.itemSelectionChanged.connect(self._update_action_buttons)
 
         self.view.setRowCount(len(self.data))
         if self.data:
@@ -158,6 +160,42 @@ class observationsList_widget(QDialog):
 
         self.view.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.label.setText(f"{self.view.rowCount()} observation{'s' * (self.view.rowCount() > 1)}")
+        self._ensure_single_selection()
+        self._update_action_buttons()
+
+    @property
+    def mode(self):
+        return self._mode
+
+    @mode.setter
+    def mode(self, value):
+        self._mode = value
+        if value == cfg.MULTIPLE:
+            if self._auto_selected_row0:
+                self.view.clearSelection()
+                self._auto_selected_row0 = False
+        else:
+            self._ensure_single_selection()
+        self._update_action_buttons()
+
+    def _has_selection(self) -> bool:
+        sel = self.view.selectionModel()
+        return bool(sel is not None and sel.selectedRows())
+
+    def _ensure_single_selection(self) -> None:
+        if self._mode != cfg.MULTIPLE and self.view.rowCount() > 0 and not self._has_selection():
+            self.view.selectRow(0)
+            self._auto_selected_row0 = True
+
+    def _update_action_buttons(self) -> None:
+        has_sel = self._has_selection()
+        for btn in (self.pbOpen, self.pbEdit, self.pbView, self.pbOk):
+            btn.setEnabled(has_sel)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._ensure_single_selection()
+        self._update_action_buttons()
 
     def view_doubleClicked(self, index):
         if self.mode == cfg.MULTIPLE:
@@ -194,15 +232,23 @@ class observationsList_widget(QDialog):
         self.close()
 
     def pbOk_clicked(self):
+        if not self._has_selection():
+            return
         self.done(1)
 
     def pbOpen_clicked(self):
+        if not self._has_selection():
+            return
         self.done(2)
 
     def pbEdit_clicked(self):
+        if not self._has_selection():
+            return
         self.done(3)
 
     def pbView_clicked(self):
+        if not self._has_selection():
+            return
         self.done(4)
 
     def set_item(self, r, c):
@@ -334,3 +380,5 @@ class observationsList_widget(QDialog):
             except Exception:
                 pass
         self.label.setText(f"{self.view.rowCount()} observation{'s' * (self.view.rowCount() > 1)}")
+        self._ensure_single_selection()
+        self._update_action_buttons()

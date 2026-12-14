@@ -1,0 +1,813 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ElGorrion
+"""Three-page central StudioStage (Welcome, Project Hub, MEDIA/LIVE/IMAGES Studio) and view-level Blind Mode."""
+
+from __future__ import annotations
+
+import contextlib
+import math
+import random
+import time
+from decimal import Decimal as dec
+from pathlib import Path
+from typing import Any
+
+from PySide6 import QtWidgets as qtw
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QFont, QIcon, QPixmap
+
+from . import config as cfg
+from . import gui_utilities, menu_options, project_functions, theme
+from . import utilities as util
+
+PAGE_WELCOME, PAGE_HUB, PAGE_STUDIO = 0, 1, 2
+STUDIO_MEDIA, STUDIO_LIVE, STUDIO_IMAGES, STUDIO_VIEWER = 0, 1, 2, 3
+SPEED_PRESETS: tuple[float, ...] = (0.25, 0.5, 1.0, 1.5, 2.0, 4.0)
+ZOOM_STEPS: tuple[float, ...] = (1.0, 2.0, 3.0)
+
+
+def format_mmss(seconds: float | dec | None) -> str:
+    """Format a non-negative duration in seconds as mm:ss (or h:mm:ss when >= 1 hour)."""
+    try:
+        total = round(float(seconds)) if seconds is not None else 0
+    except (TypeError, ValueError):
+        return "—"
+    if total <= 0:
+        return "—"
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def format_timecode_ms(seconds: float | dec | None) -> str:
+    """Format seconds as fixed-width HH:MM:SS.mmm for the studio transport readout."""
+    try:
+        val = max(0.0, float(seconds)) if seconds is not None else 0.0
+    except (TypeError, ValueError):
+        return "00:00:00.000"
+    if math.isnan(val) or math.isinf(val):
+        return "00:00:00.000"
+    sec_total, ms = divmod(round(val * 1000), 1000)
+    h, rem = divmod(sec_total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
+
+
+def _no_focus(w: Any) -> Any:
+    w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    return w
+
+
+def _box(cls, parent: qtw.QWidget | None = None, margins: tuple[int, int, int, int] = (0, 0, 0, 0), spacing: int = 4):
+    lay = cls(parent) if parent is not None else cls()
+    lay.setContentsMargins(*margins)
+    lay.setSpacing(spacing)
+    return lay
+
+
+def _label(text: str, parent: qtw.QWidget, *, pt: int = 0, bold: bool = False, mono: bool = False, wrap: bool = False, center: bool = False, name: str = "") -> qtw.QLabel:
+    lb = qtw.QLabel(text, parent)
+    if name:
+        lb.setObjectName(name)
+    if mono:
+        lb.setFont(theme.tabular_monospace_font(point_size=pt or 10))
+    elif pt or bold:
+        f = QFont(lb.font())
+        if pt:
+            f.setPointSize(pt)
+        f.setBold(bold)
+        lb.setFont(f)
+    if wrap:
+        lb.setWordWrap(True)
+    if center:
+        lb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    return lb
+
+
+def _centered_card(parent: qtw.QWidget, card: qtw.QWidget, margin: int = 24) -> None:
+    outer = _box(qtw.QVBoxLayout, parent, (margin, margin, margin, margin), 0)
+    row = _box(qtw.QHBoxLayout, spacing=0)
+    row.addStretch(1)
+    row.addWidget(card)
+    row.addStretch(1)
+    outer.addStretch(1)
+    outer.addLayout(row)
+    outer.addStretch(1)
+
+
+def _obs_duration_seconds(obs: dict[str, Any]) -> float:
+    if obs.get(cfg.TYPE) == cfg.MEDIA:
+        lengths = obs.get(cfg.MEDIA_INFO, {}).get(cfg.LENGTH, {})
+        if (total := sum(float(lengths.get(fp, 0) or 0) for fp in obs.get(cfg.FILE, {}).get(cfg.PLAYER1, []))) > 0:
+            return total
+    valid = [float(ev[0]) for ev in obs.get(cfg.EVENTS, ()) if ev and not dec(str(ev[0])).is_nan()]
+    return max(valid) if valid else 0.0
+
+
+def _obs_media_status(obs: dict[str, Any], project_file: str) -> tuple[str, bool]:
+    obs_type = obs.get(cfg.TYPE, "")
+    if obs_type == cfg.LIVE:
+        return "Live", False
+    if obs_type == cfg.IMAGES:
+        dirs = obs.get(cfg.DIRECTORIES_LIST, [])
+        ok = bool(dirs) and all(Path(project_functions.full_path(d, project_file)).is_dir() for d in dirs)
+        return ("Ready", False) if ok else ("Missing", True)
+    paths = [fp for plist in obs.get(cfg.FILE, {}).values() for fp in (plist or ()) if isinstance(fp, str) and fp.strip()]
+    ok = bool(paths) and all(Path(project_functions.full_path(fp, project_file)).is_file() for fp in paths)
+    return ("Ready", False) if ok else ("Missing", True)
+
+
+def _obs_status_label(obs_id: str, obs: dict[str, Any], ethogram: dict[str, Any], duration_s: float) -> str:
+    events = obs.get(cfg.EVENTS, ())
+    if not events:
+        return "Not started"
+    if not project_functions.check_state_events_obs(obs_id, ethogram, obs, cfg.HHMMSS)[0]:
+        return "Unpaired"
+    if obs.get(cfg.TYPE) == cfg.MEDIA and duration_s > 0:
+        valid = [float(ev[0]) for ev in events if ev and not dec(str(ev[0])).is_nan()]
+        if valid and max(valid) < duration_s * 0.9:
+            return "In progress"
+    return "Complete"
+
+
+class StudioStage(qtw.QStackedWidget):
+    """Central 3-page workspace (Welcome, Project Hub, MEDIA/LIVE/IMAGES Studio) with view-level Blind Mode."""
+
+    def __init__(self, window: Any) -> None:
+        super().__init__(window.centralwidget)
+        self._win = window
+        self.setObjectName("studioStage")
+        self._mounted_players: list[qtw.QDockWidget] = []
+        self._mounted_slider: qtw.QSlider | None = None
+        self._blind_aliases: dict[str, str] = {}
+        self._blind_project_sig: tuple[str, ...] = ()
+        self._replay_stop_at: float | None = None
+        self._pre_slowmo_rate, self._img_zoom_idx, self._save_state, self._last_saved_ts = 1.0, 0, "idle", 0.0
+        self._save_age_timer = QTimer(self)
+        self._save_age_timer.setInterval(5000)
+        self._save_age_timer.timeout.connect(self._refresh_save_pill_text)
+
+        self._build_welcome_page()
+        self._build_hub_page()
+        self._build_studio_page()
+        self._install_status_pills()
+        self.setCurrentIndex(PAGE_WELCOME)
+        window.blind_mode_enabled = False
+        if (pers := getattr(window, "persistence", None)) is not None and hasattr(pers, "save_state_changed"):
+            pers.save_state_changed.connect(self.on_save_state_changed)
+        window.destroyed.connect(self._save_age_timer.stop)
+
+    # --- Page 0: Welcome ---
+    def _build_welcome_page(self) -> None:
+        self.page_welcome = qtw.QWidget(self)
+        self.page_welcome.setObjectName("studioWelcome")
+        card = qtw.QFrame(self.page_welcome)
+        card.setObjectName("studioWelcomeCard")
+        card.setMaximumWidth(620)
+        lay = _box(qtw.QVBoxLayout, card, (28, 24, 28, 24), 12)
+        lay.addWidget(_label("BORIS-next", card, pt=22, bold=True))
+        lay.addWidget(_label("Local-first behavioral observation studio — media stays on your machine", card, wrap=True))
+
+        btn_row = _box(qtw.QHBoxLayout, spacing=10)
+        self.btn_welcome_open = qtw.QPushButton("Open Project", card, objectName="studioWelcomePrimary")
+        self.btn_welcome_open.clicked.connect(self._win.open_project_activated)
+        self.btn_welcome_new = qtw.QPushButton("New Project", card, objectName="studioWelcomeSecondary")
+        self.btn_welcome_new.clicked.connect(self._win.new_project_activated)
+        for b in (self.btn_welcome_open, self.btn_welcome_new):
+            btn_row.addWidget(b)
+        btn_row.addStretch(1)
+        lay.addLayout(btn_row)
+
+        self.recent_container = qtw.QWidget(card)
+        rlay = _box(qtw.QVBoxLayout, self.recent_container, (0, 6, 0, 0), 4)
+        rlay.addWidget(_label("Recent Projects", self.recent_container, bold=True))
+        self.recent_list = qtw.QListWidget(self.recent_container)
+        self.recent_list.setMaximumHeight(160)
+        self.recent_list.itemClicked.connect(self._open_recent_item)
+        self.recent_list.itemActivated.connect(self._open_recent_item)
+        rlay.addWidget(self.recent_list)
+        lay.addWidget(self.recent_container)
+        lay.addWidget(_label("Space: Play/Pause · ←/→: ±1 frame · Shift+←/→: ±1s · Ctrl+K: Commands", card, wrap=True))
+        _centered_card(self.page_welcome, card)
+        self.addWidget(self.page_welcome)
+
+    def _open_recent_item(self, item: qtw.QListWidgetItem) -> None:
+        if path := item.data(Qt.ItemDataRole.UserRole):
+            self._win.open_project_file(path)
+
+    def refresh_recent_projects(self) -> None:
+        self.recent_list.clear()
+        recents = [p for p in (getattr(self._win, "recent_projects", None) or ()) if p and Path(p).is_file()]
+        for p in recents:
+            item = qtw.QListWidgetItem(f"{Path(p).name}  —  {Path(p).parent}")
+            item.setData(Qt.ItemDataRole.UserRole, p)
+            item.setToolTip(p)
+            self.recent_list.addItem(item)
+        self.recent_container.setVisible(bool(recents))
+
+    # --- Page 1: Project Hub Work Queue + Blind Mode ---
+    def _build_hub_page(self) -> None:
+        self.page_hub = qtw.QWidget(self, objectName="studioHub")
+        lay = _box(qtw.QVBoxLayout, self.page_hub, (16, 12, 16, 12), 10)
+        hdr = _box(qtw.QHBoxLayout, spacing=8)
+        self.lb_hub_title = _label("Project", self.page_hub, pt=15, bold=True)
+        self.lb_hub_count = qtw.QLabel("0 observations", self.page_hub)
+        hdr.addWidget(self.lb_hub_title)
+        hdr.addWidget(self.lb_hub_count)
+        hdr.addStretch(1)
+
+        def _hbtn(text: str, cb, *, checkable: bool = False, tip: str = "") -> qtw.QPushButton:
+            b = qtw.QPushButton(text, self.page_hub, checkable=checkable, toolTip=tip)
+            (b.toggled if checkable else b.clicked).connect(cb)
+            hdr.addWidget(b)
+            return b
+
+        self.btn_hub_new_obs = _hbtn("+ New Observation", lambda: self._win.actionNew_observation.trigger())
+        self.btn_hub_edit_ethogram = _hbtn("Edit Ethogram", lambda: self._win.actionEdit_project.trigger())
+        self.btn_hub_time_budget = _hbtn("Time Budget", lambda: self._win.actionTime_budget.trigger())
+        self.btn_blind_mode = _hbtn("Blind Mode", self.set_blind_mode, checkable=True, tip="Mask observation IDs, filenames, and variables while coding (view-only)")
+        self.btn_hub_next_uncoded = _hbtn("Open Next Uncoded (Random)", lambda: self.open_next_uncoded_random())
+        lay.addLayout(hdr)
+
+        self.hub_relink_banner = qtw.QFrame(self.page_hub, objectName="studioHubBanner")
+        bl = _box(qtw.QHBoxLayout, self.hub_relink_banner, (10, 6, 10, 6), 8)
+        self.lb_hub_relink = qtw.QLabel("", self.hub_relink_banner)
+        self.btn_hub_relink = qtw.QPushButton("Relink Media", self.hub_relink_banner)
+        self.btn_hub_relink.clicked.connect(self._relink_media_clicked)
+        bl.addWidget(self.lb_hub_relink, 1)
+        bl.addWidget(self.btn_hub_relink)
+        self.hub_relink_banner.setVisible(False)
+        lay.addWidget(self.hub_relink_banner)
+
+        self.hub_table = qtw.QTableWidget(0, 7, self.page_hub)
+        self.hub_table.setHorizontalHeaderLabels(["Observation", "Status", "Type", "Duration", "Events", "Media", "Variables"])
+        self.hub_table.setSelectionBehavior(qtw.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.hub_table.setSelectionMode(qtw.QAbstractItemView.SelectionMode.SingleSelection)
+        self.hub_table.setEditTriggers(qtw.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.hub_table.setAlternatingRowColors(True)
+        self.hub_table.verticalHeader().setVisible(False)
+        self.hub_table.horizontalHeader().setStretchLastSection(True)
+        self.hub_table.horizontalHeader().setSectionResizeMode(0, qtw.QHeaderView.ResizeMode.Stretch)
+        self.hub_table.itemSelectionChanged.connect(self._update_hub_buttons)
+        self.hub_table.cellDoubleClicked.connect(lambda row, _col: self._open_hub_row(row))
+        lay.addWidget(self.hub_table, 1)
+
+        footer = _box(qtw.QHBoxLayout)
+        footer.addStretch(1)
+        self.btn_hub_open = qtw.QPushButton("Open", self.page_hub, enabled=False)
+        self.btn_hub_open.clicked.connect(lambda: self._open_hub_row(self.hub_table.currentRow()))
+        footer.addWidget(self.btn_hub_open)
+        lay.addLayout(footer)
+        self.addWidget(self.page_hub)
+
+    def _ensure_blind_aliases(self, *, seed: int | None = None) -> None:
+        obs_ids = sorted((getattr(self._win, "pj", None) or {}).get(cfg.OBSERVATIONS, {}).keys())
+        if seed is None and tuple(obs_ids) == self._blind_project_sig and len(self._blind_aliases) == len(obs_ids):
+            return
+        shuffled = list(obs_ids)
+        (random.Random(seed) if seed is not None else random.Random()).shuffle(shuffled)
+        self._blind_aliases = {oid: f"Blind #{i + 1:02d}" for i, oid in enumerate(shuffled)}
+        self._blind_project_sig = tuple(obs_ids)
+
+    def blind_label_for(self, obs_id: str) -> str:
+        if not getattr(self._win, "blind_mode_enabled", False):
+            return obs_id
+        self._ensure_blind_aliases()
+        return self._blind_aliases.get(obs_id, "Blind #00")
+
+    def set_blind_mode(self, enabled: bool, *, seed: int | None = None) -> None:
+        enabled = bool(enabled)
+        self._win.blind_mode_enabled = enabled
+        if enabled:
+            self._ensure_blind_aliases(seed=seed)
+        if self.btn_blind_mode.isChecked() != enabled:
+            self.btn_blind_mode.blockSignals(True)
+            self.btn_blind_mode.setChecked(enabled)
+            self.btn_blind_mode.blockSignals(False)
+        self.lb_blind_pill.setVisible(enabled)
+        menu_options.update_windows_title(self._win)
+        if getattr(self._win, "project", False) and not getattr(self._win, "observationId", ""):
+            self.refresh_hub()
+
+    def pick_next_uncoded_random(self, *, seed: int | None = None) -> str | None:
+        obs_map = (getattr(self._win, "pj", None) or {}).get(cfg.OBSERVATIONS, {})
+        uncoded = sorted(oid for oid, obs in obs_map.items() if not obs.get(cfg.EVENTS))
+        return (random.Random(seed) if seed is not None else random).choice(uncoded) if uncoded else None
+
+    def open_next_uncoded_random(self, *, seed: int | None = None) -> str | None:
+        if not (obs_id := self.pick_next_uncoded_random(seed=seed)):
+            self._win.statusbar.showMessage("All observations already have coded events", 4000)
+            return None
+        from . import observation_operations
+
+        observation_operations.load_observation(self._win, obs_id, cfg.OBS_START)
+        return obs_id
+
+    def _relink_media_clicked(self) -> None:
+        from . import workspace_ux
+
+        workspace_ux.relink_missing_media_action(self._win)
+        self.refresh_hub()
+
+    def _update_hub_buttons(self) -> None:
+        sel = self.hub_table.selectionModel()
+        self.btn_hub_open.setEnabled(bool(sel is not None and sel.selectedRows()))
+
+    def _open_hub_row(self, row: int) -> None:
+        if 0 <= row < self.hub_table.rowCount() and (item := self.hub_table.item(row, 0)) is not None and (obs_id := item.data(Qt.ItemDataRole.UserRole)):
+            from . import observation_operations
+
+            observation_operations.load_observation(self._win, obs_id, cfg.OBS_START)
+
+    def refresh_hub(self) -> None:
+        pj = getattr(self._win, "pj", None) or {}
+        obs_map, ethogram = pj.get(cfg.OBSERVATIONS, {}), pj.get(cfg.ETHOGRAM, {})
+        proj_file, blind = getattr(self._win, "projectFileName", "") or "", bool(getattr(self._win, "blind_mode_enabled", False))
+        if blind:
+            self._ensure_blind_aliases()
+            proj_title, ordered_ids = "Blind Session", sorted(obs_map.keys(), key=lambda oid: self._blind_aliases.get(oid, oid))
+        else:
+            proj_title = pj.get(cfg.PROJECT_NAME) or (Path(proj_file).stem if proj_file else "Unnamed project")
+            ordered_ids = sorted(obs_map.keys())
+        n = len(ordered_ids)
+        self.lb_hub_title.setText(proj_title)
+        self.lb_hub_count.setText(f"{n} observation{'s' * (n != 1)}")
+        self.btn_hub_time_budget.setEnabled(n > 0)
+        self.btn_hub_next_uncoded.setEnabled(any(not obs_map[oid].get(cfg.EVENTS) for oid in ordered_ids))
+        missing_count = 0
+        self.hub_table.setRowCount(n)
+        for row, oid in enumerate(ordered_ids):
+            obs = obs_map[oid]
+            dur_s = _obs_duration_seconds(obs)
+            media_lbl, is_missing = _obs_media_status(obs, proj_file)
+            missing_count += int(is_missing)
+            iv_text = ", ".join(f"{k}={v}" for k, v in (obs.get(cfg.INDEPENDENT_VARIABLES) or {}).items() if str(v).strip()) or "—"
+            vals = (
+                self.blind_label_for(oid), _obs_status_label(oid, obs, ethogram, dur_s), str(obs.get(cfg.TYPE, "")),
+                format_mmss(dur_s), str(len(obs.get(cfg.EVENTS, ()))), "Masked" if blind else media_lbl, "Masked" if blind else iv_text,
+            )
+            for col, text in enumerate(vals):
+                cell = qtw.QTableWidgetItem(text)
+                if col == 0:
+                    cell.setData(Qt.ItemDataRole.UserRole, oid)
+                self.hub_table.setItem(row, col, cell)
+        self.lb_hub_relink.setText(f"{missing_count} observation{'s' * (missing_count != 1)} have missing media files.")
+        self.hub_relink_banner.setVisible(bool(missing_count and not blind))
+        if n > 0 and self.hub_table.currentRow() < 0:
+            self.hub_table.selectRow(0)
+        self._update_hub_buttons()
+
+    # --- Page 2: Observation Studio (MEDIA / LIVE / IMAGES / VIEWER) ---
+    def _build_studio_page(self) -> None:
+        self.page_studio = qtw.QWidget(self, objectName="studioPage")
+        self.studio_stack = qtw.QStackedWidget(self.page_studio)
+        _box(qtw.QVBoxLayout, self.page_studio, spacing=0).addWidget(self.studio_stack, 1)
+        self._build_media_subpage()
+        self._build_live_subpage()
+        self._build_images_subpage()
+        self._build_viewer_subpage()
+        self.addWidget(self.page_studio)
+
+    def _build_media_subpage(self) -> None:
+        self.page_media = qtw.QWidget(self.studio_stack)
+        mlay = _box(qtw.QVBoxLayout, self.page_media, spacing=0)
+        self.media_stage = qtw.QWidget(self.page_media, objectName="studioMediaStage")
+        self.media_stage.setSizePolicy(qtw.QSizePolicy.Policy.Expanding, qtw.QSizePolicy.Policy.Expanding)
+        self.media_grid = qtw.QGridLayout(self.media_stage)
+        self.media_grid.setContentsMargins(4, 4, 4, 4)
+        self.media_grid.setSpacing(4)
+        mlay.addWidget(self.media_stage, 1)
+
+        self.transport_bar = qtw.QWidget(self.page_media, objectName="studioTransportBar")
+        tlay = _box(qtw.QVBoxLayout, self.transport_bar, (8, 4, 8, 6), 4)
+        self.scrub_layout = _box(qtw.QHBoxLayout, spacing=0)
+        tlay.addLayout(self.scrub_layout)
+        ctrl = _box(qtw.QHBoxLayout, spacing=4)
+
+        def _tbtn(label: str, tip: str, cb, *, checkable: bool = False) -> qtw.QToolButton:
+            b = _no_focus(qtw.QToolButton(self.transport_bar, text=label, toolTip=tip, checkable=checkable))
+            b.clicked.connect(cb)
+            ctrl.addWidget(b)
+            return b
+
+        self.btn_play = _tbtn("Play", "Play / Pause (Space)", lambda: self._win.play_activated())
+        self.btn_play.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_back_5s = _tbtn("−5s", "Jump backward 5 s", lambda: self.seek_relative(-5.0))
+        self.btn_back_1s = _tbtn("−1s", "Jump backward 1 s (Shift+←)", lambda: self.seek_relative(-1.0))
+        self.btn_prev_frame = _tbtn("◂1f", "Previous frame (←)", lambda: self._win.previous_frame())
+        self.btn_next_frame = _tbtn("1f▸", "Next frame (→)", lambda: self._win.next_frame())
+        self.btn_fwd_1s = _tbtn("+1s", "Jump forward 1 s (Shift+→)", lambda: self.seek_relative(1.0))
+        self.btn_fwd_5s = _tbtn("+5s", "Jump forward 5 s", lambda: self.seek_relative(5.0))
+        self.btn_replay_snippet = _tbtn("±1.5s", "Replay selected event (±1.5 s) and pause", self.replay_selected_snippet)
+        self.lb_studio_timecode = _label("00:00:00.000 / 00:00:00.000 · #0", self.transport_bar, pt=10, mono=True, name="studioTimecode")
+        ctrl.addWidget(self.lb_studio_timecode)
+        ctrl.addStretch(1)
+
+        self.cb_speed = _no_focus(qtw.QComboBox(self.transport_bar, toolTip="Playback speed"))
+        for rate in SPEED_PRESETS:
+            self.cb_speed.addItem(f"{rate:g}×", rate)
+        self.cb_speed.setCurrentIndex(SPEED_PRESETS.index(1.0))
+        self.cb_speed.currentIndexChanged.connect(lambda i: self.set_play_rate(float(r)) if (r := self.cb_speed.itemData(i)) is not None else None)
+        ctrl.addWidget(self.cb_speed)
+        self.btn_slowmo = _tbtn("0.5×", "Toggle 0.5× / 1× slow motion (Q)", self.toggle_slowmo, checkable=True)
+        self.btn_zoom = _tbtn("1×", "Cycle video zoom (1× / 2× / 3×)", self.cycle_zoom)
+        self.btn_offset = _tbtn("Offset", "Adjust multi-camera player time offsets", self._open_player_offset)
+        self.btn_offset.setVisible(False)
+        self.btn_snapshot = _tbtn("Snap", "Save video snapshot", self._take_snapshot)
+        self.btn_mute = _tbtn("Mute", "Toggle mute on active player", self._toggle_active_mute)
+
+        self.sl_volume = _no_focus(qtw.QSlider(Qt.Orientation.Horizontal, self.transport_bar, toolTip="Active player volume"))
+        self.sl_volume.setRange(0, 100)
+        self.sl_volume.setValue(50)
+        self.sl_volume.setMaximumWidth(80)
+        self.sl_volume.sliderMoved.connect(self._on_volume_slider_moved)
+        ctrl.addWidget(self.sl_volume)
+        tlay.addLayout(ctrl)
+        mlay.addWidget(self.transport_bar, 0)
+        self.studio_stack.addWidget(self.page_media)
+
+    def _build_live_subpage(self) -> None:
+        self.page_live = qtw.QWidget(self.studio_stack)
+        card = qtw.QFrame(self.page_live, objectName="studioLiveStage")
+        card.setMaximumWidth(560)
+        clay = _box(qtw.QVBoxLayout, card, (32, 28, 32, 28), 14)
+        self.lb_live_timer = _label("00:00:00.000", card, pt=48, mono=True, center=True)
+        self.lb_live_scan = _label("", card, center=True)
+        self.lb_live_scan.setVisible(False)
+        self.btn_live_toggle = _no_focus(qtw.QPushButton("Start live observation", card, objectName="studioWelcomePrimary"))
+        self.btn_live_toggle.setMinimumHeight(46)
+        self.btn_live_toggle.clicked.connect(lambda: self._win.start_live_observation())
+        for w in (
+            _label("LIVE OBSERVATION", card, center=True), self.lb_live_timer, self.lb_live_scan,
+            self.btn_live_toggle, _label("Press Space to start or stop · Use ethogram keys to log events", card, wrap=True, center=True),
+        ):
+            clay.addWidget(w)
+        _centered_card(self.page_live, card)
+        self.studio_stack.addWidget(self.page_live)
+
+    def _build_images_subpage(self) -> None:
+        self.page_images = qtw.QWidget(self.studio_stack)
+        ilay = _box(qtw.QVBoxLayout, self.page_images, spacing=0)
+        self.image_stage = qtw.QWidget(self.page_images, objectName="studioImageStage")
+        self.image_stage.setSizePolicy(qtw.QSizePolicy.Policy.Expanding, qtw.QSizePolicy.Policy.Expanding)
+        self.image_grid = qtw.QGridLayout(self.image_stage)
+        self.image_grid.setContentsMargins(4, 4, 4, 4)
+        ilay.addWidget(self.image_stage, 1)
+
+        self.images_bar = qtw.QWidget(self.page_images, objectName="studioImagesBar")
+        bar = _box(qtw.QHBoxLayout, self.images_bar, (8, 6, 8, 6), 6)
+
+        def _ibtn(label: str, tip: str, cb) -> qtw.QPushButton:
+            b = _no_focus(qtw.QPushButton(label, self.images_bar, toolTip=tip))
+            b.clicked.connect(cb)
+            bar.addWidget(b)
+            return b
+
+        self.btn_img_prev_dir = _ibtn("Prev Folder", "Previous image directory (Page Down)", lambda: self._win.previous_media_file())
+        self.btn_img_prev = _ibtn("Prev Image", "Previous image (←)", lambda: self._win.previous_frame())
+        self.btn_img_next = _ibtn("Next Image", "Next image (→)", lambda: self._win.next_frame())
+        self.btn_img_next_dir = _ibtn("Next Folder", "Next image directory (Page Up)", lambda: self._win.next_media_file())
+        self.lb_images_info = _label("Image 0 / 0", self.images_bar, pt=10, mono=True)
+        bar.addWidget(self.lb_images_info)
+        bar.addStretch(1)
+        self.btn_img_zoom = _ibtn("Fit", "Cycle image zoom", self._cycle_image_zoom)
+        self.btn_img_snapshot = _ibtn("Snap", "Save copy of current image", self._take_snapshot)
+        ilay.addWidget(self.images_bar, 0)
+        self.studio_stack.addWidget(self.page_images)
+
+    def _build_viewer_subpage(self) -> None:
+        self.page_viewer = qtw.QWidget(self.studio_stack)
+        box = qtw.QWidget(self.page_viewer)
+        vlay = _box(qtw.QVBoxLayout, box, spacing=10)
+        self.lb_viewer_info = _label("View-only observation mode", box, center=True)
+        btn_close = _no_focus(qtw.QPushButton("Close Observation", box))
+        btn_close.clicked.connect(lambda: self._win.actionClose_observation.trigger())
+        vlay.addWidget(self.lb_viewer_info)
+        vlay.addWidget(btn_close, alignment=Qt.AlignmentFlag.AlignCenter)
+        _centered_card(self.page_viewer, box)
+        self.studio_stack.addWidget(self.page_viewer)
+
+    # --- Save-State & Blind-Mode Status Pills ---
+    def _install_status_pills(self) -> None:
+        self.lb_blind_pill = _label("Blind Mode", self._win, name="studioBlindPill")
+        self.lb_blind_pill.setVisible(False)
+        self.lb_save_state = _label("", self._win, name="studioSavePill")
+        self.lb_save_state.setProperty("saveState", "idle")
+        self.lb_save_state.setVisible(False)
+        self._win.lb_save_state = self.lb_save_state
+        if hasattr(self._win, "statusbar"):
+            self._win.statusbar.addPermanentWidget(self.lb_blind_pill)
+            self._win.statusbar.addPermanentWidget(self.lb_save_state)
+
+    def on_save_state_changed(self, state: str, ts: float) -> None:
+        self._save_state, self._last_saved_ts = state, ts
+        self.lb_save_state.setProperty("saveState", state)
+        with contextlib.suppress(RuntimeError):
+            self.lb_save_state.style().unpolish(self.lb_save_state)
+            self.lb_save_state.style().polish(self.lb_save_state)
+        self._refresh_save_pill_text()
+        if state == "saved" and ts > 0 and getattr(self._win, "project", False):
+            if not self._save_age_timer.isActive():
+                self._save_age_timer.start()
+        else:
+            self._save_age_timer.stop()
+
+    def _refresh_save_pill_text(self) -> None:
+        if self._save_state == "idle" or not getattr(self._win, "project", False):
+            self.lb_save_state.setVisible(False)
+            self.lb_save_state.setText("")
+            self._save_age_timer.stop()
+            return
+        self.lb_save_state.setVisible(True)
+        labels = {"saving": "● Saving…", "unsaved": "● Unsaved", "failed": "● Save failed"}
+        if self._save_state == "saved":
+            if self._last_saved_ts > 0:
+                age = max(0, int(time.time() - self._last_saved_ts))
+                self.lb_save_state.setText(f"● Saved · {f'{age} s ago' if age < 60 else f'{age // 60} m ago'}")
+            else:
+                self.lb_save_state.setText("● Saved")
+        elif self._save_state in labels:
+            self.lb_save_state.setText(labels[self._save_state])
+
+    # --- Mounting & Player Lifecycle ---
+    def mount_video_slider(self, slider: qtw.QSlider) -> None:
+        self.unmount_video_slider()
+        self._mounted_slider = _no_focus(slider)
+        self.scrub_layout.addWidget(slider, 1)
+        slider.setVisible(True)
+
+    def unmount_video_slider(self, slider: qtw.QSlider | None = None) -> None:
+        if (target := slider or self._mounted_slider) is not None:
+            self.scrub_layout.removeWidget(target)
+        if target is self._mounted_slider or slider is None:
+            self._mounted_slider = None
+
+    def release_players(self) -> None:
+        for grid in (self.media_grid, self.image_grid):
+            while grid.count():
+                if (item := grid.takeAt(0)) and (w := item.widget()) is not None:
+                    w.setParent(None)
+        self._mounted_players, self._replay_stop_at = [], None
+
+    def mount_media_players(self, players: list[qtw.QDockWidget]) -> None:
+        self.setCurrentIndex(PAGE_STUDIO)
+        self.studio_stack.setCurrentIndex(STUDIO_MEDIA)
+        for grid in (self.media_grid, self.image_grid):
+            while grid.count():
+                grid.takeAt(0)
+        self._mounted_players, n = list(players), len(players)
+        cols = 1 if n <= 1 else (2 if n <= 4 else (3 if n <= 6 else 4))
+        for idx, dw in enumerate(players):
+            dw.setFloating(False)
+            dw.setTitleBarWidget(qtw.QWidget(dw))
+            dw.setSizePolicy(qtw.QSizePolicy.Policy.Expanding, qtw.QSizePolicy.Policy.Expanding)
+            if hasattr(dw, "hlayout"):
+                dw.hlayout.setContentsMargins(0, 0, 0, 0)
+            self.media_grid.addWidget(dw, *divmod(idx, cols))
+            dw.setVisible(True)
+        self.btn_offset.setVisible(n > 1)
+        self.sync_active_player()
+
+    def mount_image_player(self, dw: qtw.QDockWidget) -> None:
+        self.setCurrentIndex(PAGE_STUDIO)
+        self.studio_stack.setCurrentIndex(STUDIO_IMAGES)
+        self.release_players()
+        dw.setFloating(False)
+        dw.setTitleBarWidget(qtw.QWidget(dw))
+        dw.setSizePolicy(qtw.QSizePolicy.Policy.Expanding, qtw.QSizePolicy.Policy.Expanding)
+        self.image_grid.addWidget(dw, 0, 0)
+        self._mounted_players = [dw]
+        dw.setVisible(True)
+
+    # --- Transport & Studio Controls ---
+    def _active_idx(self) -> int:
+        return min(max(0, getattr(self._win, "current_player", 0)), len(self._win.dw_player) - 1)
+
+    def seek_relative(self, delta_s: float) -> None:
+        win = self._win
+        if getattr(win, "playerType", "") != cfg.MEDIA or not getattr(win, "dw_player", None):
+            return
+        self._replay_stop_at = None
+        cur = win.getLaps()
+        target = max(dec(0), (dec(0) if cur is None or cur.is_nan() else cur) + dec(str(delta_s)))
+        if getattr(win.dw_player[0], "media_durations", None) and (total := dec(sum(win.dw_player[0].media_durations)) / dec(1000)) > 0:
+            target = min(total, target)
+        win.seek_mediaplayer(target)
+
+    def replay_selected_snippet(self) -> None:
+        win = self._win
+        if getattr(win, "playerType", "") != cfg.MEDIA or not getattr(win, "dw_player", None):
+            return
+        store, sel = getattr(win, "event_store", None), win.tv_events.selectionModel()
+        if store is None or not store.events or sel is None or not sel.selectedRows():
+            return
+        model, p_row = win.tv_events.model(), sel.selectedRows()[0].row()
+        src_row = model.map_proxy_to_source(p_row) if hasattr(model, "map_proxy_to_source") else p_row
+        if not (0 <= src_row < len(store.events)) or (t_val := dec(str((ev := store.events[src_row])[cfg.EVENT_TIME_FIELD_IDX]))).is_nan():
+            return
+        t_start = t_end = float(t_val)
+        if (code := ev[cfg.EVENT_BEHAVIOR_FIELD_IDX]) in set(getattr(win, "state_behaviors_codes", ()) or ()):
+            key = (ev[cfg.EVENT_SUBJECT_FIELD_IDX], code, ev[cfg.EVENT_MODIFIER_FIELD_IDX])
+            for nxt in store.events[src_row + 1 :]:
+                if (nxt[cfg.EVENT_SUBJECT_FIELD_IDX], nxt[cfg.EVENT_BEHAVIOR_FIELD_IDX], nxt[cfg.EVENT_MODIFIER_FIELD_IDX]) == key:
+                    if not (t_nxt := dec(str(nxt[cfg.EVENT_TIME_FIELD_IDX]))).is_nan():
+                        t_end = float(t_nxt)
+                    break
+        offset = float(win.pj.get(cfg.OBSERVATIONS, {}).get(win.observationId, {}).get(cfg.TIME_OFFSET, 0) or 0)
+        seek_start = max(0.0, t_start - 1.5 - offset)
+        self._replay_stop_at = max(seek_start + 0.1, t_end + 1.5 - offset)
+        win.seek_mediaplayer(dec(f"{seek_start:.3f}"))
+        win.play_video()
+
+    def set_play_rate(self, rate: float) -> None:
+        win = self._win
+        if getattr(win, "playerType", "") != cfg.MEDIA or not getattr(win, "dw_player", None):
+            return
+        win.play_rate = float(rate)
+        for dw in win.dw_player:
+            dw.player.speed = win.play_rate
+        from . import video_operations
+
+        video_operations.display_play_rate(win)
+
+    def can_use_slowmo_key(self, ch: str) -> bool:
+        pj = getattr(self._win, "pj", None) or {}
+        return not any(b.get(cfg.BEHAVIOR_KEY) == ch for b in pj.get(cfg.ETHOGRAM, {}).values()) and not any(
+            s.get(cfg.SUBJECT_KEY) == ch for s in pj.get(cfg.SUBJECTS, {}).values()
+        )
+
+    def toggle_slowmo(self) -> None:
+        if getattr(self._win, "playerType", "") != cfg.MEDIA:
+            return
+        cur = float(getattr(self._win, "play_rate", 1.0))
+        if abs(cur - 0.5) < 0.01:
+            target = self._pre_slowmo_rate if abs(self._pre_slowmo_rate - 0.5) >= 0.01 else 1.0
+        else:
+            self._pre_slowmo_rate, target = cur, 0.5
+        self.set_play_rate(target)
+
+    def cycle_zoom(self) -> None:
+        win = self._win
+        if getattr(win, "playerType", "") != cfg.MEDIA or not getattr(win, "dw_player", None):
+            return
+        idx = self._active_idx()
+        cur_scale = 2 ** float(win.dw_player[idx].player.video_zoom or 0.0)
+        win.dw_player[idx].player.video_zoom = math.log2(next((z for z in ZOOM_STEPS if z > cur_scale + 0.1), ZOOM_STEPS[0]))
+        if hasattr(win, "update_project_zoom_pan_values"):
+            win.update_project_zoom_pan_values()
+        else:
+            from . import video_operations
+
+            video_operations.display_zoom_level(win)
+
+    def _cycle_image_zoom(self) -> None:
+        self._img_zoom_idx = (self._img_zoom_idx + 1) % 3
+        scale = (1.0, 1.5, 2.0)[self._img_zoom_idx]
+        self.btn_img_zoom.setText("Fit" if scale == 1.0 else f"{scale:g}×")
+        win = self._win
+        if getattr(win, "playerType", "") == cfg.IMAGES and getattr(win, "dw_player", None) and getattr(win, "images_list", None):
+            dw = win.dw_player[0]
+            dw.frame_viewer.setPixmap(
+                QPixmap(win.images_list[win.image_idx]).scaled(
+                    dw.frame_viewer.size() * scale, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+                )
+            )
+
+    def _open_player_offset(self) -> None:
+        from . import video_operations
+
+        video_operations.change_player_offset(self._win)
+
+    def _take_snapshot(self) -> None:
+        from . import video_operations
+
+        video_operations.snapshot(self._win)
+
+    def _toggle_active_mute(self) -> None:
+        if getattr(self._win, "playerType", "") == cfg.MEDIA and getattr(self._win, "dw_player", None):
+            self._win.dw_player[self._active_idx()].mute_action_triggered()
+            self.sync_active_player()
+
+    def _on_volume_slider_moved(self, value: int) -> None:
+        win = self._win
+        if getattr(win, "playerType", "") == cfg.MEDIA and getattr(win, "dw_player", None):
+            idx = self._active_idx()
+            win.set_volume(idx, value)
+            if (vs := getattr(win.dw_player[idx], "volume_slider", None)) is not None:
+                vs.blockSignals(True)
+                vs.setValue(value)
+                vs.blockSignals(False)
+
+    # --- State Synchronization Hooks ---
+    def sync_play_state(self) -> None:
+        playing = bool(self._win.is_playing()) if (hasattr(self._win, "is_playing") and getattr(self._win, "dw_player", None)) else False
+        self.btn_play.setText("Pause" if playing else "Play")
+        self.btn_play.setIcon(QIcon(f":/{'pause' if playing else 'play'}_{gui_utilities.theme_mode(self._win)}"))
+
+    def sync_play_rate(self) -> None:
+        rate = float(getattr(self._win, "play_rate", 1.0))
+        self.btn_slowmo.setChecked(abs(rate - 0.5) < 0.01)
+        self.cb_speed.blockSignals(True)
+        if (matched := next((i for i, r in enumerate(SPEED_PRESETS) if abs(r - rate) < 0.02), -1)) >= 0:
+            self.cb_speed.setCurrentIndex(matched)
+        self.cb_speed.blockSignals(False)
+
+    def sync_zoom(self) -> None:
+        if not (players := getattr(self._win, "dw_player", ()) or ()):
+            return
+        scale = 2 ** float(getattr(getattr(players[self._active_idx()], "player", None), "video_zoom", 0) or 0.0)
+        self.btn_zoom.setText(f"{scale:.1f}×" if scale % 1 else f"{int(scale)}×")
+
+    def sync_active_player(self) -> None:
+        players = getattr(self._win, "dw_player", ()) or ()
+        multi, accent = len(players) > 1, theme.THEME_TOKENS[theme.active_theme()]["accent"]
+        self.btn_offset.setVisible(multi)
+        cur = self._active_idx() if players else 0
+        for i, dw in enumerate(players):
+            if isinstance(dw, qtw.QDockWidget):
+                dw.setStyleSheet(f"QDockWidget{{border:2px solid {accent};}}" if (multi and i == cur) else "QDockWidget{border:none;}")
+        if players:
+            p = getattr(players[cur], "player", None)
+            self.btn_mute.setText("Unmute" if bool(getattr(p, "mute", False)) else "Mute")
+            if (vol := getattr(p, "volume", None)) is not None:
+                self.sl_volume.blockSignals(True)
+                self.sl_volume.setValue(max(0, min(100, int(vol))))
+                self.sl_volume.blockSignals(False)
+            self.sync_zoom()
+
+    def sync_media_time(self, cur_s: float | dec | None, dur_s: float | dec | None, frame_idx: int | str) -> None:
+        frame_txt = f"#{frame_idx}" if frame_idx not in (None, "", cfg.NA) else "#0"
+        self.lb_studio_timecode.setText(f"{format_timecode_ms(cur_s)} / {format_timecode_ms(dur_s)} · {frame_txt}")
+        if self._replay_stop_at is not None and cur_s is not None:
+            try:
+                if float(cur_s) >= self._replay_stop_at:
+                    self._replay_stop_at = None
+                    self._win.pause_video("Snippet replay finished")
+            except (TypeError, ValueError):
+                self._replay_stop_at = None
+
+    def sync_live_state(self) -> None:
+        win = self._win
+        if getattr(win, "playerType", "") != cfg.LIVE:
+            return
+        self.lb_live_timer.setText(win.lb_current_media_time.text() or "00:00:00.000")
+        self.btn_live_toggle.setText(win.pb_live_obs.text() or "Start live observation")
+        obs = (getattr(win, "pj", None) or {}).get(cfg.OBSERVATIONS, {}).get(getattr(win, "observationId", ""), {})
+        if scan := (obs.get(cfg.SCAN_SAMPLING_TIME, 0) or 0):
+            cur = win.getLaps() if getattr(win, "liveObservationStarted", False) else dec(0)
+            rem = max(0, int(scan) - (int(cur) % int(scan))) if cur is not None and not cur.is_nan() else int(scan)
+            self.lb_live_scan.setText(f"Scan sampling: every {scan}s · next in {rem}s")
+            self.lb_live_scan.setVisible(True)
+        else:
+            self.lb_live_scan.setVisible(False)
+
+    def sync_images_state(self) -> None:
+        win = self._win
+        if getattr(win, "playerType", "") != cfg.IMAGES:
+            return
+        imgs, idx = getattr(win, "images_list", ()) or (), getattr(win, "image_idx", 0)
+        parts = [f"Image {idx + 1} / {len(imgs)}" if imgs else "Image 0 / 0"]
+        if imgs and 0 <= idx < len(imgs):
+            obs = (getattr(win, "pj", None) or {}).get(cfg.OBSERVATIONS, {}).get(getattr(win, "observationId", ""), {})
+            if obs.get(cfg.USE_EXIF_DATE, False):
+                ts = util.extract_exif_DateTimeOriginal(imgs[idx])
+                parts.append(f"EXIF {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))}" if ts != -1 else "EXIF NA")
+            if not getattr(win, "blind_mode_enabled", False):
+                parts.append(Path(imgs[idx]).name)
+        self.lb_images_info.setText(" · ".join(parts))
+
+    def sync_state(self, win: Any = None) -> None:
+        w = self._win if win is None else win
+        if hasattr(w, "w_logo"):
+            w.w_logo.setVisible(False)
+        if not getattr(w, "project", False):
+            self.set_blind_mode(False)
+            self.release_players()
+            self.unmount_video_slider()
+            self.refresh_recent_projects()
+            self.setCurrentIndex(PAGE_WELCOME)
+            return
+        if not getattr(w, "observationId", ""):
+            self.release_players()
+            self.unmount_video_slider()
+            for d in (w.dwEthogram, w.dwSubjects, w.dwEvents, w.dw_info):
+                d.setVisible(False)
+            self.refresh_hub()
+            self.setCurrentIndex(PAGE_HUB)
+            return
+        self.setCurrentIndex(PAGE_STUDIO)
+        ptype = getattr(w, "playerType", "")
+        if ptype == cfg.MEDIA:
+            self.studio_stack.setCurrentIndex(STUDIO_MEDIA)
+            self.sync_play_state()
+            self.sync_play_rate()
+            self.sync_active_player()
+        elif ptype == cfg.LIVE:
+            self.studio_stack.setCurrentIndex(STUDIO_LIVE)
+            self.sync_live_state()
+        elif ptype == cfg.IMAGES:
+            self.studio_stack.setCurrentIndex(STUDIO_IMAGES)
+            self.sync_images_state()
+        else:
+            self.studio_stack.setCurrentIndex(STUDIO_VIEWER)
+            self.lb_viewer_info.setText(f"View-only mode — {self.blind_label_for(w.observationId)}")

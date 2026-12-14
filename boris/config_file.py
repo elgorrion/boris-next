@@ -205,7 +205,7 @@ def read(self) -> None:
                             (
                                 "Allow BORIS to automatically check for new version and news?\n"
                                 "(An internet connection is required)\n"
-                                "You can change this option in the Preferences (File > Preferences)"
+                                "You can change this option in the Preferences (Project > Preferences)"
                             ),
                             (cfg.YES, cfg.NO),
                         )
@@ -326,7 +326,7 @@ def read(self) -> None:
                         "Allow BORIS to automatically check for new version?\n"
                         "(An internet connection is required)\n"
                         "You can change this option in the"
-                        " Preferences (File > Preferences)"
+                        " Preferences (Project > Preferences)"
                     ),
                     (cfg.NO, cfg.YES),
                 )

@@ -245,6 +245,8 @@ def display_zoom_level(self) -> None:
             msg += "NA "
     msg += "</b>"
     self.lb_zoom_level.setText(msg)
+    if (stage := getattr(self, "studio_stage", None)) is not None:
+        stage.sync_zoom()
 
 
 def display_play_rate(self) -> None:
@@ -253,6 +255,8 @@ def display_play_rate(self) -> None:
     """
 
     self.lb_video_info.setText(f"Play rate: <b>x{self.play_rate:.3f}</b>")
+    if (stage := getattr(self, "studio_stage", None)) is not None:
+        stage.sync_play_rate()
 
     logging.debug(f"play rate: {self.play_rate:.3f}")
 

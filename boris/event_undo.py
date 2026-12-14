@@ -150,6 +150,8 @@ def init_undo_stack(window: Any) -> QUndoStack:
             pers = getattr(win, "persistence", None)
             rev_dirty = pers is not None and (pers.has_in_flight_save or pers.saved_revision != pers.current_revision)
             win.projectChanged = bool(getattr(win, "_undo_external_dirty", False) or not is_clean or rev_dirty)
+            if pers is not None and hasattr(pers, "sync_undo_clean"):
+                pers.sync_undo_clean(is_clean)
             if getattr(win, "project", False) and getattr(win, "pj", None):
                 menu_options.update_windows_title(win)
 

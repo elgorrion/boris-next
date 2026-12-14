@@ -376,6 +376,8 @@ def handle_dropped_paths(window, paths: list[str], *, auto_load: bool = True) ->
         from . import observation_operations
         result["loaded_observation"] = observation_operations.load_observation(window, obs_id, cfg.OBS_START) == ""
     else:
+        if (stage := getattr(window, "studio_stage", None)) is not None and not getattr(window, "observationId", ""):
+            stage.refresh_hub()
         window.statusbar.showMessage(f"Added media observation '{obs_id}'", 5000)
     return result
 

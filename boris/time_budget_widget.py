@@ -339,7 +339,7 @@ class timeBudgetResults(QWidget):
                 "Subject": str,
                 "Behavior": str,
                 "Modifiers": str,
-                "Total number of occurences": float,
+                "Total number of occurrences": float,
                 "Total duration (s)": float,
                 "Duration mean (s)": float,
                 "Duration std dev": float,
@@ -660,7 +660,7 @@ def time_budget(self, mode: str, mode2: str = "list"):
                 "Subject",
                 "Behavior",
                 "Modifiers",
-                "Total number of occurences",
+                "Total number of occurrences",
                 "Total duration (s)",
                 "Duration mean (s)",
                 "Duration std dev",
@@ -811,7 +811,7 @@ def time_budget(self, mode: str, mode2: str = "list"):
                 "Subject",
                 "Behavior",
                 "Modifiers",
-                "Total number of occurences",
+                "Total number of occurrences",
                 "Total duration (s)",
                 "Duration mean (s)",
                 "Duration std dev",
@@ -832,7 +832,7 @@ def time_budget(self, mode: str, mode2: str = "list"):
             ]
 
         if mode == "by_category":
-            tb_fields = ["Subject", "Category", "Total number of occurences", "Total duration (s)"]
+            tb_fields = ["Subject", "Category", "Total number of occurrences", "Total duration (s)"]
             fields = ["subject", "category", "number", "duration"]
 
         mem_command = ""

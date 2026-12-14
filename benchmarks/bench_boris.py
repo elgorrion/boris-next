@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal as dec
@@ -357,7 +358,7 @@ def _time_cold_warm_isolated(
 def measure_event_scale(scales: tuple[int, ...], cold_n: int, warm_n: int) -> dict[str, Any]:
     """Measure real BORIS event operations across requested event counts."""
     logging.disable(logging.CRITICAL)
-    from PySide6.QtCore import qInstallMessageHandler
+    from PySide6.QtCore import QCoreApplication, QEvent, qInstallMessageHandler
     from PySide6.QtWidgets import QApplication
 
     from boris import config as cfg
@@ -401,41 +402,111 @@ def measure_event_scale(scales: tuple[int, ...], cold_n: int, warm_n: int) -> di
                     "row": mid_idx,
                 }
 
+                class _ScreenSignalProxy:
+                    def __init__(self, real_signal: Any, conns: list[Any]) -> None:
+                        self._real_signal = real_signal
+                        self._conns = conns
+
+                    def connect(self, *args: Any, **kwargs: Any) -> Any:
+                        conn = self._real_signal.connect(*args, **kwargs)
+                        self._conns.append(conn)
+                        return conn
+
+                    def __getattr__(self, name: str) -> Any:
+                        return getattr(self._real_signal, name)
+
+                class _AppSignalTracker:
+                    def __init__(self, real_app: Any, conns: list[Any]) -> None:
+                        self._real_app = real_app
+                        self.screenRemoved = _ScreenSignalProxy(real_app.screenRemoved, conns)
+
+                    def __getattr__(self, name: str) -> Any:
+                        return getattr(self._real_app, name)
+
+                def _teardown_window(win: Any, screen_conns: list[Any]) -> None:
+                    for conn in screen_conns:
+                        try:
+                            app.screenRemoved.disconnect(conn)
+                        except (RuntimeError, TypeError):
+                            pass
+                    screen_conns.clear()
+                    backup_timer = getattr(win, "automaticBackupTimer", None)
+                    if backup_timer is not None:
+                        backup_timer.stop()
+                    tv = getattr(win, "tv_events", None)
+                    if tv is not None:
+                        model = tv.model()
+                        tv.setModel(None)
+                        if model is not None:
+                            model.deleteLater()
+                    win.pj = {}
+                    win.undo_queue.clear()
+                    win.undo_description.clear()
+                    win.results_objects.clear()
+                    win.event_state = []
+                    win.tv_idx2events_idx = []
+                    if "getLaps" in getattr(win, "__dict__", {}):
+                        del win.__dict__["getLaps"]
+                    win.hide()
+                    win.deleteLater()
+                    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                    app.processEvents()
+
                 def build_context(_scale: int = scale, _mid_t: dec = mid_t) -> dict[str, Any]:
                     nonlocal ctx_counter
                     ctx_counter += 1
-                    win = core.MainWindow("", no_first_launch_dialog=True)
+                    screen_conns: list[Any] = []
+                    orig_instance = core.QApplication.instance
+                    with patch.object(
+                        core.QApplication,
+                        "instance",
+                        staticmethod(lambda: _AppSignalTracker(orig_instance() or app, screen_conns)),
+                    ):
+                        win = core.MainWindow("", no_first_launch_dialog=True)
+                    win.undo_queue = deque()
+                    win.undo_description = deque()
+                    win.results_objects = []
+                    win.processes = []
+                    win.overlays = {}
+                    win.actionUndo.setEnabled(False)
                     win.MPV_IPC_MODE = False
-                    pj = build_synthetic_project(_scale)
-                    base_events = [row[:] for row in pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]]
-                    win.load_project(str(Path(tmp_home) / f"bench_{_scale}_{ctx_counter}.boris"), False, pj)
-                    err = observation_operations.load_observation(win, OBS_ID, mode=cfg.OBS_START)
-                    if err:
-                        win.hide()
-                        win.deleteLater()
-                        app.processEvents()
-                        raise RuntimeError(f"load_observation failed at scale={_scale}: {err}")
+                    try:
+                        pj = build_synthetic_project(_scale)
+                        base_events = [row[:] for row in pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]]
+                        win.load_project(str(Path(tmp_home) / f"bench_{_scale}_{ctx_counter}.boris"), False, pj)
+                        err = observation_operations.load_observation(win, OBS_ID, mode=cfg.OBS_START)
+                        if err:
+                            raise RuntimeError(f"load_observation failed at scale={_scale}: {err}")
+                    except Exception:
+                        _teardown_window(win, screen_conns)
+                        gc.collect()
+                        raise
                     win.currentSubject = "Alice"
                     win.liveObservationStarted = False
                     win.getLaps = lambda _n=0, _t=_mid_t: _t
                     return {
                         "win": win,
+                        "screen_conns": screen_conns,
                         "base_events": base_events,
                         "state_codes": list(win.state_behaviors_codes),
                         "subjects": win.pj[cfg.SUBJECTS],
                     }
 
                 def teardown_context(ctx: dict[str, Any]) -> None:
-                    win = ctx["win"]
-                    win.hide()
-                    win.deleteLater()
-                    app.processEvents()
+                    win = ctx.pop("win", None)
+                    screen_conns = ctx.pop("screen_conns", [])
+                    ctx.clear()
+                    if win is not None:
+                        _teardown_window(win, screen_conns)
+                    del win
+                    gc.collect()
 
                 def reset_events(ctx: dict[str, Any]) -> None:
                     win = ctx["win"]
                     win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS] = [row[:] for row in ctx["base_events"]]
                     win.undo_queue.clear()
                     win.undo_description.clear()
+                    win.actionUndo.setEnabled(False)
                     win.load_tw_events(OBS_ID)
 
                 def select_mid(ctx: dict[str, Any], _idx: int = mid_idx) -> None:

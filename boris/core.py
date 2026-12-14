@@ -63,7 +63,6 @@ from . import (
     connections,
     core_qrc,  # noqa: F401
     dialog,
-    event_store as event_store_mod,
     event_undo,
     events_cursor,
     events_table_model,
@@ -73,6 +72,7 @@ from . import (
     version,
 )
 from . import config as cfg
+from . import event_store as event_store_mod
 from . import utilities as util
 from .core_ui import Ui_MainWindow
 

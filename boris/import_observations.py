@@ -22,12 +22,12 @@ Copyright 2012-2026 Olivier Friard
 import datetime
 import gzip
 import json
-import pandas as pd
 from pathlib import Path
 
+import pandas as pd
 from PySide6.QtWidgets import (
-    QMessageBox,
     QFileDialog,
+    QMessageBox,
 )
 
 from . import config as cfg

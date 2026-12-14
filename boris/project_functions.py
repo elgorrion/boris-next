@@ -1277,31 +1277,18 @@ def events_start_stop(ethogram: dict, events: list, obs_type: str) -> list[tuple
         list: list of events with type (POINT or STATE)
     """
 
-    state_events_list = util.state_behavior_codes(ethogram)
+    state_events_set = set(util.state_behavior_codes(ethogram))
+    seen: dict[tuple, int] = {}
 
     events_flagged: list = []
-    for idx, event in enumerate(events):
+    for event in events:
         _, subject, code, modifier = event[: cfg.EVENT_MODIFIER_FIELD_IDX + 1]
 
-        # check if code is state
-        if code in state_events_list:
-            # how many code before with same subject?
-            if (
-                len(
-                    [
-                        x[cfg.EVENT_BEHAVIOR_FIELD_IDX]
-                        for idx1, x in enumerate(events)
-                        if x[cfg.EVENT_BEHAVIOR_FIELD_IDX] == code
-                        and idx1 < idx
-                        and x[cfg.EVENT_SUBJECT_FIELD_IDX] == subject
-                        and x[cfg.EVENT_MODIFIER_FIELD_IDX] == modifier
-                    ]
-                )
-                % 2
-            ):  # test if odd
-                flag = cfg.STOP
-            else:
-                flag = cfg.START
+        if code in state_events_set:
+            key = (subject, code, modifier)
+            count = seen.get(key, 0)
+            flag = cfg.STOP if count % 2 else cfg.START
+            seen[key] = count + 1
         else:
             flag = cfg.POINT
 

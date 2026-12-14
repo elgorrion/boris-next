@@ -20,14 +20,15 @@ This file is part of BORIS.
 
 """
 
+import copy
 import logging
 import pathlib as pl
 
 from PySide6.QtGui import QFont, QTextCursor, QTextOption
 from PySide6.QtWidgets import QFileDialog, QMessageBox
 
-from . import config as cfg
 from . import (
+    async_workers,
     dialog,
     observation_operations,
     project_functions,
@@ -35,6 +36,44 @@ from . import (
     select_subj_behav,
     time_budget_functions,
 )
+from . import config as cfg
+
+
+def _show_and_save_synthetic_report(self, data_report, title: str, save_title: str) -> None:
+    results = dialog.Results_dialog()
+    results.dataset = True
+    results.setWindowTitle(title)
+    results.ptText.setFont(QFont("Courier", 12))
+    results.ptText.setWordWrapMode(QTextOption.WrapMode.NoWrap)
+    results.ptText.setReadOnly(True)
+    results.ptText.appendPlainText(data_report.export("cli", tablefmt="grid"))
+    results.ptText.moveCursor(QTextCursor.MoveOperation.Start)
+    results.resize(960, 640)
+
+    if results.exec_() != cfg.SAVE_DATASET:
+        return
+
+    file_formats = [cfg.TSV, cfg.CSV, cfg.ODS, cfg.XLSX, cfg.XLS, cfg.HTML, cfg.TEXT_FILE]
+    file_name, filter_ = QFileDialog().getSaveFileName(self, save_title, "", ";;".join(file_formats))
+    if not file_name:
+        return
+
+    output_format = cfg.FILE_NAME_SUFFIX[filter_]
+    if pl.Path(file_name).suffix != "." + output_format:
+        file_name = str(pl.Path(file_name)) + ("" if filter_ == cfg.TEXT_FILE else "." + output_format)
+        if (
+            pl.Path(file_name).is_file()
+            and dialog.MessageDialog(cfg.programName, f"The file {file_name} already exists.", [cfg.CANCEL, cfg.OVERWRITE]) == cfg.CANCEL
+        ):
+            return
+    try:
+        with open(file_name, "wb") as f:
+            if filter_ in (cfg.TSV, cfg.CSV, cfg.HTML, cfg.TEXT_FILE):
+                f.write(str.encode(data_report.export(output_format)))
+            elif filter_ in (cfg.ODS, cfg.XLSX, cfg.XLS):
+                f.write(data_report.export(output_format))
+    except OSError as e:
+        QMessageBox.critical(None, cfg.programName, f"Error during file saving: {e}", QMessageBox.StandardButton.Ok)
 
 
 def synthetic_time_budget(self) -> None:
@@ -102,65 +141,38 @@ def synthetic_time_budget(self) -> None:
     else:
         synth_tb_param[cfg.EXCLUDED_BEHAVIORS] = []
 
-    ok, msg, data_report = time_budget_functions.synthetic_time_budget(self.pj, selected_observations, synth_tb_param)
+    pj_snap = async_workers.snapshot_project(self.pj, selected_observations)
+    obs_snap = list(selected_observations)
+    params_snap = copy.deepcopy(synth_tb_param)
+    task_id = self.start_async_task("Computing synthetic time budget...") if hasattr(self, "start_async_task") else None
 
-    # self.results = dialog.Results_widget()
-    results = dialog.Results_dialog()
-    results.setWindowTitle("Synthetic time budget")
-    if not ok:
-        results.ptText.clear()
-        results.ptText.setReadOnly(True)
-        results.ptText.appendHtml(msg.replace("\n", "<br>"))
-        results.show()
-        return
-
-    results.dataset = True
-    font = QFont("Courier", 12)
-    results.ptText.setFont(font)
-    results.ptText.setWordWrapMode(QTextOption.WrapMode.NoWrap)
-    results.ptText.setReadOnly(True)
-    results.ptText.appendPlainText(data_report.export("cli", tablefmt="grid"))  # other available format: github
-    results.ptText.moveCursor(QTextCursor.MoveOperation.Start)
-    results.resize(960, 640)
-
-    # self.results.show()
-
-    if results.exec_() == cfg.SAVE_DATASET:
-        file_formats = [
-            cfg.TSV,
-            cfg.CSV,
-            cfg.ODS,
-            cfg.XLSX,
-            cfg.XLS,
-            cfg.HTML,
-            cfg.TEXT_FILE,  # tablib format: cli
-        ]
-
-        file_name, filter_ = QFileDialog().getSaveFileName(self, "Synthetic time budget", "", ";;".join(file_formats))
-        if not file_name:
+    def _on_finished(payload) -> None:
+        if hasattr(self, "finish_async_task"):
+            self.finish_async_task("", task_id=task_id)
+        ok, msg, data_report = payload
+        if not ok:
+            results = dialog.Results_dialog()
+            results.setWindowTitle("Synthetic time budget")
+            results.ptText.clear()
+            results.ptText.setReadOnly(True)
+            results.ptText.appendHtml(msg.replace("\n", "<br>"))
+            results.show()
             return
+        _show_and_save_synthetic_report(self, data_report, "Synthetic time budget", "Synthetic time budget")
 
-        output_format = cfg.FILE_NAME_SUFFIX[filter_]
+    def _on_error(err: str) -> None:
+        if hasattr(self, "finish_async_task"):
+            self.finish_async_task("", task_id=task_id)
+        QMessageBox.critical(self, cfg.programName, f"Error during synthetic time budget: {err}")
 
-        if pl.Path(file_name).suffix != "." + output_format:
-            if filter_ != cfg.TEXT_FILE:
-                file_name = str(pl.Path(file_name)) + "." + output_format
-            else:
-                file_name = str(pl.Path(file_name))
-            if pl.Path(file_name).is_file():
-                if (
-                    dialog.MessageDialog(cfg.programName, f"The file {file_name} already exists.", [cfg.CANCEL, cfg.OVERWRITE])
-                    == cfg.CANCEL
-                ):
-                    return
-        try:
-            with open(file_name, "wb") as f:
-                if filter_ in (cfg.TSV, cfg.CSV, cfg.HTML, cfg.TEXT_FILE):
-                    f.write(str.encode(data_report.export(output_format)))
-                if filter_ in (cfg.ODS, cfg.XLSX, cfg.XLS):
-                    f.write(data_report.export(output_format))
-        except Exception as e:
-            QMessageBox.critical(None, cfg.programName, f"Error during file saving: {e}", QMessageBox.StandardButton.Ok)
+    async_workers.run_in_thread_pool(
+        time_budget_functions.synthetic_time_budget,
+        pj_snap,
+        obs_snap,
+        params_snap,
+        on_finished=_on_finished,
+        on_error=_on_error,
+    )
 
 
 def synthetic_binned_time_budget(self) -> None:
@@ -237,59 +249,38 @@ def synthetic_binned_time_budget(self) -> None:
     if cancel_pressed:
         return
 
-    ok, data_report = time_budget_functions.synthetic_time_budget_bin(self.pj, selected_observations, synth_tb_param)
+    pj_snap = async_workers.snapshot_project(self.pj, selected_observations)
+    obs_snap = list(selected_observations)
+    params_snap = copy.deepcopy(synth_tb_param)
+    task_id = self.start_async_task("Computing binned synthetic time budget...") if hasattr(self, "start_async_task") else None
 
-    if not ok:
-        results = dialog.Results_dialog()
-        results.setWindowTitle("Synthetic time budget with time bin")
-        results.ptText.appendHtml("Error during the creation of the synthetic time budget with time bin")
-        results.exec_()
-        return
-
-    results = dialog.Results_dialog()
-    results.dataset = True
-    results.setWindowTitle("Synthetic time budget by time bin")
-    font = QFont("Courier", 12)
-    results.ptText.setFont(font)
-    results.ptText.setWordWrapMode(QTextOption.WrapMode.NoWrap)
-    results.ptText.setReadOnly(True)
-    results.ptText.appendPlainText(data_report.export("cli", tablefmt="grid"))  # other available format: github
-    results.ptText.moveCursor(QTextCursor.MoveOperation.Start)
-    results.resize(960, 640)
-
-    if results.exec_() == cfg.SAVE_DATASET:
-        file_formats = [
-            cfg.TSV,
-            cfg.CSV,
-            cfg.ODS,
-            cfg.XLSX,
-            cfg.XLS,
-            cfg.HTML,
-            cfg.TEXT_FILE,
-        ]
-
-        file_name, filter_ = QFileDialog().getSaveFileName(
-            self, "Save the Synthetic time budget with time bin", "", ";;".join(file_formats)
-        )
-        if not file_name:
+    def _on_finished(payload) -> None:
+        if hasattr(self, "finish_async_task"):
+            self.finish_async_task("", task_id=task_id)
+        ok, data_report = payload
+        if not ok:
+            results = dialog.Results_dialog()
+            results.setWindowTitle("Synthetic time budget with time bin")
+            results.ptText.appendHtml("Error during the creation of the synthetic time budget with time bin")
+            results.exec_()
             return
+        _show_and_save_synthetic_report(
+            self,
+            data_report,
+            "Synthetic time budget by time bin",
+            "Save the Synthetic time budget with time bin",
+        )
 
-        output_format = cfg.FILE_NAME_SUFFIX[filter_]
+    def _on_error(err: str) -> None:
+        if hasattr(self, "finish_async_task"):
+            self.finish_async_task("", task_id=task_id)
+        QMessageBox.critical(self, cfg.programName, f"Error during binned synthetic time budget: {err}")
 
-        if pl.Path(file_name).suffix != "." + output_format:
-            if filter_ != cfg.TEXT_FILE:
-                file_name = str(pl.Path(file_name)) + "." + output_format
-            else:
-                file_name = str(pl.Path(file_name))
-            if pl.Path(file_name).is_file():
-                if (
-                    dialog.MessageDialog(cfg.programName, f"The file {file_name} already exists.", (cfg.CANCEL, cfg.OVERWRITE))
-                    == cfg.CANCEL
-                ):
-                    return
-
-        with open(file_name, "wb") as f:
-            if filter_ in (cfg.TSV, cfg.CSV, cfg.HTML, cfg.TEXT_FILE):
-                f.write(str.encode(data_report.export(output_format)))
-            if filter_ in (cfg.ODS, cfg.XLSX, cfg.XLS):
-                f.write(data_report.export(output_format))
+    async_workers.run_in_thread_pool(
+        time_budget_functions.synthetic_time_budget_bin,
+        pj_snap,
+        obs_snap,
+        params_snap,
+        on_finished=_on_finished,
+        on_error=_on_error,
+    )

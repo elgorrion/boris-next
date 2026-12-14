@@ -46,15 +46,19 @@ from PySide6.QtWidgets import (
     QDockWidget,
     QFileDialog,
     QFrame,
+    QHBoxLayout,
     QHeaderView,
     QInputDialog,
     QLabel,
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
+    QProgressBar,
+    QPushButton,
     QSplashScreen,
     QStyledItemDelegate,
     QTableWidgetItem,
+    QWidget,
 )
 
 from . import (
@@ -401,6 +405,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.lbTimeOffset.setFrameStyle(QFrame.Shape.StyledPanel)
         self.lbTimeOffset.setMinimumWidth(160)
         self.statusbar.addPermanentWidget(self.lbTimeOffset)
+
+        self._active_probe_queues: list = []
+        self._async_task_widgets: tuple | None = None
+        self._async_task_cancel_cb = None
+        self._async_task_id: int = 0
 
         # set painter for tv_events to highlight current row
         delegate = self.CustomItemDelegate()
@@ -5536,6 +5545,72 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             dialog.MessageDialog(cfg.programName, f"{number_replacement} substitution(s).", (cfg.OK,))
             self.find_replace_dialog.close()
 
+    def _ensure_async_task_widgets(self):
+        if self._async_task_widgets is None:
+            container = QWidget(self.statusbar)
+            layout = QHBoxLayout(container)
+            layout.setContentsMargins(4, 0, 4, 0)
+            layout.setSpacing(6)
+            label = QLabel(container)
+            bar = QProgressBar(container)
+            bar.setMaximumWidth(180)
+            bar.setTextVisible(True)
+            btn = QPushButton("Cancel", container)
+            btn.clicked.connect(self._cancel_active_async_task)
+            layout.addWidget(label)
+            layout.addWidget(bar)
+            layout.addWidget(btn)
+            container.hide()
+            self.statusbar.addPermanentWidget(container)
+            self._async_task_widgets = (container, label, bar, btn)
+        return self._async_task_widgets
+
+    def _cancel_active_async_task(self) -> None:
+        cb = self._async_task_cancel_cb
+        self._async_task_cancel_cb = None
+        if cb is not None:
+            cb()
+
+    def start_async_task(self, label: str, total: int = 0, on_cancel=None) -> int:
+        self._async_task_id += 1
+        self._async_task_cancel_cb = on_cancel
+        container, lb, bar, btn = self._ensure_async_task_widgets()
+        lb.setText(label)
+        bar.setRange(0, max(0, int(total)))
+        bar.setValue(0)
+        btn.setVisible(on_cancel is not None)
+        btn.setEnabled(on_cancel is not None)
+        container.show()
+        return self._async_task_id
+
+    def update_async_task(self, done: int, total: int | None = None, label: str | None = None, task_id: int | None = None) -> None:
+        if (task_id is not None and task_id != self._async_task_id) or self._async_task_widgets is None:
+            return
+        _container, lb, bar, _btn = self._async_task_widgets
+        if total is not None and bar.maximum() != total:
+            bar.setRange(0, max(0, int(total)))
+        if total is None or total > 0:
+            bar.setValue(max(0, int(done)))
+        if label is not None:
+            lb.setText(label)
+
+    def finish_async_task(self, message: str = "", timeout_ms: int = 5000, task_id: int | None = None) -> None:
+        if task_id is not None and task_id != self._async_task_id:
+            return
+        self._async_task_cancel_cb = None
+        if self._async_task_widgets is not None:
+            self._async_task_widgets[0].hide()
+        if message:
+            self.statusbar.showMessage(message, timeout_ms)
+
+    def register_probe_queue(self, queue) -> None:
+        if queue not in self._active_probe_queues:
+            self._active_probe_queues.append(queue)
+
+    def unregister_probe_queue(self, queue) -> None:
+        if queue in self._active_probe_queues:
+            self._active_probe_queues.remove(queue)
+
     def closeEvent(self, event):
         """
         check if current project is saved
@@ -5545,8 +5620,14 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
         logger.debug("function: closeEvent")
 
+        for queue in list(self._active_probe_queues):
+            queue.shutdown()
+        self._active_probe_queues.clear()
+        self._cancel_active_async_task()
+        self.finish_async_task()
+
         # close MPV in IPC mode
-        if self.MPV_IPC_MODE:
+        if getattr(self, "MPV_IPC_MODE", False):
             try:
                 for idx, p in enumerate(self.dw_player):
                     if hasattr(p.player, "close"):

@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
 )
 
+from . import async_workers
 from . import config as cfg
 from . import dialog, event_undo, gui_utilities, menu_options, project_functions
 from . import utilities as util
@@ -2714,25 +2715,66 @@ def create_observations(self):
     if not dlg.exec_():
         return
 
-    file_count: int = 0
+    use_rel_paths = "Use relative paths" in dlg.elements and dlg.elements["Use relative paths"].isChecked()
+    recurse = dlg.elements["Recurse the subdirectories"].isChecked()
+    vis_spectro = dlg.elements["Visualize spectrogram"].isChecked()
+    vis_wave = dlg.elements["Visualize waveform"].isChecked()
+    media_creation_offset = dlg.elements["Media creation date as offset"].isChecked()
+    close_behav = dlg.elements["Close behaviors between videos"].isChecked()
+    time_offset = dec(str(round(dlg.elements["Time offset (in seconds)"].value(), 3)))
+    scan_sampling_dur = round(dlg.elements["Media scan sampling duration (in seconds)"].value(), 3)
 
-    if dlg.elements["Recurse the subdirectories"].isChecked():
-        files_list = Path(dir_path).rglob("*")
-    else:
-        files_list = Path(dir_path).glob("*")
+    raw_files = Path(dir_path).rglob("*") if recurse else Path(dir_path).glob("*")
+    files_list = [file for file in raw_files if file.is_file()]
+    if not files_list:
+        menu_options.update_menu(self)
+        QMessageBox.information(self, cfg.programName, f"No media file were found in {dir_path}")
+        return
 
-    for file in files_list:
-        if not file.is_file():
-            continue
-        r = util.accurate_media_analysis(ffmpeg_bin=self.ffmpeg_bin, file_name=str(file))
-        if "error" not in r:
-            if not r.get("frames_number", 0):
+    player_display: list[str] = []
+    if vis_spectro:
+        player_display.append(cfg.SPECTROGRAM_PLOT)
+    if vis_wave:
+        player_display.append(cfg.WAVEFORM_PLOT)
+    if not player_display:
+        player_display.append("Nothing")
+    player_display_str = ",".join(player_display)
+
+    queue = async_workers.MediaProbeQueue(self.ffmpeg_bin, [str(f) for f in files_list], parent=self)
+    if hasattr(self, "register_probe_queue"):
+        self.register_probe_queue(queue)
+    task_id = (
+        self.start_async_task(f"Scanning media in {Path(dir_path).name}...", total=len(files_list), on_cancel=queue.cancel)
+        if hasattr(self, "start_async_task")
+        else None
+    )
+
+    def _cleanup_queue() -> None:
+        if hasattr(self, "unregister_probe_queue"):
+            self.unregister_probe_queue(queue)
+        queue.deleteLater()
+
+    def _on_progress(done: int, total: int, path: str) -> None:
+        if hasattr(self, "update_async_task"):
+            self.update_async_task(done, total, f"Probing media ({done}/{total}): {Path(path).name}", task_id=task_id)
+
+    def _on_canceled() -> None:
+        _cleanup_queue()
+        if hasattr(self, "finish_async_task"):
+            self.finish_async_task("Observation creation canceled", task_id=task_id)
+
+    def _on_finished(results: dict) -> None:
+        _cleanup_queue()
+        if hasattr(self, "finish_async_task"):
+            self.finish_async_task("", task_id=task_id)
+
+        file_count: int = 0
+        for file in files_list:
+            r = results.get(str(file), {"error": "Media analysis failed"})
+            if "error" in r or not r.get("frames_number", 0):
                 continue
 
-            if "Use relative paths" in dlg.elements and dlg.elements["Use relative paths"].isChecked():
-                media_file = str(file.relative_to(Path(self.projectFileName).parent))
-            else:
-                media_file = str(file)
+            media_file = str(file.relative_to(Path(self.projectFileName).parent)) if use_rel_paths else str(file)
 
             if media_file in self.pj[cfg.OBSERVATIONS]:
                 QMessageBox.critical(
@@ -2742,57 +2784,43 @@ def create_observations(self):
                 )
                 return
 
-            # check display for player: waveform, spectro or None
-            player_display: list = []
-            if dlg.elements["Visualize spectrogram"].isChecked():
-                player_display.append(cfg.SPECTROGRAM_PLOT)
-            if dlg.elements["Visualize waveform"].isChecked():
-                player_display.append(cfg.WAVEFORM_PLOT)
-            if not player_display:
-                player_display.append("Nothing")
-
             self.pj[cfg.OBSERVATIONS][media_file] = {
-                cfg.FILE: {
-                    "1": [media_file],
-                    "2": [],
-                    "3": [],
-                    "4": [],
-                    "5": [],
-                    "6": [],
-                    "7": [],
-                    "8": [],
-                },
+                cfg.FILE: {str(i): ([media_file] if i == 1 else []) for i in range(1, 9)},
                 "type": cfg.MEDIA,
                 "date": dt.datetime.now().replace(microsecond=0).isoformat(),
                 cfg.DESCRIPTION: "",
-                cfg.TIME_OFFSET: dec(str(round(dlg.elements["Time offset (in seconds)"].value(), 3))),
+                cfg.TIME_OFFSET: time_offset,
                 cfg.EVENTS: [],
                 cfg.OBSERVATION_TIME_INTERVAL: [0, 0],
                 cfg.INDEPENDENT_VARIABLES: {},
-                cfg.VISUALIZE_SPECTROGRAM: dlg.elements["Visualize spectrogram"].isChecked(),
-                cfg.VISUALIZE_WAVEFORM: dlg.elements["Visualize waveform"].isChecked(),
-                cfg.MEDIA_CREATION_DATE_AS_OFFSET: dlg.elements["Media creation date as offset"].isChecked(),
-                cfg.MEDIA_SCAN_SAMPLING_DURATION: round(dlg.elements["Media scan sampling duration (in seconds)"].value(), 3),
+                cfg.VISUALIZE_SPECTROGRAM: vis_spectro,
+                cfg.VISUALIZE_WAVEFORM: vis_wave,
+                cfg.MEDIA_CREATION_DATE_AS_OFFSET: media_creation_offset,
+                cfg.MEDIA_SCAN_SAMPLING_DURATION: scan_sampling_dur,
                 cfg.IMAGE_DISPLAY_DURATION: 1,
-                cfg.CLOSE_BEHAVIORS_BETWEEN_VIDEOS: dlg.elements["Close behaviors between videos"].isChecked(),
+                cfg.CLOSE_BEHAVIORS_BETWEEN_VIDEOS: close_behav,
                 cfg.MEDIA_INFO: {
                     cfg.LENGTH: {media_file: r["duration"]},
                     cfg.FPS: {media_file: r["fps"]},
                     cfg.HAS_VIDEO: {media_file: r["has_video"]},
                     cfg.HAS_AUDIO: {media_file: r["has_audio"]},
                     cfg.MEDIA_INFO_OFFSET: {"1": 0.0},
-                    cfg.PLAYER_PLOT_DISPLAY: {media_file: ",".join(player_display)},
+                    cfg.PLAYER_PLOT_DISPLAY: {media_file: player_display_str},
                 },
             }
 
             file_count += 1
             self.project_changed()
 
-    if file_count:
-        message: str = f"{file_count} observation(s) were created" if file_count > 1 else "One observation was created"
-    else:
-        message: str = f"No media file were found in {dir_path}"
+        if file_count:
+            message: str = f"{file_count} observation(s) were created" if file_count > 1 else "One observation was created"
+        else:
+            message = f"No media file were found in {dir_path}"
 
-    menu_options.update_menu(self)
+        menu_options.update_menu(self)
+        QMessageBox.information(self, cfg.programName, message)
 
-    QMessageBox.information(self, cfg.programName, message)
+    queue.progress.connect(_on_progress)
+    queue.canceled.connect(_on_canceled)
+    queue.finished.connect(_on_finished)
+    queue.start()

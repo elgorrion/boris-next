@@ -436,6 +436,7 @@ def synthetic_time_budget(pj: dict, selected_observations: list, parameters_obs:
 
         else:
             distinct_behav_modif.append((behavior, ""))
+    db_connector.close()
 
     # print(f"{distinct_behav_modif=}")
 
@@ -648,8 +649,17 @@ def synthetic_time_budget(pj: dict, selected_observations: list, parameters_obs:
                     columns.append(behaviors[subj][behavior_modifiers_str][param[0]])
 
         data_report.append(columns)
+        db_connector.close()
 
     return True, msg, data_report
+
+
+def _mean_stdev(values: list) -> tuple:
+    if any(math.isnan(x) for x in values) or not values:
+        return cfg.NA, cfg.NA
+    mean_val = round(statistics.mean(values), 3)
+    stdev_val = round(statistics.stdev(values), 3) if len(values) > 1 else cfg.NA
+    return mean_val, stdev_val
 
 
 def time_budget_analysis(
@@ -740,210 +750,29 @@ def time_budget_analysis(
                             )
                     continue
 
-                if project_functions.event_type(behavior, ethogram) in cfg.POINT_EVENT_TYPES:
-                    for modifier in distinct_modifiers:
-                        cursor.execute(
-                            (
-                                "SELECT occurence, observation FROM events "
-                                "WHERE subject = ? "
-                                "AND code = ? "
-                                "AND modifiers = ? "
-                                "ORDER BY observation, occurence"
-                            ),
-                            (subject, behavior, modifier),
-                        )
+                modifier_specs: list = distinct_modifiers
+            else:
+                modifier_specs = [None]
 
-                        rows = cursor.fetchall()
-
-                        if len(selected_observations) == 1:
-                            new_rows: list = []
-                            for occurence, observation in rows:
-                                if occurence is None:
-                                    new_rows.append([float("NaN"), observation])
-                                else:
-                                    new_rows.append([occurence, observation])
-                            rows = list(new_rows)
-
-                        # include behaviors without events
-                        if len(rows) == 0:
-                            if not parameters[cfg.EXCLUDE_BEHAVIORS]:
-                                out_cat.append(
-                                    {
-                                        "subject": subject,
-                                        "behavior": behavior,
-                                        "modifiers": "",
-                                        "duration": cfg.NA,
-                                        "duration_mean": cfg.NA,
-                                        "duration_stdev": cfg.NA,
-                                        "number": 0,
-                                        "inter_duration_mean": cfg.NA,
-                                        "inter_duration_stdev": cfg.NA,
-                                    }
-                                )
-                            continue
-
-                        # inter events duration
-                        all_event_interdurations = []
-                        for idx, row in enumerate(rows):
-                            if idx and row[1] == rows[idx - 1][1]:
-                                all_event_interdurations.append(float(row[0]) - float(rows[idx - 1][0]))
-
-                        if [x for x in all_event_interdurations if math.isnan(x)] or len(all_event_interdurations) == 0:
-                            inter_duration_mean = cfg.NA
-                            inter_duration_stdev = cfg.NA
-                        else:
-                            inter_duration_mean = round(statistics.mean(all_event_interdurations), 3)
-                            if len(all_event_interdurations) > 1:
-                                inter_duration_stdev = round(statistics.stdev(all_event_interdurations), 3)
-                            else:
-                                inter_duration_stdev = cfg.NA
-
-                        out_cat.append(
-                            {
-                                "subject": subject,
-                                "behavior": behavior,
-                                "modifiers": modifier,
-                                "duration": cfg.NA,
-                                "duration_mean": cfg.NA,
-                                "duration_stdev": cfg.NA,
-                                "number": len(rows),
-                                "inter_duration_mean": inter_duration_mean,
-                                "inter_duration_stdev": inter_duration_stdev,
-                            }
-                        )
-
-                if project_functions.event_type(behavior, ethogram) in cfg.STATE_EVENT_TYPES:
-                    for modifier in distinct_modifiers:
-                        cursor.execute(
-                            (
-                                "SELECT occurence, observation FROM events "
-                                "WHERE subject = ? "
-                                "AND code = ? "
-                                "AND modifiers = ? "
-                                "ORDER BY observation, occurence"
-                            ),
-                            (subject, behavior, modifier),
-                        )
-
-                        rows = list(cursor.fetchall())
-
-                        if len(rows) == 0:
-                            if not parameters[cfg.EXCLUDE_BEHAVIORS]:  # include behaviors without events
-                                # check if observation from pictures
-                                if parameters["start time"] == dec("0.000") and parameters["end time"] == dec("0.000"):
-                                    duration = cfg.NA
-                                else:
-                                    duration: float = 0.000
-                                out_cat.append(
-                                    {
-                                        "subject": subject,
-                                        "behavior": behavior,
-                                        "modifiers": modifier,
-                                        "duration": duration,
-                                        "duration_mean": cfg.NA,
-                                        "duration_stdev": cfg.NA,
-                                        "number": 0,
-                                        "inter_duration_mean": cfg.NA,
-                                        "inter_duration_stdev": cfg.NA,
-                                    }
-                                )
-                            continue
-
-                        if len(rows) % 2:
-                            out_cat.append(
-                                {
-                                    "subject": subject,
-                                    "behavior": behavior,
-                                    "modifiers": modifier,
-                                    "duration": cfg.UNPAIRED,
-                                    "duration_mean": cfg.UNPAIRED,
-                                    "duration_stdev": cfg.UNPAIRED,
-                                    "number": cfg.UNPAIRED,
-                                    "inter_duration_mean": cfg.UNPAIRED,
-                                    "inter_duration_stdev": cfg.UNPAIRED,
-                                }
-                            )
-                        else:
-                            all_event_durations: list = []
-                            all_event_interdurations: list = []
-                            for idx, row in enumerate(rows):
-                                # event
-                                if idx % 2 == 0:
-                                    if row[0] is not None and rows[idx + 1][0] is not None:
-                                        new_init, new_end = float(row[0]), float(rows[idx + 1][0])
-                                        all_event_durations.append(new_end - new_init)
-                                    else:
-                                        all_event_durations.append(float("NaN"))
-
-                                # inter event if same observation
-                                if idx % 2 and idx != len(rows) - 1 and row[1] == rows[idx + 1][1]:
-                                    if row[0] is not None and rows[idx + 1][0] is not None:
-                                        # and (
-                                        # parameters["start time"] <= row[0] <= parameters["end time"]
-                                        # and parameters["start time"] <= rows[idx + 1][0] <= parameters["end time"]
-                                        # ):
-                                        all_event_interdurations.append(float(rows[idx + 1][0]) - float(row[0]))
-                                    else:
-                                        all_event_interdurations.append(float("NaN"))
-
-                            # events
-                            if [x for x in all_event_durations if math.isnan(x)]:
-                                total_duration = cfg.NA
-                            else:
-                                total_duration = round(sum(all_event_durations), 3)
-                            if [x for x in all_event_durations if math.isnan(x)] or len(all_event_durations) == 0:
-                                duration_mean = cfg.NA
-                                duration_stdev = cfg.NA
-                            else:
-                                duration_mean = round(statistics.mean(all_event_durations), 3)
-                                if len(all_event_durations) > 1:
-                                    duration_stdev = round(statistics.stdev(all_event_durations), 3)
-                                else:
-                                    duration_stdev = cfg.NA
-                            # interduration
-                            if [x for x in all_event_interdurations if math.isnan(x)] or len(all_event_interdurations) == 0:
-                                inter_duration_mean = cfg.NA
-                                inter_duration_stdev = cfg.NA
-                            else:
-                                inter_duration_mean = round(statistics.mean(all_event_interdurations), 3)
-                                if len(all_event_interdurations) > 1:
-                                    inter_duration_stdev = round(statistics.stdev(all_event_interdurations), 3)
-                                else:
-                                    inter_duration_stdev = cfg.NA
-
-                            out_cat.append(
-                                {
-                                    "subject": subject,
-                                    "behavior": behavior,
-                                    "modifiers": modifier,
-                                    "duration": total_duration,
-                                    "duration_mean": duration_mean,
-                                    "duration_stdev": duration_stdev,
-                                    "number": len(all_event_durations),
-                                    "inter_duration_mean": inter_duration_mean,
-                                    "inter_duration_stdev": inter_duration_stdev,
-                                }
-                            )
-
-            else:  # no modifiers
-                if project_functions.event_type(behavior, ethogram) in cfg.POINT_EVENT_TYPES:
+            behavior_type = project_functions.event_type(behavior, ethogram)
+            for modifier in modifier_specs:
+                mod_label = "" if modifier is None else modifier
+                if modifier is None:
                     cursor.execute(
-                        ("SELECT occurence, observation FROM events WHERE subject = ? AND code = ? ORDER BY observation, occurence"),
+                        "SELECT occurence, observation FROM events WHERE subject = ? AND code = ? ORDER BY observation, occurence",
                         (subject, behavior),
                     )
+                else:
+                    cursor.execute(
+                        "SELECT occurence, observation FROM events WHERE subject = ? AND code = ? AND modifiers = ? ORDER BY observation, occurence",
+                        (subject, behavior, modifier),
+                    )
+                rows = list(cursor.fetchall())
 
-                    rows = list(cursor.fetchall())
-
+                if behavior_type in cfg.POINT_EVENT_TYPES:
                     if len(selected_observations) == 1:
-                        new_rows: list = []
-                        for occurence, observation in rows:
-                            if occurence is None:
-                                new_rows.append([float("NaN"), observation])
-                            else:
-                                new_rows.append([occurence, observation])
-                        rows = list(new_rows)
+                        rows = [[float("NaN") if occurence is None else occurence, observation] for occurence, observation in rows]
 
-                    # include behaviors without events
                     if len(rows) == 0:
                         if not parameters[cfg.EXCLUDE_BEHAVIORS]:
                             out_cat.append(
@@ -961,27 +790,15 @@ def time_budget_analysis(
                             )
                         continue
 
-                    # inter events duration
-                    all_event_interdurations = []
-                    for idx, row in enumerate(rows):
-                        if idx and row[1] == rows[idx - 1][1]:
-                            all_event_interdurations.append(float(row[0]) - float(rows[idx - 1][0]))
-
-                    if [x for x in all_event_interdurations if math.isnan(x)] or len(all_event_interdurations) == 0:
-                        inter_duration_mean = cfg.NA
-                        inter_duration_stdev = cfg.NA
-                    else:
-                        inter_duration_mean = round(statistics.mean(all_event_interdurations), 3)
-                        if len(all_event_interdurations) > 1:
-                            inter_duration_stdev = round(statistics.stdev(all_event_interdurations), 3)
-                        else:
-                            inter_duration_stdev = cfg.NA
-
+                    all_event_interdurations = [
+                        float(row[0]) - float(rows[idx - 1][0]) for idx, row in enumerate(rows) if idx and row[1] == rows[idx - 1][1]
+                    ]
+                    inter_duration_mean, inter_duration_stdev = _mean_stdev(all_event_interdurations)
                     out_cat.append(
                         {
                             "subject": subject,
                             "behavior": behavior,
-                            "modifiers": "",
+                            "modifiers": mod_label,
                             "duration": cfg.NA,
                             "duration_mean": cfg.NA,
                             "duration_stdev": cfg.NA,
@@ -991,26 +808,15 @@ def time_budget_analysis(
                         }
                     )
 
-                if project_functions.event_type(behavior, ethogram) in cfg.STATE_EVENT_TYPES:
-                    cursor.execute(
-                        ("SELECT occurence, observation FROM events WHERE subject = ? AND code = ? ORDER BY observation, occurence"),
-                        (subject, behavior),
-                    )
-
-                    rows = list(cursor.fetchall())
-
+                elif behavior_type in cfg.STATE_EVENT_TYPES:
                     if len(rows) == 0:
-                        if not parameters[cfg.EXCLUDE_BEHAVIORS]:  # include behaviors without events
-                            # check if observation from pictures
-                            if parameters["start time"] == dec("0.000") and parameters["end time"] == dec("0.000"):
-                                duration = cfg.NA
-                            else:
-                                duration = 0.000
+                        if not parameters[cfg.EXCLUDE_BEHAVIORS]:
+                            duration = cfg.NA if (parameters["start time"] == dec("0.000") and parameters["end time"] == dec("0.000")) else 0.000
                             out_cat.append(
                                 {
                                     "subject": subject,
                                     "behavior": behavior,
-                                    "modifiers": "",
+                                    "modifiers": mod_label,
                                     "duration": duration,
                                     "duration_mean": cfg.NA,
                                     "duration_stdev": cfg.NA,
@@ -1021,12 +827,12 @@ def time_budget_analysis(
                             )
                         continue
 
-                    if len(rows) % 2:  # unpaired events
+                    if len(rows) % 2:
                         out_cat.append(
                             {
                                 "subject": subject,
                                 "behavior": behavior,
-                                "modifiers": "",
+                                "modifiers": mod_label,
                                 "duration": cfg.UNPAIRED,
                                 "duration_mean": cfg.UNPAIRED,
                                 "duration_stdev": cfg.UNPAIRED,
@@ -1035,67 +841,39 @@ def time_budget_analysis(
                                 "inter_duration_stdev": cfg.UNPAIRED,
                             }
                         )
-                    else:
-                        all_event_durations: list = []
-                        all_event_interdurations: list = []
-                        for idx, row in enumerate(rows):
-                            # event
-                            if idx % 2 == 0:
-                                if row[0] is not None and rows[idx + 1][0] is not None:
-                                    new_init, new_end = float(row[0]), float(rows[idx + 1][0])
-                                    all_event_durations.append(new_end - new_init)
-                                else:
-                                    all_event_durations.append(float("NaN"))
+                        continue
 
-                            # inter event if same observation
-                            if idx % 2 and idx != len(rows) - 1 and row[1] == rows[idx + 1][1]:
-                                if row[0] is not None and rows[idx + 1][0] is not None:
-                                    # and (
-                                    # parameters["start time"] <= row[0] <= parameters["end time"]
-                                    # and parameters["start time"] <= rows[idx + 1][0] <= parameters["end time"]
-                                    # ):
-                                    all_event_interdurations.append(float(rows[idx + 1][0]) - float(row[0]))
-                                else:
-                                    all_event_interdurations.append(float("NaN"))
-
-                        # events
-                        if [x for x in all_event_durations if math.isnan(x)]:
-                            total_duration = cfg.NA
-                        else:
-                            total_duration = round(sum(all_event_durations), 3)
-                        if [x for x in all_event_durations if math.isnan(x)] or len(all_event_durations) == 0:
-                            duration_mean = cfg.NA
-                            duration_stdev = cfg.NA
-                        else:
-                            duration_mean = round(statistics.mean(all_event_durations), 3)
-                            if len(all_event_durations) > 1:
-                                duration_stdev = round(statistics.stdev(all_event_durations), 3)
+                    all_event_durations: list = []
+                    all_event_interdurations = []
+                    for idx, row in enumerate(rows):
+                        if idx % 2 == 0:
+                            if row[0] is not None and rows[idx + 1][0] is not None:
+                                all_event_durations.append(float(rows[idx + 1][0]) - float(row[0]))
                             else:
-                                duration_stdev = cfg.NA
-                        # interduration
-                        if [x for x in all_event_interdurations if math.isnan(x)] or len(all_event_interdurations) == 0:
-                            inter_duration_mean = cfg.NA
-                            inter_duration_stdev = cfg.NA
-                        else:
-                            inter_duration_mean = round(statistics.mean(all_event_interdurations), 3)
-                            if len(all_event_interdurations) > 1:
-                                inter_duration_stdev = round(statistics.stdev(all_event_interdurations), 3)
+                                all_event_durations.append(float("NaN"))
+                        if idx % 2 and idx != len(rows) - 1 and row[1] == rows[idx + 1][1]:
+                            if row[0] is not None and rows[idx + 1][0] is not None:
+                                all_event_interdurations.append(float(rows[idx + 1][0]) - float(row[0]))
                             else:
-                                inter_duration_stdev = cfg.NA
+                                all_event_interdurations.append(float("NaN"))
 
-                        out_cat.append(
-                            {
-                                "subject": subject,
-                                "behavior": behavior,
-                                "modifiers": "",
-                                "duration": total_duration,
-                                "duration_mean": duration_mean,
-                                "duration_stdev": duration_stdev,
-                                "number": len(all_event_durations),
-                                "inter_duration_mean": inter_duration_mean,
-                                "inter_duration_stdev": inter_duration_stdev,
-                            }
-                        )
+                    total_duration = cfg.NA if any(math.isnan(x) for x in all_event_durations) else round(sum(all_event_durations), 3)
+                    duration_mean, duration_stdev = _mean_stdev(all_event_durations)
+                    inter_duration_mean, inter_duration_stdev = _mean_stdev(all_event_interdurations)
+
+                    out_cat.append(
+                        {
+                            "subject": subject,
+                            "behavior": behavior,
+                            "modifiers": mod_label,
+                            "duration": total_duration,
+                            "duration_mean": duration_mean,
+                            "duration_stdev": duration_stdev,
+                            "number": len(all_event_durations),
+                            "inter_duration_mean": inter_duration_mean,
+                            "inter_duration_stdev": inter_duration_stdev,
+                        }
+                    )
 
         out += out_cat
 

@@ -20,6 +20,7 @@ This file is part of BORIS.
 
 """
 
+import copy
 import datetime as dt
 import logging
 import math
@@ -27,54 +28,82 @@ import os
 import pathlib as pl
 from decimal import Decimal as dec
 
-import shiboken6
 import tablib
-from PySide6.QtCore import QObject, Signal
-from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox
+from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox
 
+from . import (
+    async_workers,
+    db_functions,
+    dialog,
+    export_observation,
+    observation_operations,
+    project_functions,
+    select_observations,
+    select_subj_behav,
+)
 from . import config as cfg
-from . import db_functions, dialog, export_observation, observation_operations, project_functions, select_observations, select_subj_behav
 from . import utilities as util
 
 logger = logging.getLogger(__name__)
 
 
-def export_events_as_behavioral_sequences(self, separated_subjects=False, timed=False):
-    """
-    export events from selected observations by subject as behavioral sequences (plain text file)
-    behaviors are separated by character specified in self.config_param['behav_seq_separator'] (usually pipe |)
-    for use with Behatrix (see https://www.boris.unito.it/pages/behatrix)
+def _dispatch_export(self, status_label: str, done_msg: str, fn, on_finished, err_prefix: str = "") -> None:
+    task_id = self.start_async_task(status_label) if hasattr(self, "start_async_task") else None
 
-    Args:
-        separated_subjects (bool):
-        timed (bool):
-    """
+    def _done(res) -> None:
+        if hasattr(self, "finish_async_task"):
+            self.finish_async_task(done_msg, task_id=task_id)
+        on_finished(res)
 
-    # ask user for observations to analyze
-    _, selected_observations = select_observations.select_observations2(
-        self, cfg.MULTIPLE, "Select observations to export as behavioral sequences"
-    )
+    def _err(err: str) -> None:
+        if hasattr(self, "finish_async_task"):
+            self.finish_async_task("", task_id=task_id)
+        QMessageBox.critical(
+            None,
+            cfg.programName,
+            f"{err_prefix}{err}",
+            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
+            QMessageBox.StandardButton.NoButton,
+        )
 
+    async_workers.run_in_thread_pool(fn, on_finished=_done, on_error=_err)
+
+
+def _select_export_scope(
+    self,
+    title: str,
+    *,
+    show_include_modifiers: bool = False,
+    empty_warning: str = "Select subject(s) and behavior(s) to analyze",
+    require_timestamp: bool = False,
+) -> tuple[list[str], dict] | None:
+    _, selected_observations = select_observations.select_observations2(self, cfg.MULTIPLE, windows_title=title)
     if not selected_observations:
-        return
-
-    # check if coded behaviors are defined in ethogram
+        return None
+    if require_timestamp:
+        max_obs_length, _ = observation_operations.observation_length(self.pj, selected_observations)
+        if max_obs_length.is_nan():
+            QMessageBox.critical(
+                None,
+                cfg.programName,
+                "This function is not available for observations with events that do not have timestamp",
+                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
+                QMessageBox.StandardButton.NoButton,
+            )
+            return None
     if project_functions.check_coded_behaviors_in_obs_list(self.pj, selected_observations):
-        return
-
-    # check if state events are paired
+        return None
     not_ok, selected_observations = project_functions.check_state_events(self.pj, selected_observations)
     if not_ok or not selected_observations:
-        return
+        return None
 
     if len(selected_observations) == 1:
         max_media_duration_all_obs, _ = observation_operations.media_duration(self.pj[cfg.OBSERVATIONS], selected_observations)
         start_coding, end_coding, _ = observation_operations.coding_time(self.pj[cfg.OBSERVATIONS], selected_observations)
         start_interval, end_interval = observation_operations.time_intervals_range(self.pj[cfg.OBSERVATIONS], selected_observations)
     else:
-        max_media_duration_all_obs = None
-        start_coding, end_coding = dec("NaN"), dec("NaN")
-        start_interval, end_interval = None, None
+        max_media_duration_all_obs, start_coding, end_coding, start_interval, end_interval = None, dec("NaN"), dec("NaN"), None, None
 
     parameters = select_subj_behav.choose_obs_subj_behav_category(
         self,
@@ -84,39 +113,65 @@ def export_events_as_behavioral_sequences(self, separated_subjects=False, timed=
         start_interval=start_interval,
         end_interval=end_interval,
         maxTime=max_media_duration_all_obs,
-        show_include_modifiers=True,
+        show_include_modifiers=show_include_modifiers,
         show_exclude_non_coded_behaviors=False,
         n_observations=len(selected_observations),
     )
-
     if parameters == {}:
-        return
+        return None
     if not parameters[cfg.SELECTED_SUBJECTS] or not parameters[cfg.SELECTED_BEHAVIORS]:
-        QMessageBox.warning(None, cfg.programName, "Select subject(s) and behavior(s) to analyze")
+        QMessageBox.warning(None, cfg.programName, empty_warning)
+        return None
+    return selected_observations, parameters
+
+
+def export_events_as_behavioral_sequences(self, separated_subjects=False, timed=False):
+    """
+    export events from selected observations by subject as behavioral sequences (plain text file)
+    behaviors are separated by character specified in self.config_param['behav_seq_separator'] (usually pipe |)
+    for use with Behatrix (see https://www.boris.unito.it/pages/behatrix)
+    """
+    scope = _select_export_scope(self, "Select observations to export as behavioral sequences", show_include_modifiers=True)
+    if scope is None:
         return
+    selected_observations, parameters = scope
 
     file_name, _ = QFileDialog.getSaveFileName(self, "Export events as behavioral sequences", "", "Text files (*.txt);;All files (*)")
 
     if not file_name:
         return
-    r, msg = export_observation.observation_to_behavioral_sequences(
-        pj=self.pj,
-        selected_observations=selected_observations,
-        parameters=parameters,
-        behaviors_separator=self.config_param["behav_seq_separator"],
-        separated_subjects=separated_subjects,
-        timed=timed,
-        file_name=file_name,
+
+    pj_snap = async_workers.snapshot_project(self.pj, selected_observations)
+    obs_snap, params_snap, separator = list(selected_observations), copy.deepcopy(parameters), self.config_param["behav_seq_separator"]
+
+    def _on_finished(result: tuple[bool, str]) -> None:
+        r, msg = result
+        if not r:
+            logger.critical(f"Error while exporting events as behavioral sequences: {msg}")
+            QMessageBox.critical(
+                None,
+                cfg.programName,
+                f"Error while exporting events as behavioral sequences:<br>{msg}",
+                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
+                QMessageBox.StandardButton.NoButton,
+            )
+
+    _dispatch_export(
+        self,
+        "Exporting behavioral sequences...",
+        "Behavioral sequences exported",
+        lambda: export_observation.observation_to_behavioral_sequences(
+            pj=pj_snap,
+            selected_observations=obs_snap,
+            parameters=params_snap,
+            behaviors_separator=separator,
+            separated_subjects=separated_subjects,
+            timed=timed,
+            file_name=file_name,
+        ),
+        _on_finished,
+        "Error while exporting events as behavioral sequences:<br>",
     )
-    if not r:
-        logger.critical(f"Error while exporting events as behavioral sequences: {msg}")
-        QMessageBox.critical(
-            None,
-            cfg.programName,
-            f"Error while exporting events as behavioral sequences:<br>{msg}",
-            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
-            QMessageBox.StandardButton.NoButton,
-        )
 
 
 def export_tabular_events(self, mode: str = "tabular") -> None:
@@ -127,65 +182,10 @@ def export_tabular_events(self, mode: str = "tabular") -> None:
     Args:
         mode (str): export mode: must be ["tabular", "jwatcher"]
     """
-
-    # ask user observations to analyze
-    _, selected_observations = select_observations.select_observations2(
-        self, cfg.MULTIPLE, windows_title="Select observations for exporting events"
-    )
-
-    if not selected_observations:
+    scope = _select_export_scope(self, "Select observations for exporting events", require_timestamp=(mode == "jwatcher"))
+    if scope is None:
         return
-
-    if mode == "jwatcher":
-        # check if images observation in list
-        max_obs_length, _ = observation_operations.observation_length(self.pj, selected_observations)
-
-        # exit with message if events do not have timestamp
-        if max_obs_length.is_nan():
-            QMessageBox.critical(
-                None,
-                cfg.programName,
-                ("This function is not available for observations with events that do not have timestamp"),
-                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
-                QMessageBox.StandardButton.NoButton,
-            )
-            return
-
-    # check if coded behaviors are defined in ethogram
-    if project_functions.check_coded_behaviors_in_obs_list(self.pj, selected_observations):
-        return
-
-    # check if state events are paired
-    not_ok, selected_observations = project_functions.check_state_events(self.pj, selected_observations)
-    if not_ok or not selected_observations:
-        return
-
-    if len(selected_observations) == 1:
-        max_media_duration_all_obs, _ = observation_operations.media_duration(self.pj[cfg.OBSERVATIONS], selected_observations)
-        start_coding, end_coding, _ = observation_operations.coding_time(self.pj[cfg.OBSERVATIONS], selected_observations)
-        start_interval, end_interval = observation_operations.time_intervals_range(self.pj[cfg.OBSERVATIONS], selected_observations)
-    else:
-        max_media_duration_all_obs = None
-        start_coding, end_coding = dec("NaN"), dec("NaN")
-        start_interval, end_interval = None, None
-
-    parameters = select_subj_behav.choose_obs_subj_behav_category(
-        self,
-        selected_observations,
-        start_coding=start_coding,
-        end_coding=end_coding,
-        start_interval=start_interval,
-        end_interval=end_interval,
-        maxTime=max_media_duration_all_obs,
-        show_include_modifiers=False,
-        show_exclude_non_coded_behaviors=False,
-        n_observations=len(selected_observations),
-    )
-    if parameters == {}:
-        return
-    if not parameters[cfg.SELECTED_SUBJECTS] or not parameters[cfg.SELECTED_BEHAVIORS]:
-        QMessageBox.warning(None, cfg.programName, "Select subject(s) and behavior(s) to analyze")
-        return
+    selected_observations, parameters = scope
 
     if mode == "tabular":
         available_formats = (
@@ -248,40 +248,59 @@ def export_tabular_events(self, mode: str = "tabular") -> None:
         output_format = "dat"
 
     mem_command = ""  # remember user choice when file already exists
+    jobs: list[tuple[str, str]] = []
     for obs_id in selected_observations:
         if len(selected_observations) > 1 or mode == "jwatcher":
-            file_name = f"{pl.Path(exportDir) / util.safeFileName(obs_id)}.{output_format}"
-            # check if file with new extension already exists
-            if mem_command != cfg.OVERWRITE_ALL and pl.Path(file_name).is_file():
+            target_file = f"{pl.Path(exportDir) / util.safeFileName(obs_id)}.{output_format}"
+            if mem_command != cfg.OVERWRITE_ALL and pl.Path(target_file).is_file():
                 if mem_command == cfg.SKIP_ALL:
                     continue
                 mem_command = dialog.MessageDialog(
                     cfg.programName,
-                    f"The file {file_name} already exists.",
+                    f"The file {target_file} already exists.",
                     (cfg.OVERWRITE, cfg.OVERWRITE_ALL, cfg.SKIP, cfg.SKIP_ALL, cfg.CANCEL),
                 )
                 if mem_command == cfg.CANCEL:
                     return
-                if mem_command in [cfg.SKIP, cfg.SKIP_ALL]:
+                if mem_command in (cfg.SKIP, cfg.SKIP_ALL):
                     continue
+        else:
+            target_file = file_name
+        jobs.append((obs_id, target_file))
 
-        if mode == "tabular":
-            r, msg = export_observation.export_tabular_events(
-                self.pj,
-                parameters,
-                obs_id,
-                self.pj[cfg.OBSERVATIONS][obs_id],
-                self.pj[cfg.ETHOGRAM],
-                file_name,
-                output_format,
-            )
+    if not jobs:
+        return
 
-        if mode == "jwatcher":
+    if mode == "jwatcher":
+        for obs_id, target_file in jobs:
             r, msg = export_observation.export_events_jwatcher(
-                parameters, obs_id, self.pj[cfg.OBSERVATIONS][obs_id], self.pj[cfg.ETHOGRAM], file_name, output_format
+                parameters, obs_id, self.pj[cfg.OBSERVATIONS][obs_id], self.pj[cfg.ETHOGRAM], target_file, output_format
             )
+            if not r and msg:
+                QMessageBox.critical(
+                    None,
+                    cfg.programName,
+                    msg,
+                    QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
+                    QMessageBox.StandardButton.NoButton,
+                )
+        return
 
-        if not r and msg:
+    pj_snap = async_workers.snapshot_project(self.pj, [obs_id for obs_id, _ in jobs])
+    params_snap = copy.deepcopy(parameters)
+
+    def _run_tabular_jobs() -> list[str]:
+        errors: list[str] = []
+        for obs_id, target_file in jobs:
+            r, msg = export_observation.export_tabular_events(
+                pj_snap, params_snap, obs_id, pj_snap[cfg.OBSERVATIONS][obs_id], pj_snap[cfg.ETHOGRAM], target_file, output_format
+            )
+            if not r and msg:
+                errors.append(msg)
+        return errors
+
+    def _on_finished(errors: list[str]) -> None:
+        for msg in errors:
             QMessageBox.critical(
                 None,
                 cfg.programName,
@@ -289,6 +308,194 @@ def export_tabular_events(self, mode: str = "tabular") -> None:
                 QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
                 QMessageBox.StandardButton.NoButton,
             )
+
+    _dispatch_export(self, "Exporting tabular events...", "Tabular events exported", _run_tabular_jobs, _on_finished)
+
+
+def _aggregated_fields_type(pj: dict, max_modif_number: int) -> dict:
+    fields_type_dict: dict = {
+        "Observation id": str,
+        "Observation date": dt.datetime,
+        "Description": str,
+        "Observation type": str,
+        "Source": str,
+        "Time offset (s)": str,
+        "Coding duration": float,
+        "Media duration (s)": str,
+        "FPS (frame/s)": str,
+    }
+    if cfg.INDEPENDENT_VARIABLES in pj:
+        for idx in util.sorted_keys(pj[cfg.INDEPENDENT_VARIABLES]):
+            iv = pj[cfg.INDEPENDENT_VARIABLES][idx]
+            if iv["type"] == "timestamp":
+                fields_type_dict[iv["label"]] = dt.datetime
+            elif iv["type"] == "numeric":
+                fields_type_dict[iv["label"]] = float
+            else:
+                fields_type_dict[iv["label"]] = str
+
+    fields_type_dict.update(
+        {
+            "Subject": str,
+            "Observation duration by subject by observation": float,
+            "Behavior": str,
+            "Behavioral category": str,
+        }
+    )
+    for i in range(max_modif_number):
+        fields_type_dict[f"Modifier #{i + 1}"] = str
+
+    fields_type_dict.update(
+        {
+            "Behavior type": str,
+            "Start (s)": float,
+            "Stop (s)": float,
+            "Duration (s)": float,
+            "Media file name": str,
+            "Image index start": float,
+            "Image index stop": float,
+            "Image file path start": str,
+            "Image file path stop": str,
+            "Comment start": str,
+            "Comment stop": str,
+        }
+    )
+    return fields_type_dict
+
+
+def _compute_and_write_aggregated_events(
+    pj: dict,
+    selected_observations: list[str],
+    parameters: dict,
+    flag_group: bool,
+    output_format: str,
+    file_name: str,
+    export_dir: str,
+    per_obs_paths: dict[str, str],
+) -> list[tuple[str, str]]:
+    """Pure worker body for aggregated events export. Returns list of ``(severity, message)`` errors."""
+    errors: list[tuple[str, str]] = []
+    if output_format == cfg.SQL_EXT:
+        _, _, conn = db_functions.load_aggregated_events_in_db(
+            pj, parameters[cfg.SELECTED_SUBJECTS], selected_observations, parameters[cfg.SELECTED_BEHAVIORS]
+        )
+        try:
+            with open(file_name, "w") as f:
+                f.writelines(f"{line}\n" for line in conn.iterdump())
+        except OSError:
+            errors.append(("critical", f"The file {file_name} can not be saved"))
+        finally:
+            if conn is not None:
+                conn.close()
+        return errors
+
+    tot_max_modifiers: int = 0
+    for obs_id in selected_observations:
+        _, max_modifiers = export_observation.export_aggregated_events(pj, parameters, obs_id)
+        tot_max_modifiers = max(tot_max_modifiers, max_modifiers)
+
+    logger.debug(f"tot_max_modifiers: {tot_max_modifiers}")
+
+    dtype_map = _aggregated_fields_type(pj, tot_max_modifiers)
+    header = list(dtype_map.keys())
+    data_grouped_obs = tablib.Dataset()
+
+    for obs_id in selected_observations:
+        logger.debug(f"Exporting aggregated events for obs Id: {obs_id}")
+        data_single_obs, _ = export_observation.export_aggregated_events(
+            pj, parameters, obs_id, force_number_modifiers=tot_max_modifiers
+        )
+        try:
+            index = header.index("Start (s)")
+            if cfg.NA not in [x[index] for x in list(data_single_obs)]:
+                data_single_obs_sorted = tablib.Dataset(*sorted(data_single_obs, key=lambda x: float(x[index])), headers=header)
+            else:
+                index = header.index("Image index start")
+                data_single_obs_sorted = tablib.Dataset(*sorted(data_single_obs, key=lambda x: float(x[index])), headers=header)
+        except (ValueError, TypeError, IndexError):
+            data_single_obs_sorted = tablib.Dataset(*list(data_single_obs), headers=header)
+
+        data_single_obs_sorted.title = obs_id
+
+        if (not flag_group) and (output_format not in (cfg.SDIS_EXT, cfg.TBS_EXT)):
+            target_file = per_obs_paths.get(obs_id)
+            if target_file:
+                r, msg = export_observation.dataset_write(data_single_obs_sorted, target_file, output_format, dtype=dtype_map)
+                if not r:
+                    errors.append(("warning", msg))
+
+        data_grouped_obs.extend(data_single_obs_sorted)
+
+    data_grouped_obs_all = tablib.Dataset(headers=header)
+    data_grouped_obs_all.extend(data_grouped_obs)
+    data_grouped_obs_all.title = "Aggregated events"
+
+    start_idx = header.index("Start (s)")
+    stop_idx = header.index("Stop (s)")
+
+    if output_format == cfg.TBS_EXT:
+        out: str = ""
+        for obs_id in selected_observations:
+            out += f"# {obs_id}\n"
+            for event in list(data_grouped_obs_all):
+                if event[0] == obs_id:
+                    behavior = event[header.index("Behavior")]
+                    subject = event[header.index("Subject")]
+                    for char in (" ", "-", "/"):
+                        behavior = behavior.replace(char, "_")
+                        subject = subject.replace(char, "_")
+                    event_start = f"{float(event[start_idx]):.3f}"
+                    event_stop = f"{float(event[start_idx]) + 0.001:.3f}" if not event[stop_idx] else f"{float(event[stop_idx]):.3f}"
+                    bs_timed = [f"{subject}_{behavior}"] * round((float(event_stop) - float(event_start)) * 100)
+                    out += "|".join(bs_timed)
+            out += "\n"
+            if not flag_group:
+                target_file = f"{pl.Path(export_dir) / util.safeFileName(obs_id)}.{output_format}"
+                try:
+                    with open(target_file, "wb") as f:
+                        f.write(str.encode(out))
+                except OSError as e:
+                    errors.append(("critical", f"The file {target_file} can not be saved: {e}"))
+                out = ""
+        if flag_group:
+            try:
+                with open(file_name, "wb") as f:
+                    f.write(str.encode(out))
+            except OSError as e:
+                errors.append(("critical", f"The file {file_name} can not be saved: {e}"))
+        return errors
+
+    if output_format == cfg.SDIS_EXT:
+        sdis_header = f"% SDIS file created by BORIS (www.boris.unito.it) at {util.datetime_iso8601(dt.datetime.now())}\nTimed <seconds>;\n"
+        out = sdis_header
+        for obs_id in selected_observations:
+            out += f"\n<{obs_id}>\n"
+            for event in list(data_grouped_obs_all):
+                if event[0] == obs_id:
+                    behavior = event[header.index("Behavior")]
+                    subject = event[header.index("Subject")]
+                    for char in (" ", "-", "/"):
+                        behavior = behavior.replace(char, "_")
+                        subject = subject.replace(char, "_")
+                    event_start = f"{float(event[start_idx]):.3f}"
+                    event_stop = f"{float(event[start_idx]) + 0.001:.3f}" if not event[stop_idx] else f"{float(event[stop_idx]):.3f}"
+                    out += f"{subject}_{behavior},{event_start}-{event_stop} "
+            out += "/\n\n"
+            if not flag_group:
+                target_file = f"{pl.Path(export_dir) / util.safeFileName(obs_id)}.{output_format}"
+                with open(target_file, "wb") as f:
+                    f.write(str.encode(out))
+                out = sdis_header
+        if flag_group:
+            with open(file_name, "wb") as f:
+                f.write(str.encode(out))
+        return errors
+
+    if flag_group:
+        r, msg = export_observation.dataset_write(data_grouped_obs_all, file_name, output_format, dtype=dtype_map)
+        if not r:
+            errors.append(("warning", msg))
+    return errors
 
 
 def export_aggregated_events(self):
@@ -299,100 +506,14 @@ def export_aggregated_events(self):
 
     Formats can be SQL (sql), SDIS (sds), Tabular format (tsv, csv, ods, xlsx, xls, html) or Pandas dataframe
     """
-
-    def fields_type(max_modif_number: int) -> dict:
-        fields_type_dict: dict = {
-            "Observation id": str,
-            "Observation date": dt.datetime,
-            "Description": str,
-            "Observation type": str,
-            "Source": str,
-            "Time offset (s)": str,
-            "Coding duration": float,
-            "Media duration (s)": str,
-            "FPS (frame/s)": str,
-        }
-        # TODO: "Media duration (s)" and "FPS (frame/s)" can be float for observation from 1 video
-
-        if cfg.INDEPENDENT_VARIABLES in self.pj:
-            for idx in util.sorted_keys(self.pj[cfg.INDEPENDENT_VARIABLES]):
-                if self.pj[cfg.INDEPENDENT_VARIABLES][idx]["type"] == "timestamp":
-                    fields_type_dict[self.pj[cfg.INDEPENDENT_VARIABLES][idx]["label"]] = dt.datetime
-                elif self.pj[cfg.INDEPENDENT_VARIABLES][idx]["type"] == "numeric":
-                    fields_type_dict[self.pj[cfg.INDEPENDENT_VARIABLES][idx]["label"]] = float
-                else:
-                    fields_type_dict[self.pj[cfg.INDEPENDENT_VARIABLES][idx]["label"]] = str
-
-        fields_type_dict.update(
-            {
-                "Subject": str,
-                "Observation duration by subject by observation": float,
-                "Behavior": str,
-                "Behavioral category": str,
-            }
-        )
-
-        # max number of modifiers
-        for i in range(max_modif_number):
-            fields_type_dict[f"Modifier #{i + 1}"] = str
-
-        fields_type_dict.update(
-            {
-                "Behavior type": str,
-                "Start (s)": float,
-                "Stop (s)": float,
-                "Duration (s)": float,
-                "Media file name": str,
-                "Image index start": float,  # add image index and image file path to header
-                "Image index stop": float,
-                "Image file path start": str,
-                "Image file path stop": str,
-                "Comment start": str,
-                "Comment stop": str,
-            }
-        )
-
-        return fields_type_dict
-
-    _, selected_observations = select_observations.select_observations2(self, cfg.MULTIPLE, "Select observations for exporting events")
-    if not selected_observations:
-        return
-
-    # check if coded behaviors are defined in ethogram
-    if project_functions.check_coded_behaviors_in_obs_list(self.pj, selected_observations):
-        return
-
-    # check if state events are paired
-    not_ok, selected_observations = project_functions.check_state_events(self.pj, selected_observations)
-    if not_ok or not selected_observations:
-        return
-
-    if len(selected_observations) == 1:
-        max_media_duration_all_obs, _ = observation_operations.media_duration(self.pj[cfg.OBSERVATIONS], selected_observations)
-        start_coding, end_coding, _ = observation_operations.coding_time(self.pj[cfg.OBSERVATIONS], selected_observations)
-        start_interval, end_interval = observation_operations.time_intervals_range(self.pj[cfg.OBSERVATIONS], selected_observations)
-    else:
-        max_media_duration_all_obs = None
-        start_coding, end_coding = dec("NaN"), dec("NaN")
-        start_interval, end_interval = None, None
-
-    parameters = select_subj_behav.choose_obs_subj_behav_category(
+    scope = _select_export_scope(
         self,
-        selected_observations,
-        start_coding=start_coding,
-        end_coding=end_coding,
-        start_interval=start_interval,
-        end_interval=end_interval,
-        maxTime=max_media_duration_all_obs,
-        show_include_modifiers=False,
-        show_exclude_non_coded_behaviors=False,
-        n_observations=len(selected_observations),
+        "Select observations for exporting events",
+        empty_warning="Select subject(s) and behavior(s) to export",
     )
-    if parameters == {}:
+    if scope is None:
         return
-    if not parameters[cfg.SELECTED_SUBJECTS] or not parameters[cfg.SELECTED_BEHAVIORS]:
-        QMessageBox.warning(None, cfg.programName, "Select subject(s) and behavior(s) to export")
-        return
+    selected_observations, parameters = scope
 
     # check for grouping results
     flag_group = True
@@ -401,6 +522,8 @@ def export_aggregated_events(self):
             dialog.MessageDialog(cfg.programName, "Group events from selected observations in one file?", (cfg.YES, cfg.NO)) == cfg.YES
         )
 
+    fileName = ""
+    exportDir = ""
     if flag_group:
         file_formats = (
             cfg.TSV,
@@ -456,202 +579,51 @@ def export_aggregated_events(self):
         if not exportDir:
             return
 
-    if outputFormat == cfg.SQL_EXT:
-        _, _, conn = db_functions.load_aggregated_events_in_db(
-            self.pj, parameters[cfg.SELECTED_SUBJECTS], selected_observations, parameters[cfg.SELECTED_BEHAVIORS]
-        )
-        try:
-            with open(fileName, "w") as f:
-                for line in conn.iterdump():
-                    f.write(f"{line}\n")
-        except Exception:  # noqa: BLE001
-            QMessageBox.critical(
-                None,
-                cfg.programName,
-                f"The file {fileName} can not be saved",
-                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
-                QMessageBox.StandardButton.NoButton,
-            )
-
-        return
-
-    # compute the maximum number of modifiers
-    tot_max_modifiers: int = 0
-    for obs_id in selected_observations:
-        _, max_modifiers = export_observation.export_aggregated_events(self.pj, parameters, obs_id)
-        tot_max_modifiers = max(tot_max_modifiers, max_modifiers)
-
-    logger.debug(f"tot_max_modifiers: {tot_max_modifiers}")
-
-    data_grouped_obs = tablib.Dataset()
-
-    mem_command: str = ""  # remember user choice when file already exists
-    header = list(fields_type(tot_max_modifiers).keys())
-
-    for obs_id in selected_observations:
-        logger.debug(f"Exporting aggregated events for obs Id: {obs_id}")
-
-        data_single_obs, _ = export_observation.export_aggregated_events(
-            self.pj, parameters, obs_id, force_number_modifiers=tot_max_modifiers
-        )
-
-        try:
-            # order by start time
-            index = header.index("Start (s)")
-            if cfg.NA not in [x[index] for x in list(data_single_obs)]:
-                data_single_obs_sorted = tablib.Dataset(
-                    *sorted(list(data_single_obs), key=lambda x: float(x[index])),
-                    headers=list(fields_type(tot_max_modifiers).keys()),
-                )
-            else:
-                # order by image index
-                index = header.index("Image index start")
-                data_single_obs_sorted = tablib.Dataset(
-                    *sorted(list(data_single_obs), key=lambda x: float(x[index])),
-                    headers=list(fields_type(tot_max_modifiers).keys()),
-                )
-        except Exception:
-            # if error no order
-            data_single_obs_sorted = tablib.Dataset(
-                *list(data_single_obs),
-                headers=list(fields_type(tot_max_modifiers).keys()),
-            )
-
-        data_single_obs_sorted.title = obs_id
-
-        if (not flag_group) and (outputFormat not in (cfg.SDIS_EXT, cfg.TBS_EXT)):
-            fileName = f"{pl.Path(exportDir) / util.safeFileName(obs_id)}.{outputFormat}"
-            # check if file with new extension already exists
-            if mem_command != cfg.OVERWRITE_ALL and pl.Path(fileName).is_file():
+    per_obs_paths: dict[str, str] = {}
+    if (not flag_group) and (outputFormat not in (cfg.SDIS_EXT, cfg.TBS_EXT)):
+        mem_command: str = ""
+        for obs_id in selected_observations:
+            target_file = f"{pl.Path(exportDir) / util.safeFileName(obs_id)}.{outputFormat}"
+            if mem_command != cfg.OVERWRITE_ALL and pl.Path(target_file).is_file():
                 if mem_command == cfg.SKIP_ALL:
                     continue
                 mem_command = dialog.MessageDialog(
                     cfg.programName,
-                    f"The file {fileName} already exists.",
+                    f"The file {target_file} already exists.",
                     (cfg.OVERWRITE, cfg.OVERWRITE_ALL, cfg.SKIP, cfg.SKIP_ALL, cfg.CANCEL),
                 )
                 if mem_command == cfg.CANCEL:
                     return
                 if mem_command in (cfg.SKIP, cfg.SKIP_ALL):
                     continue
+            per_obs_paths[obs_id] = target_file
+        if not per_obs_paths:
+            return
 
-            r, msg = export_observation.dataset_write(data_single_obs_sorted, fileName, outputFormat, dtype=fields_type(max_modifiers))
-            if not r:
-                QMessageBox.warning(
-                    None,
-                    cfg.programName,
-                    msg,
-                    QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
-                    QMessageBox.StandardButton.NoButton,
-                )
+    pj_snap = async_workers.snapshot_project(self.pj, selected_observations)
+    obs_snap, params_snap = list(selected_observations), copy.deepcopy(parameters)
 
-        """
-        # disabled after introduction of the force_number_modifiers parameter in export_aggregated_events function
-        if len(data_single_obs_sorted) and max_modifiers < tot_max_modifiers:
-            for i in range(tot_max_modifiers - max_modifiers):
-                data_single_obs_sorted.insert_col(
-                    14,
-                    col=[""] * (len(list(data_single_obs_sorted))),
-                    header=f"Modif #{i}",
-                )
-        """
-
-        data_grouped_obs.extend(data_single_obs_sorted)
-
-    data_grouped_obs_all = tablib.Dataset(headers=list(fields_type(tot_max_modifiers).keys()))
-
-    data_grouped_obs_all.extend(data_grouped_obs)
-    data_grouped_obs_all.title = "Aggregated events"
-
-    start_idx = header.index("Start (s)")
-    stop_idx = header.index("Stop (s)")
-
-    if outputFormat == cfg.TBS_EXT:  # Timed behavioral sequences
-        out: str = ""
-        for obs_id in selected_observations:
-            # observation id
-            out += f"# {obs_id}\n"
-
-            for event in list(data_grouped_obs_all):
-                if event[0] == obs_id:
-                    behavior = event[header.index("Behavior")]
-                    subject = event[header.index("Subject")]
-                    # replace various char by _
-                    for char in (" ", "-", "/"):
-                        behavior = behavior.replace(char, "_")
-                        subject = subject.replace(char, "_")
-                    event_start = f"{float(event[start_idx]):.3f}"  # start event
-                    if not event[stop_idx]:  # stop event (from end)
-                        event_stop = f"{float(event[start_idx]) + 0.001:.3f}"
-                    else:
-                        event_stop = f"{float(event[stop_idx]):.3f}"
-
-                    bs_timed = [f"{subject}_{behavior}"] * round((float(event_stop) - float(event_start)) * 100)
-                    out += "|".join(bs_timed)
-
-            out += "\n"
-
-            if not flag_group:
-                fileName = f"{pl.Path(exportDir) / util.safeFileName(obs_id)}.{outputFormat}"
-                try:
-                    with open(fileName, "wb") as f:
-                        f.write(str.encode(out))
-                except Exception as e:
-                    QMessageBox.critical(self, cfg.programName, f"The file {fileName} can not be saved: {e}")
-                out = ""
-
-        if flag_group:
-            try:
-                with open(fileName, "wb") as f:
-                    f.write(str.encode(out))
-            except Exception as e:
-                QMessageBox.critical(self, cfg.programName, f"The file {fileName} can not be saved: {e}")
-        return
-
-    if outputFormat == cfg.SDIS_EXT:  # SDIS format
-        out: str = f"% SDIS file created by BORIS (www.boris.unito.it) at {util.datetime_iso8601(dt.datetime.now())}\nTimed <seconds>;\n"
-        for obs_id in selected_observations:
-            # observation id
-            out += "\n<{}>\n".format(obs_id)
-
-            for event in list(data_grouped_obs_all):
-                if event[0] == obs_id:
-                    behavior = event[header.index("Behavior")]
-                    subject = event[header.index("Subject")]
-                    # replace various char by _
-                    for char in (" ", "-", "/"):
-                        behavior = behavior.replace(char, "_")
-                        subject = subject.replace(char, "_")
-
-                    event_start = f"{float(event[start_idx]):.3f}"  # start event
-                    if not event[stop_idx]:  # stop event (from end)
-                        event_stop = f"{float(event[start_idx]) + 0.001:.3f}"
-                    else:
-                        event_stop = f"{float(event[stop_idx]):.3f}"
-                    out += f"{subject}_{behavior},{event_start}-{event_stop} "
-
-            out += "/\n\n"
-            if not flag_group:
-                fileName = f"{pl.Path(exportDir) / util.safeFileName(obs_id)}.{outputFormat}"
-                with open(fileName, "wb") as f:
-                    f.write(str.encode(out))
-                out = f"% SDIS file created by BORIS (www.boris.unito.it) at {util.datetime_iso8601(dt.datetime.now())}\nTimed <seconds>;\n"
-
-        if flag_group:
-            with open(fileName, "wb") as f:
-                f.write(str.encode(out))
-        return
-
-    if flag_group:
-        r, msg = export_observation.dataset_write(data_grouped_obs_all, fileName, outputFormat, dtype=fields_type(max_modifiers))
-        if not r:
-            QMessageBox.warning(
-                None,
+    def _on_finished(errors: list[tuple[str, str]]) -> None:
+        for severity, msg in errors:
+            box = QMessageBox.critical if severity == "critical" else QMessageBox.warning
+            box(
+                self if severity == "critical" else None,
                 cfg.programName,
                 msg,
                 QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
                 QMessageBox.StandardButton.NoButton,
             )
+
+    _dispatch_export(
+        self,
+        "Exporting aggregated events...",
+        "Aggregated events exported",
+        lambda: _compute_and_write_aggregated_events(
+            pj_snap, obs_snap, params_snap, flag_group, outputFormat, fileName, exportDir, per_obs_paths
+        ),
+        _on_finished,
+        "Error while exporting aggregated events: ",
+    )
 
 
 class ExportTextGridWorker(QObject):
@@ -670,9 +642,8 @@ class ExportTextGridWorker(QObject):
         """
         export events as textgrid
         """
+        db_connector = None
         try:
-            mem_command: str = ""
-
             # header/template come nel tuo codice
             interval_subject_header = (
                 "    item [{subject_index}]:\n"
@@ -995,6 +966,9 @@ class ExportTextGridWorker(QObject):
             logger.exception("Unhandled exception in ExportTextGridWorker")
             self.error.emit(str(e))
             self.finished.emit(0, self.export_dir)
+        finally:
+            if db_connector is not None:
+                db_connector.close()
 
 
 def export_events_as_textgrid(self) -> None:
@@ -1081,27 +1055,34 @@ def export_events_as_textgrid(self) -> None:
     results_widget.show()
 
     worker = ExportTextGridWorker(
-        pj=self.pj,
-        selected_observations=selected_observations,
-        parameters=parameters,
+        pj=async_workers.snapshot_project(self.pj, selected_observations),
+        selected_observations=list(selected_observations),
+        parameters=copy.deepcopy(parameters),
         export_dir=export_dir,
     )
 
-    worker.log.connect(results_widget.ptText.appendHtml)
+    task_id = self.start_async_task("Exporting Praat TextGrid...") if hasattr(self, "start_async_task") else None
 
-    def on_worker_error(msg: str):
+    def _append_log(html_msg: str) -> None:
+        try:
+            results_widget.ptText.appendHtml(html_msg)
+        except RuntimeError:
+            pass
+
+    def on_worker_error(msg: str) -> None:
         QMessageBox.critical(self, cfg.programName, msg)
 
-    worker.error.connect(on_worker_error)
+    def on_worker_finished(file_count: int, target_dir: str) -> None:
+        if hasattr(self, "finish_async_task"):
+            self.finish_async_task("Praat TextGrid export completed", task_id=task_id)
+        _append_log(f"Done. {file_count} file(s) were created in {target_dir}.")
+        if getattr(self, "_export_textgrid_worker", None) is worker:
+            self._export_textgrid_worker = None
+        worker.deleteLater()
 
-    def on_worker_finished(file_count: int, export_dir: str):
-        results_widget.ptText.appendHtml(f"Done. {file_count} file(s) were created in {export_dir}.")
+    worker.log.connect(_append_log, Qt.ConnectionType.QueuedConnection)
+    worker.error.connect(on_worker_error, Qt.ConnectionType.QueuedConnection)
+    worker.finished.connect(on_worker_finished, Qt.ConnectionType.QueuedConnection)
 
-    worker.finished.connect(on_worker_finished)
-
-    # Keep a reference while the synchronous export is running.
     self._export_textgrid_worker = worker
-
-    QApplication.processEvents()
-    worker.run()
-    self._export_textgrid_worker = None
+    async_workers.run_in_thread_pool(worker.run)

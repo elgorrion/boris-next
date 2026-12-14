@@ -754,7 +754,8 @@ def test_r22_unsorted_50k_insert_minimal_delta_memory_and_exact_undo(qapp):
     finally:
         _teardown_window(qapp, win)
 
-    # (2) 50,000 completely reversed LIVE rows + insert uses zero-copy EventReorderCommand (< 2 MB) & exact Undo/Redo
+    # (2) 50,000 completely reversed LIVE rows + insert uses unified EventDeltaCommand permutation (< 2 MB) & exact Undo/Redo
+    assert not hasattr(event_undo, "EventReorderCommand")
     rev_events = [[dec(49_999 - i), "Alice", "Call", "", ""] for i in range(50_000)]
     win_rev = _build_window(qapp, rev_events)
     try:
@@ -855,3 +856,53 @@ def test_r210_undo_redo_refresh_media_offset_and_untimed_images(qapp):
         store.detach()
     finally:
         _teardown_window(qapp, win_img)
+
+
+def test_r35_copy_paste_untimed_image_event_skips_nan_duplicate(qapp):
+    win = _build_window(qapp, [])
+    try:
+        obs = win.pj[cfg.OBSERVATIONS][OBS_ID]
+        obs[cfg.TYPE] = cfg.IMAGES
+        win.playerType = cfg.IMAGES
+        win.image_idx = 0
+        win.getLaps = lambda _n=0: dec("NaN")
+        store = event_store.EventStore([[dec("NaN"), "Alice", "Rest", "", "", 1, "img1.jpg"]], cfg.IMAGES)
+        obs[cfg.EVENTS] = store.events
+        win.load_tw_events(OBS_ID)
+        event_undo.reset_undo_stack(win)
+
+        win.tv_events.selectRow(0)
+        event_operations.copy_selected_events(win)
+        event_operations.paste_clipboard_to_events(win)
+        assert len(store.events) == 1
+        assert win.undo_stack.count() == 0
+        assert win.projectChanged is False
+        store.detach()
+    finally:
+        _teardown_window(qapp, win)
+
+
+def test_r38_direct_write_and_redo_display_same_active_states_with_media_offset(qapp):
+    win = _build_window(qapp, [[dec("12.000"), "Alice", "Rest", "", "", cfg.NA]])
+    try:
+        obs = win.pj[cfg.OBSERVATIONS][OBS_ID]
+        obs[cfg.TYPE] = cfg.MEDIA
+        obs[cfg.TIME_OFFSET] = dec("5.000")
+        win.playerType = cfg.MEDIA
+        win.getLaps = lambda _n=0: dec("10.000")
+        store = event_store.EventStore(obs[cfg.EVENTS], cfg.MEDIA)
+        win.load_tw_events(OBS_ID)
+        event_undo.reset_undo_stack(win)
+
+        ev = {cfg.TYPE: cfg.POINT_EVENT, cfg.BEHAVIOR_CODE: "Call", cfg.SUBJECT: "Alice", cfg.MODIFIERS: {}, cfg.EXCLUDED: "", cfg.COMMENT: ""}
+        assert write_event.write_event(win, ev, dec("10.000")) == 0
+        assert win.currentStates["0"] == ["Rest ()"]
+        assert "Rest ()" in win.lbCurrentStates.text()
+
+        event_operations.undo_event_operation(win)
+        assert win.currentStates["0"] == ["Rest ()"]
+        event_operations.redo_event_operation(win)
+        assert win.currentStates["0"] == ["Rest ()"]
+        store.detach()
+    finally:
+        _teardown_window(qapp, win)

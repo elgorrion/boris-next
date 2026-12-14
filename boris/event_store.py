@@ -190,7 +190,7 @@ class EventStore:
         self._first_row, self._event_key_counts = {}, {}
         self._registered_id = self._weak_self = None
         self._register()
-        self.rebuild_indices()
+        self.rebuild_indices(bump_revision=False)
 
     def _register(self) -> None:
         list_id = id(self._events)
@@ -331,7 +331,7 @@ class EventStore:
             return -1 if not rows else rows[-1]
         return len(self._events) - 1
 
-    def rebuild_indices(self, *, bump_revision: bool = False) -> None:
+    def rebuild_indices(self, *, bump_revision: bool = True) -> None:
         """Rebuild all compact search and state-transition indices from self._events."""
         if bump_revision:
             self._revision += 1
@@ -601,19 +601,19 @@ class EventStore:
         moved = [i for i, orig in enumerate(order) if i != orig]
         if not moved:
             if self._dirty or not self._pos_sorted:
-                self.rebuild_indices()
+                self.rebuild_indices(bump_revision=False)
             return True
         if len(moved) <= 64:
             old_rows, new_rows = tuple(events[i] for i in moved), tuple(events[order[i]] for i in moved)
             for i, row in zip(moved, new_rows):
                 events[i] = row
-            self.rebuild_indices()
+            self.rebuild_indices(bump_revision=False)
             self._finish_mutation(EventChange("replace", tuple(moved), old_rows, new_rows))
         else:
             order_arr = array("I", order)
             self._notify_before("begin_reset")
             events[:] = [events[i] for i in order]
-            self.rebuild_indices()
+            self.rebuild_indices(bump_revision=False)
             self._finish_mutation(EventChange("sort", (), (), (), order_arr))
         return True
 
@@ -630,7 +630,7 @@ class EventStore:
             perm = list(order)
         self._notify_before("begin_reset")
         events[:] = [events[i] for i in perm]
-        self.rebuild_indices()
+        self.rebuild_indices(bump_revision=False)
         self._finish_mutation(EventChange("sort", (), (), (), array("I", perm)))
 
     def insert(self, row: list[Any], *, index: int | None = None, keep_sorted: bool = False) -> int:
@@ -676,7 +676,7 @@ class EventStore:
                 for offset, row in enumerate(rows_list):
                     self._incremental_insert(start + offset, row)
             else:
-                self.rebuild_indices()
+                self.rebuild_indices(bump_revision=False)
             indices = list(range(start, start + len(rows_list)))
             self._finish_mutation(EventChange("insert", tuple(indices), (), tuple(rows_list)))
             return indices
@@ -688,7 +688,7 @@ class EventStore:
             key_fn = (lambda item: item[1][_IMAGE_IDX_COL]) if self._is_images else (lambda item: _media_sort_key(item[1]))
             for orig_pos, row in sorted(enumerate(rows_list), key=key_fn):
                 if self._dirty:
-                    self.rebuild_indices()
+                    self.rebuild_indices(bump_revision=False)
                 idx = len(self._events) if (pos := self._find_sorted_insert_idx(row)) is None else pos
                 self._events.insert(idx, row)
                 self._incremental_insert(idx, row)
@@ -696,7 +696,7 @@ class EventStore:
                 inserted_positions.append(idx)
                 inserted_rows.append(row)
             if self._dirty:
-                self.rebuild_indices()
+                self.rebuild_indices(bump_revision=False)
         else:
             marker = object()
             combined = [(r, marker) for r in self._events] + [(r, i) for i, r in enumerate(rows_list)]
@@ -707,7 +707,7 @@ class EventStore:
                     out_indices[tag] = final_idx
                     inserted_positions.append(final_idx)
                     inserted_rows.append(r)
-            self.rebuild_indices()
+            self.rebuild_indices(bump_revision=False)
         self._finish_mutation(EventChange("insert", tuple(inserted_positions), (), tuple(inserted_rows)))
         return out_indices
 
@@ -794,7 +794,7 @@ class EventStore:
             self._row_orderable(r, by_image_index=False) for r in self._events
         ):
             self._events.sort(key=key_fn)
-        self.rebuild_indices()
+        self.rebuild_indices(bump_revision=False)
         self._finish_mutation(EventChange("reset", (), (), ()))
 
     def sort(self, *, by_image_index: bool = False) -> None:

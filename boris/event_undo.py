@@ -65,50 +65,43 @@ def _resolve_store(window_ref: weakref.ReferenceType[Any], obs_id: str) -> event
 
 
 class EventDeltaCommand(QUndoCommand):
-    """Compact delta command storing only removed/inserted (index, row) tuples."""
+    """Compact delta command storing removed/inserted (index, row) tuples or a 32-bit permutation."""
 
-    __slots__ = ("_applied", "_inserted", "_obs_id", "_removed", "_window_ref")
+    __slots__ = ("_applied", "_inserted", "_obs_id", "_order", "_removed", "_window_ref")
 
     def __init__(
-        self, window: Any, obs_id: str, removed: Sequence[DeltaRow], inserted: Sequence[DeltaRow], description: str, *, applied: bool = True
+        self,
+        window: Any,
+        obs_id: str,
+        removed: Sequence[DeltaRow],
+        inserted: Sequence[DeltaRow],
+        description: str,
+        *,
+        applied: bool = True,
+        order: Sequence[int] | None = None,
     ) -> None:
         super().__init__(description)
         self._window_ref, self._obs_id, self._applied = weakref.ref(window), obs_id, applied
-        self._removed = tuple((idx, row[:]) for idx, row in removed)
-        self._inserted = tuple((idx, row[:]) for idx, row in inserted)
+        self._order = None if order is None else (order if isinstance(order, array) else array("I", order))
+        self._removed = () if self._order is not None else tuple((idx, row[:]) for idx, row in removed)
+        self._inserted = () if self._order is not None else tuple((idx, row[:]) for idx, row in inserted)
 
     def undo(self) -> None:
         if (store := _resolve_store(self._window_ref, self._obs_id)) is not None:
-            _apply_delta(store, self._inserted, self._removed)
+            if self._order is not None:
+                store.apply_permutation(self._order, inverse=True)
+            else:
+                _apply_delta(store, self._inserted, self._removed)
 
     def redo(self) -> None:
         if self._applied:
             self._applied = False
             return
         if (store := _resolve_store(self._window_ref, self._obs_id)) is not None:
-            _apply_delta(store, self._removed, self._inserted)
-
-
-class EventReorderCommand(QUndoCommand):
-    """Zero-copy permutation undo/redo command storing only compact 32-bit indices."""
-
-    __slots__ = ("_applied", "_obs_id", "_order", "_window_ref")
-
-    def __init__(self, window: Any, obs_id: str, order: Sequence[int], description: str, *, applied: bool = True) -> None:
-        super().__init__(description)
-        self._window_ref, self._obs_id, self._applied = weakref.ref(window), obs_id, applied
-        self._order = order if isinstance(order, array) else array("I", order)
-
-    def undo(self) -> None:
-        if (store := _resolve_store(self._window_ref, self._obs_id)) is not None:
-            store.apply_permutation(self._order, inverse=True)
-
-    def redo(self) -> None:
-        if self._applied:
-            self._applied = False
-            return
-        if (store := _resolve_store(self._window_ref, self._obs_id)) is not None:
-            store.apply_permutation(self._order, inverse=False)
+            if self._order is not None:
+                store.apply_permutation(self._order, inverse=False)
+            else:
+                _apply_delta(store, self._removed, self._inserted)
 
 
 def init_undo_stack(window: Any) -> QUndoStack:
@@ -244,9 +237,9 @@ def capture_deltas(window: Any, store: event_store_mod.EventStore, description: 
         if ops and not had_reset:
             obs_id = window.observationId
 
-            def _make_cmd(kind: str, payload: Any) -> QUndoCommand:
+            def _make_cmd(kind: str, payload: Any) -> EventDeltaCommand:
                 return (
-                    EventReorderCommand(window, obs_id, payload, description, applied=True)
+                    EventDeltaCommand(window, obs_id, (), (), description, applied=True, order=payload)
                     if kind == "reorder"
                     else EventDeltaCommand(window, obs_id, *payload, description, applied=True)
                 )

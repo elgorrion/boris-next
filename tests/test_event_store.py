@@ -892,3 +892,21 @@ def test_r27_50k_reversed_pairs_cursor_range_and_trailing_nan_state_under_half_m
         assert res == {"0": []}
     assert _p95(mod_ms) < 0.5, f"50k finite+NaN active_states_at(mod) p95={_p95(mod_ms):.3f}ms"
     nan_store.detach()
+
+
+def test_r34_unmanaged_media_nan_with_numeric_frame_matches_registered_store():
+    subjects = {"0": {"name": "Alice"}}
+    plain_media = [[dec("NaN"), "Alice", "Rest", "a", "", 1]]
+    assert event_store.lookup_store(plain_media) is None
+    reg_store = event_store.EventStore([r[:] for r in plain_media], cfg.MEDIA)
+    try:
+        for inc_mod in (False, True):
+            unreg = util.get_current_states_modifiers_by_subject(["Rest"], plain_media, subjects, dec("2.000"), include_modifiers=inc_mod)
+            reg = reg_store.active_states_at(dec("2.000"), state_codes=["Rest"], subjects=subjects, include_modifiers=inc_mod)
+            assert unreg == reg == {"0": []}
+    finally:
+        reg_store.detach()
+
+    plain_images = [[dec("NaN"), "Alice", "Rest", "a", "", 1, "img1.jpg"]]
+    unreg_img = util.get_current_states_modifiers_by_subject(["Rest"], plain_images, subjects, dec("2.000"), include_modifiers=True)
+    assert unreg_img == {"0": ["Rest (a)"]}

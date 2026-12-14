@@ -311,6 +311,11 @@ def write_event(self, event: dict, mem_time: dec) -> int:
         event_operations.fill_events_undo_list(self, f"Undo {undo_desc}")
 
     store = event_store.for_window(self)
+    old_row_idx, was_pos_sorted = (event["row"] if editing_event else -1), store._pos_sorted
+    selected_src: list[int] = []
+    if (editing_event or not was_pos_sorted) and (tv := getattr(self, "tv_events", None)) is not None and (sel := tv.selectionModel()) is not None:
+        selected_src = self.selected_event_indices() if hasattr(self, "selected_event_indices") else sorted({i.row() for i in sel.selectedIndexes()})
+    other_refs = [] if was_pos_sorted else [store.events[s] for s in selected_src if s != old_row_idx and 0 <= s < len(store.events)]
 
     with event_undo.capture_deltas(self, store, undo_desc):
         if not editing_event:
@@ -452,11 +457,6 @@ def write_event(self, event: dict, mem_time: dec) -> int:
             new_row.append(frame_idx)
         elif obs_type == cfg.IMAGES:
             new_row.extend((image_idx, image_path))
-        old_row_idx, was_pos_sorted = (event["row"] if editing_event else -1), store._pos_sorted
-        selected_src: list[int] = []
-        if editing_event and (tv := getattr(self, "tv_events", None)) is not None and (sel := tv.selectionModel()) is not None:
-            selected_src = self.selected_event_indices() if hasattr(self, "selected_event_indices") else sorted({i.row() for i in sel.selectedIndexes()})
-        other_refs = [] if was_pos_sorted else [store.events[s] for s in selected_src if s != old_row_idx and 0 <= s < len(store.events)]
         if obs_type in (cfg.MEDIA, cfg.LIVE, cfg.IMAGES):
             if editing_event:
                 event["row"] = store.replace(old_row_idx, new_row, keep_sorted=True)
@@ -468,8 +468,8 @@ def write_event(self, event: dict, mem_time: dec) -> int:
 
     event_undo.mark_undoable_change(self)
 
-    if editing_event:
-        new_idx = event["row"]
+    if editing_event or (not was_pos_sorted and other_refs):
+        new_idx = event["row"] if editing_event else -1
         if selected_src and (new_idx != old_row_idx or not was_pos_sorted) and (tv := getattr(self, "tv_events", None)) is not None and (sel := tv.selectionModel()) is not None and (model := tv.model()) is not None:
             from PySide6.QtCore import QItemSelection, QItemSelectionModel
 
@@ -480,7 +480,7 @@ def write_event(self, event: dict, mem_time: dec) -> int:
                 ]
             else:
                 other_ids = {id(r) for r in other_refs}
-                remapped = [i for i, r in enumerate(store.events) if id(r) in other_ids] + ([new_idx] if old_row_idx in selected_src else [])
+                remapped = [i for i, r in enumerate(store.events) if id(r) in other_ids] + ([new_idx] if editing_event and old_row_idx in selected_src else [])
             selection, last_col = QItemSelection(), max(0, model.columnCount() - 1)
             for src_idx in sorted(set(remapped)):
                 tv_row = self.map_event_idx_to_tv_row(src_idx) if hasattr(self, "map_event_idx_to_tv_row") else src_idx
@@ -488,7 +488,7 @@ def write_event(self, event: dict, mem_time: dec) -> int:
                     selection.select(model.index(tv_row, 0), model.index(tv_row, last_col))
             if not selection.isEmpty():
                 sel.select(selection, QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows)
-    else:
+    if not editing_event:
         ct = self.getLaps() if getattr(self, "tv_events", None) is not None else None
         if ct is None or (
             isinstance(ct, dec)
@@ -499,19 +499,6 @@ def write_event(self, event: dict, mem_time: dec) -> int:
         ):
             self.get_events_current_row()
 
-    # index of current subject selected by observer
-    subject_idx = self.subject_name_index[self.currentSubject] if self.currentSubject else ""
-
-    self.currentStates = util.get_current_states_modifiers_by_subject(
-        self.state_behaviors_codes,
-        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS],
-        dict(self.pj[cfg.SUBJECTS], **{"": {"name": ""}}),
-        self.getLaps(),
-        include_modifiers=True,
-    )
-
-    self.lbCurrentStates.setText(f"Observed behaviors: {', '.join(self.currentStates[subject_idx])}")
-    # show current states in subjects table
-    self.show_current_states_in_subjects_table()
+    event_operations._refresh_active_states(self)
 
     return 0

@@ -923,3 +923,44 @@ def test_r29_insert_preserves_scroll_unsorted_keeps_selection_and_move_keeps_mul
         assert win_m.selected_event_indices() == [0, 2]
     finally:
         _teardown_window(qapp, win_m)
+
+
+def test_r36_explicit_rebuild_indices_syncs_bound_filtered_proxy(qapp):
+    events = [[dec(i), "Alice", "Call", "", ""] for i in range(1_025)]
+    store = event_store.EventStore(events, cfg.LIVE)
+    model = events_table_model.EventsTableModel()
+    proxy = events_table_model.EventsFilterProxyModel()
+    proxy.setSourceModel(model)
+    try:
+        model.bind(store, header=cfg.LIVE_TW_EVENTS_FIELDS, time_format=cfg.S, observation_type=cfg.LIVE, state_codes=())
+        proxy.set_filters(subjects=("Alice",))
+        assert proxy.rowCount() == 1_025
+
+        events[1][1] = "Bob"
+        store.rebuild_indices()
+        assert model.bind(store, header=cfg.LIVE_TW_EVENTS_FIELDS, time_format=cfg.S, observation_type=cfg.LIVE, state_codes=()) is True
+        assert proxy.rowCount() == 1_024
+        assert proxy.map_source_to_proxy(1) == -1
+    finally:
+        model.detach()
+        store.detach()
+        proxy.deleteLater()
+        qapp.processEvents()
+
+
+def test_r37_unsorted_insert_preserves_moved_selection_across_small_and_reset_reorders(qapp):
+    for tail_len in (2, 64, 66):
+        rows = [[dec(i), "Alice", "Call", "", ""] for i in range(500)]
+        rows[-tail_len:] = list(reversed(rows[-tail_len:]))
+        win = _build_window(qapp, rows)
+        try:
+            idx_499 = next(i for i, r in enumerate(rows) if r[0] == dec(499))
+            win.tv_events.selectRow(idx_499)
+            assert [rows[i][0] for i in win.selected_event_indices()] == [dec(499)]
+
+            ev_ins = {cfg.TYPE: cfg.POINT_EVENT, cfg.BEHAVIOR_CODE: "Call", cfg.SUBJECT: "Alice", cfg.MODIFIERS: {}, cfg.EXCLUDED: "", cfg.COMMENT: "ins"}
+            assert write_event.write_event(win, ev_ins, dec("250.125")) == 0
+            selected_times = [win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS][i][0] for i in win.selected_event_indices()]
+            assert selected_times == [dec(499)], f"tail_len={tail_len}: selected_times={selected_times}"
+        finally:
+            _teardown_window(qapp, win)

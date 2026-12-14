@@ -648,11 +648,13 @@ def get_current_states_modifiers_by_subject(
         return store.active_states_at(time_, state_codes=state_behaviors_codes, subjects=subjects, include_modifiers=include_modifiers)
 
     img_col = cfg.PJ_OBS_FIELDS[cfg.IMAGES][cfg.IMAGE_INDEX]
+    path_col = cfg.PJ_OBS_FIELDS[cfg.IMAGES][cfg.IMAGE_PATH]
     is_images = any(
-        len(x) > img_col
+        len(x) > path_col
         and event_store_mod._is_nan(x[cfg.EVENT_TIME_FIELD_IDX])
         and isinstance(x[img_col], int)
         and not isinstance(x[img_col], bool)
+        and isinstance(x[path_col], str)
         for x in events
     )
     return event_store_mod._legacy_active_states(state_behaviors_codes, events, subjects, time_, include_modifiers, is_images)

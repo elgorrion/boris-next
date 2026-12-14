@@ -124,7 +124,7 @@ class EventsTableModel(QAbstractTableModel):
         self._pending_op = ""
         if store is not None:
             if store.has_external_mutation() or same_store:
-                store.rebuild_indices()
+                store.rebuild_indices(bump_revision=False)
             if not same_store:
                 self._subscribe(store)
             self._synced_revision = store.revision

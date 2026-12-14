@@ -973,6 +973,10 @@ def paste_clipboard_to_events(self):
         return
 
     store = event_store.for_window(self)
+    def _row_key(r: list) -> tuple:
+        return tuple(event_store._NAN_SENTINEL if event_store._is_nan(x) else x for x in r)
+
+    existing_keys = {_row_key(r) for r in store.events}
     rows_to_add: list = []
     for event in content:
         # convert time in decimal
@@ -984,9 +988,11 @@ def paste_clipboard_to_events(self):
                 except ValueError:
                     pass
 
-        # skip if event already present
-        if event in store.events or event in rows_to_add:
+        # skip if event already present (NaN-safe for untimed IMAGES rows)
+        key = _row_key(event)
+        if key in existing_keys:
             continue
+        existing_keys.add(key)
 
         rows_to_add.append(event)
 

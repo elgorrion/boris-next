@@ -103,7 +103,7 @@ class BehaviorsMapCreatorWindow(QMainWindow):
         self.closedPolygon = None
         self.selectedPolygon = None
 
-        self.setWindowTitle("BORIS - Behaviors coding map creator")
+        self.setWindowTitle(f"{cfg.programName} - Behaviors coding map creator")
 
         self.newMapAction = QAction(QIcon(), "&New behaviors coding map", self)
         self.newMapAction.setShortcut("Ctrl+N")

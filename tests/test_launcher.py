@@ -19,7 +19,7 @@ import tomllib
 from types import SimpleNamespace
 
 platform, entrypoint, bundle_mode = sys.argv[1:]
-script = tomllib.loads(Path("pyproject.toml").read_text())["project"]["scripts"]["boris"]
+script = tomllib.loads(Path("pyproject.toml").read_text())["project"]["scripts"]["boris-next"]
 import boris.launcher as launcher
 assert "PySide6" not in sys.modules
 assert "boris.core" not in sys.modules
@@ -52,11 +52,11 @@ def checked_import(name, globals=None, locals=None, fromlist=(), level=0):
     Function written by Codex - GPT-6.
     """
     if name.startswith("PySide6") and platform == "darwin":
-        assert info == {"CFBundleName": "BORIS", "CFBundleDisplayName": "BORIS"}
-        assert ("process", "BORIS") in events
+        assert info == {"CFBundleName": "BORIS-next", "CFBundleDisplayName": "BORIS-next"}
+        assert ("process", "BORIS-next") in events
     if name == "core" and level == 1:
-        expected = [("application", "BORIS"), ("display", "BORIS")]
-        assert events == ([("process", "BORIS")] if platform == "darwin" else []) + expected
+        expected = [("application", "BORIS-next"), ("display", "BORIS-next")]
+        assert events == ([("process", "BORIS-next")] if platform == "darwin" else []) + expected
         assert sys.argv == arguments
         events.append(("core", "started"))
         return SimpleNamespace(main=lambda: 17)

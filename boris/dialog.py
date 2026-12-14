@@ -128,7 +128,7 @@ def global_error_message(exception_type, exception_value, traceback_object):
 
     errorbox = Results_dialog()
 
-    errorbox.setWindowTitle("BORIS - An error occured")
+    errorbox.setWindowTitle(f"{cfg.programName} - An error occured")
     errorbox.pbOK.setText(cfg.ABORT)
     errorbox.pbCancel.setVisible(True)
     errorbox.pbCancel.setText("Ignore and try to continue")
@@ -151,7 +151,7 @@ class Info_widget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
 
-        self.setWindowTitle("BORIS")
+        self.setWindowTitle(cfg.programName)
         layout = QVBoxLayout()
         self.label = QLabel()
         layout.addWidget(self.label)
@@ -168,7 +168,7 @@ class get_time_widget(QWidget):
     def __init__(self, time_value=dec(0), parent=None):
         super().__init__(parent)
 
-        self.setWindowTitle("BORIS")
+        self.setWindowTitle(cfg.programName)
 
         self.widget = QWidget()
         self.widget.setObjectName("widget")

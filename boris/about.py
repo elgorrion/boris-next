@@ -113,7 +113,7 @@ def actionAbout_activated(self):
     about_dialog.setEscapeButton(QMessageBox.StandardButton.Ok)
 
     about_dialog.setInformativeText(
-        f"<b>{cfg.programName}-next</b> (based on {cfg.programName} v. {version.__version__} - {version.__version_date__})"
+        f"<b>{cfg.programName}</b> (based on BORIS v. {version.__version__} - {version.__version_date__})"
         "<p>Modified fork: Copyright &copy; 2026 ElGorrion &mdash; "
         '<a href="https://github.com/elgorrion/boris-next">github.com/elgorrion/boris-next</a><br>'
         "Original BORIS: Copyright &copy; 2012-2026 Olivier Friard - Marco Gamba<br>"

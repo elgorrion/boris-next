@@ -117,7 +117,7 @@ class ModifiersMapCreatorWindow(QMainWindow):
         self.closedPolygon = None
         self.selectedPolygon = None
 
-        self.setWindowTitle("BORIS - Modifiers map creator")
+        self.setWindowTitle(f"{cfg.programName} - Modifiers map creator")
 
         self.newMapAction = QAction(QIcon(), "&New modifiers map", self)
         self.newMapAction.setShortcut("Ctrl+N")

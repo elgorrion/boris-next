@@ -20,7 +20,7 @@ This file is part of BORIS.
 
 """
 
-programName: str = "BORIS"
+programName: str = "BORIS-next"
 
 # socket for MPV IPC mode
 MPV_SOCKET = "/tmp/mpvsocket"

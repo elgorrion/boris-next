@@ -55,7 +55,7 @@ try {
     # Extract runtime version from boris/version.py
     $verMatch = Select-String -Path (Join-Path $RepoRoot "boris\version.py") -Pattern '__version__\s*=\s*"([^"]+)"'
     $BorisVersion = if ($verMatch) { $verMatch.Matches[0].Groups[1].Value } else { "10.0.5" }
-    $BundleName = "BORIS-$BorisVersion-win64"
+    $BundleName = "BORIS-next-$BorisVersion-win64"
     $BundleDir = Join-Path $StageRoot $BundleName
     $TargetPyDir = Join-Path $BundleDir "python"
     New-Item -ItemType Directory -Force -Path $BundleDir | Out-Null
@@ -139,7 +139,7 @@ try {
     Get-ChildItem -Path $TargetPyDir -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue |
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 
-    Write-Host "[5/7] Generating BORIS.ico, native Win64 BORIS.exe launcher, and licenses..."
+    Write-Host "[5/7] Generating BORIS-next.ico, native Win64 BORIS-next.exe launcher, and licenses..."
     $IcoPath = Join-Path $WorkRoot "boris.ico"
     $PngPath = Join-Path $RepoRoot "boris\icons\logo_eye.128px.png"
     & $PyExe -c "from PIL import Image; img = Image.open(r'$PngPath').convert('RGBA'); img.save(r'$IcoPath', format='ICO', sizes=[(16,16),(32,32),(48,48),(64,64),(128,128)])"
@@ -147,7 +147,7 @@ try {
 
     $Csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
     $LauncherCs = Join-Path $WorkRoot "BorisLauncher.cs"
-    $LauncherExe = Join-Path $BundleDir "BORIS.exe"
+    $LauncherExe = Join-Path $BundleDir "BORIS-next.exe"
     @"
 using System;
 using System.Diagnostics;
@@ -202,14 +202,14 @@ class BorisLauncher {
 setlocal
 set "PYTHONUTF8=1"
 "%~dp0python\python.exe" -m boris %*
-"@ | Set-Content -Path (Join-Path $BundleDir "BORIS-console.bat") -Encoding ASCII
+"@ | Set-Content -Path (Join-Path $BundleDir "BORIS-next-console.bat") -Encoding ASCII
 
     @"
 @echo off
 setlocal
 set "PYTHONUTF8=1"
 "%~dp0python\python.exe" -m boris.boris_cli %*
-"@ | Set-Content -Path (Join-Path $BundleDir "boris-cli.bat") -Encoding ASCII
+"@ | Set-Content -Path (Join-Path $BundleDir "boris-next-cli.bat") -Encoding ASCII
 
     Copy-Item -Path (Join-Path $RepoRoot "LICENSE.TXT") -Destination (Join-Path $BundleDir "LICENSE.TXT") -Force
     Copy-Item -Path (Join-Path $RepoRoot "THIRD_PARTY_NOTICES.md") -Destination (Join-Path $BundleDir "THIRD_PARTY_NOTICES.md") -Force

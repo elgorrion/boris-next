@@ -3,7 +3,7 @@ requires = ["setuptools>=40.8.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "BORIS"
+name = "boris-next"
 version = "10.0.4"
 description = "BORIS-next - Self-contained modernization fork of BORIS (Behavioral Observation Research Interactive Software)"
 authors = [{ name = "Olivier Friard", email = "olivier.friard@unito.it" }]
@@ -44,6 +44,8 @@ Upstream_Website = "https://www.boris.unito.it"
 Documentation = "https://www.boris.unito.it/user_guide/"
 
 [project.scripts]
+boris-next = "boris.launcher:main"
+boris-next-cli = "boris.boris_cli:main"
 boris = "boris.launcher:main"
 boris_cli = "boris.boris_cli:main"
 

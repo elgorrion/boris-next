@@ -34,13 +34,13 @@ git clone https://github.com/elgorrion/boris-next.git
 cd boris-next
 
 # Launch GUI (core profile — self-contained media & export)
-uv run boris
+uv run boris-next
 
 # Launch with optional scientific plotting/DataFrame extras (matplotlib, pandas, pyreadr)
-uv run --extra analysis boris
+uv run --extra analysis boris-next
 
 # CLI interface
-uv run boris_cli --help
+uv run boris-next-cli --help
 ```
 
 ### Build a Portable Windows x64 Bundle
@@ -51,7 +51,7 @@ On Windows x64 (PowerShell 7+):
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\deployment\build_windows_portable.ps1
 ```
 
-This produces `dist\BORIS-10.0.5-win64-portable.zip` containing a standalone CPython 3.15.3 runtime, PySide6 6.12 LTS, bundled FFmpeg, `BORIS.exe`, `BORIS-console.bat`, `boris-cli.bat`, and full license notices.
+This produces `dist\BORIS-next-10.0.5-win64-portable.zip` containing a standalone CPython 3.15.3 runtime, PySide6 6.12 LTS, bundled FFmpeg, `BORIS-next.exe`, `BORIS-next-console.bat`, `boris-next-cli.bat`, and full license notices.
 
 ---
 

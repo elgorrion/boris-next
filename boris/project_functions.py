@@ -1797,7 +1797,7 @@ def explore_project(self) -> None:
     if results:
         self.remove_closed_results_objects()
         self.results_objects.append(dialog.View_explore_project_results())
-        self.results_objects[-1].setWindowTitle(f"BORIS - Explore project results")
+        self.results_objects[-1].setWindowTitle(f"{cfg.programName} - Explore project results")
         self.results_objects[-1].setWindowFlags(Qt.WindowType.WindowStaysOnTopHint)
         self.results_objects[-1].double_click_signal.connect(double_click_explore_project)
         txt = f"<b>{len(results)}</b> events"

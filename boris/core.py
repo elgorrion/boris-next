@@ -1084,7 +1084,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         if [bcm for bcm in self.pj[cfg.BEHAVIORS_CODING_MAP] if bcm["name"] == behav_coding_map["name"]]:
             response = dialog.MessageDialog(
-                "BORIS - Behaviors map creator",
+                f"{cfg.programName} - Behaviors map creator",
                 (
                     "The current project already contains a behaviors coding map "
                     f"with the same name (<b>{behav_coding_map['name']}</b>).<br>"
@@ -5153,8 +5153,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.processes
             and dialog.MessageDialog(
                 cfg.programName,
-                "BORIS is doing some job. What do you want to do?",
-                ("Wait", "Quit BORIS"),
+                f"{cfg.programName} is doing some job. What do you want to do?",
+                ("Wait", f"Quit {cfg.programName}"),
             )
             == "Wait"
         ):

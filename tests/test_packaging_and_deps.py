@@ -247,7 +247,7 @@ def test_missing_analysis_extra_guards_and_core_tablib_exports(qapp, tmp_path: P
     _block_modules(monkeypatch, {"matplotlib", "pandas", "pyreadr"})
 
     # Shared helper raises clear install message matching pyproject.toml distribution name
-    with pytest.raises(ImportError, match=r"BORIS\[analysis\]") as exc_info:
+    with pytest.raises(ImportError, match=r"boris-next\[analysis\]") as exc_info:
         util.require_optional_package("pandas", feature="Test feature")
     assert "boris-behavioral-observation" not in str(exc_info.value)
 

@@ -34,26 +34,26 @@ def configure_application_identity():
         except ImportError as exc:
             raise SystemExit(
                 "The macOS launcher requires PyObjC (pyobjc-framework-Cocoa). "
-                "Reinstall BORIS with its macOS dependencies."
+                "Reinstall BORIS-next with its macOS dependencies."
             ) from exc
 
         # Cocoa and Qt can cache the name during initialization. Change only
         # this process's in-memory metadata before importing Qt or BORIS.
         info = NSBundle.mainBundle().infoDictionary()
         if info is None:
-            raise SystemExit("Cannot set the BORIS name: the main bundle has no information dictionary.")
+            raise SystemExit("Cannot set the BORIS-next name: the main bundle has no information dictionary.")
         try:
-            info["CFBundleName"] = "BORIS"
-            info["CFBundleDisplayName"] = "BORIS"
+            info["CFBundleName"] = "BORIS-next"
+            info["CFBundleDisplayName"] = "BORIS-next"
         except (TypeError, AttributeError) as exc:
-            raise SystemExit("Cannot set the BORIS name: the main bundle information dictionary is not writable.") from exc
-        NSProcessInfo.processInfo().setProcessName_("BORIS")
+            raise SystemExit("Cannot set the BORIS-next name: the main bundle information dictionary is not writable.") from exc
+        NSProcessInfo.processInfo().setProcessName_("BORIS-next")
 
     from PySide6.QtCore import QCoreApplication
     from PySide6.QtGui import QGuiApplication
 
-    QCoreApplication.setApplicationName("BORIS")
-    QGuiApplication.setApplicationDisplayName("BORIS")
+    QCoreApplication.setApplicationName("BORIS-next")
+    QGuiApplication.setApplicationDisplayName("BORIS-next")
 
 
 def main():

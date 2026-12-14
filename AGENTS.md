@@ -8,13 +8,13 @@
 - Desktop GUI & media (100% self-contained, zero required system tools): PySide6 `>=6.10,<7` (`6.12 LTS`, Qt6 Widgets + `QtMultimedia` bundled FFmpeg 9.0.2 + pure-Qt `QPainter` transition diagrams) and `imageio-ffmpeg` core wheel — zero system `libmpv`, `ffmpeg`, `ffprobe`, `dot` (Graphviz), `wmic`, `kdialog`, or `zenity` required
 - Core scientific & export stack: NumPy, Pillow, PyQtGraph, Tablib (`csv`, `tsv`, `html`, `ods`, `xls`, `xlsx`)
 - Optional extras: `[analysis]` (`matplotlib`, `pandas`, `pyreadr`), `[r]` (`pyreadr`, `rpy2`)
-- Entry points: `boris = boris.launcher:main`, `boris_cli = boris.boris_cli:main`
+- Entry points: `boris-next = boris.launcher:main`, `boris-next-cli = boris.boris_cli:main` (aliases: `boris`, `boris_cli`)
 
 ## Build & run
 
 ```bash
-uv run boris
-uv run boris_cli --help
+uv run boris-next
+uv run boris-next-cli --help
 uv build
 ```
 

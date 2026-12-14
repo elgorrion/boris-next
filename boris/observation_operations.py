@@ -1511,7 +1511,7 @@ def check_creation_date(self) -> tuple[int, dict]:
 
     if not_tagged_media_list:
         dlg = dialog.Results_dialog()
-        dlg.setWindowTitle("BORIS")
+        dlg.setWindowTitle(cfg.programName)
         dlg.pbOK.setText("Yes")
         dlg.pbCancel.setVisible(True)
         dlg.pbCancel.setText("No")

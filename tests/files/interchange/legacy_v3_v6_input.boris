@@ -1,0 +1,104 @@
+{
+  "time_format": "hh:mm:ss",
+  "project_date": "2017-03-10T10:00:00",
+  "project_name": "legacy_v3_v6",
+  "project_description": "Legacy pre-4.0 / pre-7.0 project",
+  "project_format_version": "3.0",
+  "subjects_conf": {
+    "0": {
+      "key": "1",
+      "name": "alpha",
+      "x_subj_keep": 1
+    }
+  },
+  "behaviors_conf": {
+    "0": {
+      "type": "Point event",
+      "key": "p",
+      "code": "jump",
+      "description": "Jump",
+      "modifiers": "left,right|low,high",
+      "excluded": "",
+      "x_beh_keep": "yes"
+    },
+    "1": {
+      "type": "State event",
+      "key": "s",
+      "code": "groom",
+      "description": "Groom",
+      "modifiers": "",
+      "excluded": ""
+    }
+  },
+  "behavioral_categories_config": [
+    "Locomotion",
+    "Social"
+  ],
+  "observations": {
+    "obs_dual": {
+      "date": "2017-03-10T10:15:00",
+      "description": "Legacy second player offset + spectrogram/waveform flags",
+      "type": "MEDIA",
+      "file": {
+        "1": [
+          "clip1.mp4"
+        ],
+        "2": [
+          "clip2.mp4"
+        ]
+      },
+      "time offset": null,
+      "time offset second player": 12.5,
+      "visualize_spectrogram": true,
+      "visualize_waveform": true,
+      "media_info": {
+        "length": {
+          "clip1.mp4": 90.0,
+          "clip2.mp4": 90.0
+        },
+        "fps": {
+          "clip1.mp4": 25.0,
+          "clip2.mp4": 25.0
+        },
+        "hasVideo": {
+          "clip1.mp4": true,
+          "clip2.mp4": true
+        },
+        "hasAudio": {
+          "clip1.mp4": true,
+          "clip2.mp4": false
+        }
+      },
+      "x_obs_keep": [
+        1,
+        2
+      ],
+      "events": [
+        [
+          4.0,
+          "alpha",
+          "groom",
+          "",
+          "stop"
+        ],
+        [
+          1.5555,
+          "alpha",
+          "groom",
+          "",
+          "start"
+        ],
+        [
+          2.25,
+          "alpha",
+          "jump",
+          "left|high",
+          "mid"
+        ]
+      ]
+    }
+  },
+  "x_root_keep": {
+    "migrated": true
+  }
+}

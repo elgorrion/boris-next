@@ -1,0 +1,211 @@
+{
+  "time_format": "hh:mm:ss",
+  "project_date": "2026-01-15T09:30:00",
+  "project_name": "interchange_images_v86",
+  "project_description": "Canonical BORIS 10.0.4 interchange fixture",
+  "project_format_version": "8.6",
+  "subjects_conf": {
+    "0": {
+      "key": "1",
+      "name": "alpha",
+      "description": "Subject alpha",
+      "x_subject_meta": {
+        "ring_id": "B42"
+      }
+    },
+    "1": {
+      "key": "2",
+      "name": "beta",
+      "description": "Subject beta"
+    }
+  },
+  "behaviors_conf": {
+    "0": {
+      "type": "Point event",
+      "key": "p",
+      "code": "jump",
+      "description": "Point jump",
+      "color": "#ff0000",
+      "category": "Locomotion",
+      "modifiers": {
+        "0": {
+          "name": "direction",
+          "type": 0,
+          "values": [
+            "left",
+            "right"
+          ],
+          "x_mod_extra": 7
+        },
+        "1": {
+          "name": "intensity",
+          "type": 1,
+          "values": [
+            "low",
+            "high"
+          ]
+        }
+      },
+      "excluded": "",
+      "coding map": "",
+      "x_behavior_meta": {
+        "ontology_id": "ETH:001"
+      }
+    },
+    "1": {
+      "type": "State event",
+      "key": "s",
+      "code": "groom",
+      "description": "State grooming",
+      "color": "#00aa00",
+      "category": "Social",
+      "modifiers": {
+        "0": {
+          "name": "target",
+          "type": 0,
+          "values": [
+            "self",
+            "partner"
+          ]
+        }
+      },
+      "excluded": "jump",
+      "coding map": ""
+    }
+  },
+  "behavioral_categories": [
+    "Locomotion",
+    "Social"
+  ],
+  "behavioral_categories_config": {
+    "0": {
+      "name": "Locomotion"
+    },
+    "1": {
+      "name": "Social"
+    }
+  },
+  "independent_variables": {
+    "0": {
+      "label": "site",
+      "description": "Field site",
+      "type": "text",
+      "default value": "",
+      "possible values": ""
+    }
+  },
+  "coding_map": {},
+  "behaviors_coding_map": [],
+  "converters": {},
+  "x_custom_root": {
+    "schema_tag": "interchange-v1",
+    "flags": [
+      true,
+      42
+    ]
+  },
+  "observations": {
+    "images_no_time": {
+      "date": "2026-01-15T13:00:00",
+      "description": "IMAGES without EXIF or time lapse (NaN timestamps)",
+      "type": "IMAGES",
+      "file": {},
+      "time offset": 0.0,
+      "observation time interval": [
+        0,
+        0
+      ],
+      "independent_variables": {
+        "site": "transect-1"
+      },
+      "directories_list": [
+        "frames/set_a"
+      ],
+      "use_exif_date": false,
+      "time_lapse_delay": 0,
+      "image_display_duration": 2,
+      "x_obs_meta": {
+        "camera": "trap-04"
+      },
+      "events": [
+        [
+          NaN,
+          "alpha",
+          "groom",
+          "self",
+          "img 1",
+          0,
+          "frames/set_a/img_001.jpg"
+        ],
+        [
+          NaN,
+          "beta",
+          "jump",
+          "right|high",
+          "img 2",
+          1,
+          "frames/set_a/img_002.jpg"
+        ],
+        [
+          NaN,
+          "alpha",
+          "groom",
+          "self",
+          "img 3",
+          2,
+          "frames/set_a/img_003.jpg"
+        ]
+      ]
+    },
+    "images_timed": {
+      "date": "2026-01-15T13:30:00",
+      "description": "IMAGES with EXIF/time-lapse and preserved non-sorted order",
+      "type": "IMAGES",
+      "file": {},
+      "time offset": 1.5,
+      "observation time interval": [
+        0,
+        0
+      ],
+      "independent_variables": {
+        "site": "transect-2"
+      },
+      "directories_list": [
+        "frames/set_b"
+      ],
+      "use_exif_date": true,
+      "substract_first_exif_date": true,
+      "time_lapse_delay": 5,
+      "image_display_duration": 1,
+      "events": [
+        [
+          10.0,
+          "beta",
+          "jump",
+          "left|low",
+          "second chronologically",
+          1,
+          "frames/set_b/img_002.jpg"
+        ],
+        [
+          5.0,
+          "alpha",
+          "jump",
+          "right|high",
+          "first chronologically",
+          0,
+          "frames/set_b/img_001.jpg"
+        ],
+        [
+          NaN,
+          "alpha",
+          "jump",
+          "left|high",
+          "missing exif",
+          2,
+          "frames/set_b/img_003.jpg"
+        ]
+      ]
+    }
+  }
+}

@@ -1,0 +1,107 @@
+{
+  "time_format": "hh:mm:ss",
+  "project_date": "2015-05-01T08:00:00",
+  "project_name": "legacy_v0",
+  "project_description": "Pre-versioned v0 project",
+  "subjects_conf": {
+    "0": [
+      "1",
+      "alpha"
+    ],
+    "1": [
+      "2",
+      "beta"
+    ]
+  },
+  "behaviors_conf": {
+    "0": {
+      "type": "Point event",
+      "key": "p",
+      "code": "jump",
+      "description": "",
+      "modifiers": {},
+      "excluded": ""
+    }
+  },
+  "observations": {
+    "obs_video": {
+      "date": "2015-05-01T08:30:00",
+      "description": "Old VIDEO type with list file",
+      "type": "VIDEO",
+      "replace audio": false,
+      "file": [
+        "cam1.mp4",
+        "cam2.mp4"
+      ],
+      "time offset": 0.0,
+      "visualize_spectrogram": true,
+      "media_info": {
+        "length": {
+          "cam1.mp4": 60.0,
+          "cam2.mp4": 60.0
+        },
+        "fps": {
+          "cam1.mp4": 25.0,
+          "cam2.mp4": 25.0
+        },
+        "hasVideo": {
+          "cam1.mp4": true,
+          "cam2.mp4": true
+        },
+        "hasAudio": {
+          "cam1.mp4": true,
+          "cam2.mp4": false
+        }
+      },
+      "events": [
+        [
+          5.1234,
+          "beta",
+          "jump",
+          "",
+          "later"
+        ],
+        [
+          1.0,
+          "alpha",
+          "jump",
+          "",
+          "earlier"
+        ]
+      ]
+    },
+    "obs_audio": {
+      "date": "2015-05-01T09:00:00",
+      "description": "Old AUDIO type",
+      "type": "AUDIO",
+      "file": [
+        "sound.wav"
+      ],
+      "time offset": 2.0,
+      "media_info": {
+        "length": {
+          "sound.wav": 30.0
+        },
+        "fps": {
+          "sound.wav": 0.0
+        },
+        "hasVideo": {
+          "sound.wav": false
+        },
+        "hasAudio": {
+          "sound.wav": true
+        }
+      },
+      "events": [
+        [
+          2.5,
+          "alpha",
+          "jump",
+          "",
+          "call"
+        ]
+      ]
+    }
+  },
+  "x_legacy_v0_extra": "preserved-v0"
+}

@@ -1,0 +1,389 @@
+{
+  "time_format": "hh:mm:ss",
+  "project_date": "2026-01-15T09:30:00",
+  "project_name": "interchange_canonical",
+  "project_description": "Canonical BORIS 10.0.4 interchange fixture",
+  "project_format_version": "7.0",
+  "subjects_conf": {
+    "0": {
+      "key": "1",
+      "name": "alpha",
+      "description": "Subject alpha",
+      "x_subject_meta": {
+        "ring_id": "B42"
+      }
+    },
+    "1": {
+      "key": "2",
+      "name": "beta",
+      "description": "Subject beta"
+    }
+  },
+  "behaviors_conf": {
+    "0": {
+      "type": "Point event",
+      "key": "p",
+      "code": "jump",
+      "description": "Point jump",
+      "color": "#ff0000",
+      "category": "Locomotion",
+      "modifiers": {
+        "0": {
+          "name": "direction",
+          "type": 0,
+          "values": [
+            "left",
+            "right"
+          ],
+          "x_mod_extra": 7
+        },
+        "1": {
+          "name": "intensity",
+          "type": 1,
+          "values": [
+            "low",
+            "high"
+          ]
+        }
+      },
+      "excluded": "",
+      "coding map": "",
+      "x_behavior_meta": {
+        "ontology_id": "ETH:001"
+      }
+    },
+    "1": {
+      "type": "State event",
+      "key": "s",
+      "code": "groom",
+      "description": "State grooming",
+      "color": "#00aa00",
+      "category": "Social",
+      "modifiers": {
+        "0": {
+          "name": "target",
+          "type": 0,
+          "values": [
+            "self",
+            "partner"
+          ]
+        }
+      },
+      "excluded": "jump",
+      "coding map": ""
+    }
+  },
+  "behavioral_categories": [
+    "Locomotion",
+    "Social"
+  ],
+  "behavioral_categories_config": {
+    "0": {
+      "name": "Locomotion"
+    },
+    "1": {
+      "name": "Social"
+    }
+  },
+  "independent_variables": {
+    "0": {
+      "label": "site",
+      "description": "Field site",
+      "type": "text",
+      "default value": "",
+      "possible values": ""
+    }
+  },
+  "coding_map": {},
+  "behaviors_coding_map": [],
+  "converters": {},
+  "x_custom_root": {
+    "schema_tag": "interchange-v1",
+    "flags": [
+      true,
+      42
+    ]
+  },
+  "observations": {
+    "media_core": {
+      "date": "2026-01-15T10:00:00",
+      "description": "Primary MEDIA observation",
+      "type": "MEDIA",
+      "file": {
+        "1": [
+          "cam1.mp4"
+        ],
+        "2": [
+          "cam2.mp4"
+        ]
+      },
+      "time offset": 12.5,
+      "observation time interval": [
+        0,
+        120
+      ],
+      "independent_variables": {
+        "site": "north"
+      },
+      "visualize_spectrogram": false,
+      "visualize_waveform": false,
+      "close_behaviors_between_videos": false,
+      "media_creation_date_as_offset": false,
+      "media_scan_sampling_duration": 0,
+      "image_display_duration": 1,
+      "media_info": {
+        "length": {
+          "cam1.mp4": 120.0,
+          "cam2.mp4": 120.0
+        },
+        "fps": {
+          "cam1.mp4": 25.0,
+          "cam2.mp4": 25.0
+        },
+        "hasVideo": {
+          "cam1.mp4": true,
+          "cam2.mp4": true
+        },
+        "hasAudio": {
+          "cam1.mp4": true,
+          "cam2.mp4": false
+        },
+        "offset": {
+          "1": 0.0,
+          "2": 2.5
+        },
+        "display": {
+          "cam1.mp4": "Nothing"
+        },
+        "x_media_extra": "kept"
+      },
+      "x_obs_meta": {
+        "camera_rig": "north-1",
+        "calibrated": true
+      },
+      "events": [
+        [
+          1.234,
+          "alpha",
+          "groom",
+          "self",
+          "start groom",
+          31
+        ],
+        [
+          2.5,
+          "alpha",
+          "jump",
+          "left|low,high",
+          "M\u00e9lodie \u2014 caf\u00e9",
+          "NA"
+        ],
+        [
+          2.5,
+          "alpha",
+          "jump",
+          "right|high",
+          "same-key tie second",
+          null
+        ],
+        [
+          2.5,
+          "beta",
+          "jump",
+          "left|low",
+          "legacy 5-elem no frame"
+        ],
+        [
+          4.0,
+          "alpha",
+          "groom",
+          "self",
+          "stop groom",
+          100
+        ]
+      ]
+    },
+    "media_creation_offset": {
+      "date": "2026-01-15T11:00:00",
+      "description": "MEDIA with creation date as offset",
+      "type": "MEDIA",
+      "file": {
+        "1": [
+          "field.mp4"
+        ],
+        "2": []
+      },
+      "time offset": -5.25,
+      "observation time interval": [
+        0,
+        0
+      ],
+      "independent_variables": {
+        "site": "south"
+      },
+      "visualize_spectrogram": false,
+      "visualize_waveform": false,
+      "close_behaviors_between_videos": true,
+      "media_creation_date_as_offset": true,
+      "media_scan_sampling_duration": 0,
+      "image_display_duration": 1,
+      "media_info": {
+        "length": {
+          "field.mp4": 60.0
+        },
+        "fps": {
+          "field.mp4": 30.0
+        },
+        "hasVideo": {
+          "field.mp4": true
+        },
+        "hasAudio": {
+          "field.mp4": false
+        },
+        "offset": {
+          "1": 0.0
+        },
+        "display": {
+          "field.mp4": "Nothing"
+        },
+        "media_creation_time": {
+          "field.mp4": 1700000000.0
+        }
+      },
+      "events": [
+        [
+          1700000001.25,
+          "alpha",
+          "jump",
+          "left|low",
+          "epoch timestamp",
+          37
+        ],
+        [
+          1700000005.5,
+          "beta",
+          "groom",
+          "partner",
+          "start",
+          165
+        ],
+        [
+          1700000009.75,
+          "beta",
+          "groom",
+          "partner",
+          "stop",
+          292
+        ]
+      ]
+    },
+    "media_nan_single": {
+      "date": "2026-01-15T11:30:00",
+      "description": "MEDIA with single NaN timestamp event",
+      "type": "MEDIA",
+      "file": {
+        "1": [
+          "clip.mp4"
+        ],
+        "2": []
+      },
+      "time offset": 0.0,
+      "observation time interval": [
+        0,
+        0
+      ],
+      "independent_variables": {
+        "site": "north"
+      },
+      "visualize_spectrogram": false,
+      "visualize_waveform": false,
+      "close_behaviors_between_videos": false,
+      "media_creation_date_as_offset": false,
+      "media_info": {
+        "length": {
+          "clip.mp4": 10.0
+        },
+        "fps": {
+          "clip.mp4": 25.0
+        },
+        "hasVideo": {
+          "clip.mp4": true
+        },
+        "hasAudio": {
+          "clip.mp4": false
+        },
+        "offset": {
+          "1": 0.0
+        },
+        "display": {
+          "clip.mp4": "Nothing"
+        }
+      },
+      "events": [
+        [
+          NaN,
+          "alpha",
+          "jump",
+          "left|low",
+          "nan media timestamp",
+          "NA"
+        ]
+      ]
+    },
+    "live_core": {
+      "date": "2026-01-15T12:00:00",
+      "description": "Primary LIVE observation",
+      "type": "LIVE",
+      "file": {},
+      "time offset": 3.75,
+      "observation time interval": [
+        0,
+        60
+      ],
+      "independent_variables": {
+        "site": "lab"
+      },
+      "scan_sampling_time": 10,
+      "start_from_current_time": false,
+      "start_from_current_epoch_time": false,
+      "close_behaviors_between_videos": false,
+      "events": [
+        [
+          0.5,
+          "alpha",
+          "groom",
+          "self",
+          "live start"
+        ],
+        [
+          2.0,
+          "alpha",
+          "jump",
+          "left|low",
+          "tie 1"
+        ],
+        [
+          2.0,
+          "alpha",
+          "jump",
+          "right|high",
+          "tie 2"
+        ],
+        [
+          2.0,
+          "beta",
+          "jump",
+          "left|low",
+          "tie beta"
+        ],
+        [
+          5.125,
+          "alpha",
+          "groom",
+          "self",
+          "live stop"
+        ]
+      ]
+    }
+  }
+}

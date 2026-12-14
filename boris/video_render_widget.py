@@ -19,25 +19,29 @@ This file is part of BORIS.
   along with this program; if not see <http://www.gnu.org/licenses/>.
 
 
-Video widget for macOS
+Cross-platform OpenGL video widget using the libmpv render API.
 
-On macOS mpv can not draw into the window of another process and the --wid option of libmpv
-does not work with Qt widgets. The video is drawn in a QOpenGLWidget with the mpv render API instead.
+On macOS mpv cannot draw into the window of another process and the --wid option of libmpv
+does not work with Qt widgets. On Linux (Wayland/X11) and Windows, the same QOpenGLWidget +
+mpv render API path provides an opt-in unified GPU renderer via BORIS_VIDEO_BACKEND=opengl.
 
 The player is an EmbeddedMPV (see player_dock_widget.py).
 The render context must be released (release_render_context) before the mpv player is terminated.
 """
 
 import ctypes
+import itertools
 import logging
+import sys
 import time
 import weakref
 
-from PySide6.QtCore import QCoreApplication, QElapsedTimer, QEventLoop, Qt, Signal
-from PySide6.QtGui import QSurfaceFormat
+from PySide6.QtCore import QCoreApplication, QElapsedTimer, QEventLoop, QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QGuiApplication, QOpenGLContext, QPainter, QPen, QPolygonF, QSurfaceFormat
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
-from . import mpv2 as mpv
+from . import config as cfg
+from . import media_backend
 
 logger = logging.getLogger(__name__)
 
@@ -45,30 +49,54 @@ GL_COLOR_BUFFER_BIT = 0x00004000
 
 # number of wheel angle units for one wheel step (see QWheelEvent.angleDelta)
 WHEEL_STEP = 120
+GEOMETRIC_POINT_RADIUS = 6.0
 
 # The screenshots (used for the geometric measurements and the frame extraction) are made by software
-# and mpv can not use the frames decoded by VideoToolbox without copy-back.
-# The copy-back adds about 5% of CPU usage of one core (1440x1080 H.264 video, Apple silicon)
+# and mpv can not use hardware-decoded frames without copy-back.
 HWDEC_COPY_BACK = {"auto": "auto-copy", "auto-safe": "auto-copy-safe"}
 
-_opengl_lib = ctypes.CDLL("/System/Library/Frameworks/OpenGL.framework/OpenGL")
+_UNSET = object()
+_embedded_mpv_cls_cache: dict[type, type] = {}
 
 # all video widgets, for releasing them before BORIS quits
 _widgets = weakref.WeakSet()
 
 
-def _get_proc_address(_ctx, name: bytes):
-    """
-    returns the address of an OpenGL function (called by mpv)
-    """
-    try:
-        return ctypes.cast(getattr(_opengl_lib, name.decode("ascii")), ctypes.c_void_p).value
-    except AttributeError:
-        return None
+def _mpv_module():
+    """Return the lazily loaded boris.mpv2 module without interactive recovery."""
+    return media_backend.load_mpv(allow_interactive_recovery=False)
 
 
-# keep a reference on the callback to prevent garbage collection
-_get_proc_address_fn = mpv.MpvGlGetProcAddressFn(_get_proc_address)
+def _get_proc_address(_ctx, name: bytes) -> int:
+    """Return the address of an OpenGL function (called by libmpv)."""
+    ctx = QOpenGLContext.currentContext()
+    if ctx is None or not name:
+        return 0
+    return int(ctx.getProcAddress(bytes(name)) or 0)
+
+
+def _native_display_render_params() -> dict[str, ctypes.c_void_p]:
+    """Return Linux Wayland/X11 native display params for mpv_render_context_create, if available."""
+    if not sys.platform.startswith("linux"):
+        return {}
+    app = QGuiApplication.instance()
+    if app is None:
+        return {}
+    native_interface = getattr(app, "nativeInterface", None)
+    if native_interface is None:
+        return {}
+    iface = native_interface()
+    if iface is None or not hasattr(iface, "display"):
+        return {}
+    platform_name = (app.platformName() or "").lower()
+    ptr = int(iface.display() or 0)
+    if not ptr:
+        return {}
+    if platform_name.startswith("wayland"):
+        return {"wl_display": ctypes.c_void_p(ptr)}
+    if platform_name in ("xcb", "x11"):
+        return {"x11_display": ctypes.c_void_p(ptr)}
+    return {}
 
 
 def set_opengl_defaults() -> None:
@@ -97,10 +125,177 @@ def release_all() -> None:
             player.terminate()
 
 
-class EmbeddedMPV(mpv.MPV):
+def compute_video_viewport(
+    widget_w: float,
+    widget_h: float,
+    dpr: float,
+    video_w: float,
+    video_h: float,
+    osd_dimensions: dict | None = None,
+    *,
+    video_zoom: float = 0.0,
+    video_pan_x: float = 0.0,
+    video_pan_y: float = 0.0,
+) -> QRectF:
+    """Return the rendered video rectangle in logical widget coordinates."""
+    scale_dpr = float(dpr) if dpr and dpr > 0 else 1.0
+    if isinstance(osd_dimensions, dict):
+        w = float(osd_dimensions.get("w") or 0)
+        h = float(osd_dimensions.get("h") or 0)
+        if w > 0 and h > 0:
+            ml = float(osd_dimensions.get("ml") or 0)
+            mr = float(osd_dimensions.get("mr") or 0)
+            mt = float(osd_dimensions.get("mt") or 0)
+            mb = float(osd_dimensions.get("mb") or 0)
+            vw = w - ml - mr
+            vh = h - mt - mb
+            if vw > 0 and vh > 0:
+                return QRectF(ml / scale_dpr, mt / scale_dpr, vw / scale_dpr, vh / scale_dpr)
+
+    if widget_w <= 0 or widget_h <= 0 or video_w <= 0 or video_h <= 0:
+        return QRectF()
+
+    video_aspect = float(video_w) / float(video_h)
+    widget_aspect = float(widget_w) / float(widget_h)
+    if widget_aspect >= video_aspect:
+        fit_h = float(widget_h)
+        fit_w = fit_h * video_aspect
+    else:
+        fit_w = float(widget_w)
+        fit_h = fit_w / video_aspect
+
+    zoom_scale = 2.0 ** float(video_zoom or 0.0)
+    scaled_w = fit_w * zoom_scale
+    scaled_h = fit_h * zoom_scale
+    x = (float(widget_w) - scaled_w) / 2.0 + float(video_pan_x or 0.0) * scaled_w
+    y = (float(widget_h) - scaled_h) / 2.0 + float(video_pan_y or 0.0) * scaled_h
+    return QRectF(x, y, scaled_w, scaled_h)
+
+
+def widget_to_video_px(
+    x_logical: float,
+    y_logical: float,
+    viewport: QRectF,
+    video_w: float,
+    video_h: float,
+) -> tuple[float, float] | None:
+    """Map logical widget coordinates into native video pixel coordinates, or None if outside."""
+    vw, vh = viewport.width(), viewport.height()
+    if vw <= 0 or vh <= 0 or video_w <= 0 or video_h <= 0:
+        return None
+    u = (float(x_logical) - viewport.x()) / vw
+    v = (float(y_logical) - viewport.y()) / vh
+    if not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
+        return None
+    vx = u * float(video_w)
+    vy = v * float(video_h)
+    if not (0.0 <= vx <= video_w and 0.0 <= vy <= video_h):
+        return None
+    return (vx, vy)
+
+
+def video_to_widget_px(
+    vx: float,
+    vy: float,
+    viewport: QRectF,
+    video_w: float,
+    video_h: float,
+) -> QPointF:
+    """Map native video pixel coordinates to logical widget coordinates."""
+    if video_w <= 0 or video_h <= 0:
+        return QPointF(viewport.x(), viewport.y())
+    return QPointF(
+        viewport.x() + (float(vx) / float(video_w)) * viewport.width(),
+        viewport.y() + (float(vy) / float(video_h)) * viewport.height(),
+    )
+
+
+def _draw_crosshair_point(painter: QPainter, pt: QPointF, radius: float = GEOMETRIC_POINT_RADIUS) -> None:
+    painter.drawEllipse(pt, radius, radius)
+    painter.drawLine(QPointF(pt.x() - radius, pt.y()), QPointF(pt.x() + radius, pt.y()))
+    painter.drawLine(QPointF(pt.x(), pt.y() - radius), QPointF(pt.x(), pt.y() + radius))
+
+
+def paint_geometric_vectors(
+    painter: QPainter,
+    viewport: QRectF,
+    video_w: float,
+    video_h: float,
+    elements: list[dict],
+    *,
+    preview_points: list[tuple[float, float]] = (),
+    active_color: str = cfg.ACTIVE_MEASUREMENTS_COLOR,
+    passive_color: str = cfg.PASSIVE_MEASUREMENTS_COLOR,
+    active_frame: int | None = None,
+    preview_type: str = "",
+) -> None:
+    """Paint geometric measurement annotations and in-progress preview vertices via QPainter."""
+    if viewport.width() <= 0 or viewport.height() <= 0 or video_w <= 0 or video_h <= 0:
+        return
+
+    def to_pt(coord) -> QPointF:
+        return video_to_widget_px(coord[0], coord[1], viewport, video_w, video_h)
+
+    painter.save()
+    try:
+        for element in elements:
+            coords = element.get("coordinates") or ()
+            if not coords:
+                continue
+            if active_frame is not None and "frame" in element:
+                color = element.get("color", active_color) if element["frame"] == active_frame else passive_color
+            else:
+                color = element.get("color", active_color)
+            painter.setPen(QPen(QColor(color), 1.5))
+            pts = [to_pt(c) for c in coords]
+            obj_type = element.get("object_type")
+            if obj_type == cfg.POINT_OBJECT:
+                _draw_crosshair_point(painter, pts[0])
+            elif obj_type in (cfg.SEGMENT_OBJECT, cfg.POLYLINE_OBJECT):
+                for a, b in itertools.pairwise(pts):
+                    painter.drawLine(a, b)
+                for p in pts:
+                    _draw_crosshair_point(painter, p)
+            elif obj_type == cfg.POLYGON_OBJECT:
+                if len(pts) >= 2:
+                    painter.drawPolygon(QPolygonF(pts))
+                for p in pts:
+                    _draw_crosshair_point(painter, p)
+            elif obj_type in (cfg.ANGLE_OBJECT, cfg.ORIENTED_ANGLE_OBJECT) and len(pts) >= 3:
+                painter.drawLine(pts[0], pts[1])
+                painter.drawLine(pts[0], pts[2])
+                for p in pts[:3]:
+                    _draw_crosshair_point(painter, p)
+
+        if preview_points:
+            painter.setPen(QPen(QColor(active_color), 1.5))
+            pts = [to_pt(c) for c in preview_points]
+            if preview_type in (cfg.ANGLE_OBJECT, cfg.ORIENTED_ANGLE_OBJECT):
+                for p in pts[1:]:
+                    painter.drawLine(pts[0], p)
+            else:
+                for a, b in itertools.pairwise(pts):
+                    painter.drawLine(a, b)
+            for p in pts:
+                _draw_crosshair_point(painter, p)
+    finally:
+        painter.restore()
+
+
+class EmbeddedMPV:
     """
     libmpv player displayed in a VideoRenderWidget
     """
+
+    def __new__(cls, video_widget, **kwargs):
+        if cls is EmbeddedMPV:
+            base_mpv = _mpv_module().MPV
+            sub_cls = _embedded_mpv_cls_cache.get(base_mpv)
+            if sub_cls is None:
+                sub_cls = type("EmbeddedMPV", (EmbeddedMPV, base_mpv), {})
+                _embedded_mpv_cls_cache[base_mpv] = sub_cls
+            return object.__new__(sub_cls)
+        return super().__new__(cls)
 
     def __init__(self, video_widget, **kwargs):
         # video-timing-offset=0: mpv sends the frames at their display time (see VideoRenderWidget.paintGL)
@@ -123,7 +318,9 @@ class EmbeddedMPV(mpv.MPV):
             return next((k for k, v in HWDEC_COPY_BACK.items() if v == value), value)
         return value
 
-    def command(self, name, *args, decoder=mpv.strict_decoder, **kwargs):
+    def command(self, name, *args, decoder=_UNSET, **kwargs):
+        if decoder is _UNSET:
+            decoder = _mpv_module().strict_decoder
         if name.replace("_", "-").startswith("screenshot"):
             # The render context can be required for the screenshot and works only in the GUI thread:
             # a synchronous command would block the GUI thread and mpv forever
@@ -140,16 +337,86 @@ class VideoRenderWidget(QOpenGLWidget):
     (player.on_key_press) work like with a native mpv window.
     """
 
+    _forwards_mouse_to_mpv = True
     _mpv_update_signal = Signal()
+    left_clicked_signal = Signal(int)
+    geometric_click_signal = Signal(int, object)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, id_: int = 0):
         super().__init__(parent)
+        self.id_ = id_
         self.player = None
         self._render_ctx = None
+        self._proc_address_cb = None
         self._vid_to_restore = None
         self._wheel_angle = 0
+        self._geometric_mode = False
+        self._geometric_elements: list[dict] = []
+        self._geometric_preview_points: list[tuple[float, float]] = []
+        self._geometric_active_color = cfg.ACTIVE_MEASUREMENTS_COLOR
+        self._geometric_passive_color = cfg.PASSIVE_MEASUREMENTS_COLOR
+        self._geometric_active_frame: int | None = None
+        self._geometric_preview_type = ""
         self._mpv_update_signal.connect(self._mpv_update, Qt.ConnectionType.QueuedConnection)
         _widgets.add(self)
+
+    def set_geometric_mode(self, enabled: bool) -> None:
+        self._geometric_mode = bool(enabled)
+        if not self._geometric_mode:
+            self.clear_geometric_overlay()
+        else:
+            self.update()
+
+    def set_geometric_overlay(
+        self,
+        elements: list[dict],
+        *,
+        preview_points: list[tuple[float, float]] = (),
+        active_color: str = cfg.ACTIVE_MEASUREMENTS_COLOR,
+        passive_color: str = cfg.PASSIVE_MEASUREMENTS_COLOR,
+        active_frame: int | None = None,
+        preview_type: str = "",
+    ) -> None:
+        self._geometric_elements = list(elements)
+        self._geometric_preview_points = list(preview_points)
+        self._geometric_active_color = active_color
+        self._geometric_passive_color = passive_color
+        self._geometric_active_frame = active_frame
+        self._geometric_preview_type = preview_type
+        self.update()
+
+    def clear_geometric_overlay(self) -> None:
+        self._geometric_elements = []
+        self._geometric_preview_points = []
+        self._geometric_active_frame = None
+        self._geometric_preview_type = ""
+        self.update()
+
+    def _player_prop(self, name: str, default=None):
+        if self.player is None:
+            return default
+        try:
+            val = getattr(self.player, name)
+            return default if val is None else val
+        except (AttributeError, RuntimeError, SystemError, TypeError, ValueError):
+            return default
+
+    def video_viewport(self) -> tuple[QRectF, float, float]:
+        video_w = float(self._player_prop("width", 0) or 0)
+        video_h = float(self._player_prop("height", 0) or 0)
+        osd_dims = self._player_prop("osd_dimensions")
+        viewport = compute_video_viewport(
+            float(self.width()),
+            float(self.height()),
+            float(self.devicePixelRatioF() or 1.0),
+            video_w,
+            video_h,
+            osd_dims if isinstance(osd_dims, dict) else None,
+            video_zoom=float(self._player_prop("video_zoom", 0.0) or 0.0),
+            video_pan_x=float(self._player_prop("video_pan_x", 0.0) or 0.0),
+            video_pan_y=float(self._player_prop("video_pan_y", 0.0) or 0.0),
+        )
+        return viewport, video_w, video_h
 
     def set_player(self, player) -> None:
         """
@@ -197,10 +464,14 @@ class VideoRenderWidget(QOpenGLWidget):
         if self.player is None or self._render_ctx is not None:
             return
         logger.debug("Create mpv render context")
+        mpv = _mpv_module()
+        self._proc_address_cb = mpv.MpvGlGetProcAddressFn(_get_proc_address)
+        display_params = _native_display_render_params()
         self._render_ctx = mpv.MpvRenderContext(
             self.player,
             "opengl",
-            opengl_init_params={"get_proc_address": _get_proc_address_fn},
+            opengl_init_params={"get_proc_address": self._proc_address_cb},
+            **display_params,
         )
         # called by a mpv thread
         self._render_ctx.update_cb = self._mpv_update_signal.emit
@@ -230,7 +501,10 @@ class VideoRenderWidget(QOpenGLWidget):
         """
         logger.debug("Free mpv render context")
         render_ctx, self._render_ctx = self._render_ctx, None
-        render_ctx.free()
+        try:
+            render_ctx.free()
+        finally:
+            self._proc_address_cb = None
 
     def _context_about_to_be_destroyed(self) -> None:
         """
@@ -308,8 +582,27 @@ class VideoRenderWidget(QOpenGLWidget):
             functions = self.context().functions()
             functions.glClearColor(0, 0, 0, 1)
             functions.glClear(GL_COLOR_BUFFER_BIT)
-            return
-        self._render()
+        else:
+            self._render()
+        if self._geometric_mode or self._geometric_elements or self._geometric_preview_points:
+            viewport, video_w, video_h = self.video_viewport()
+            painter = QPainter(self)
+            try:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                paint_geometric_vectors(
+                    painter,
+                    viewport,
+                    video_w,
+                    video_h,
+                    self._geometric_elements,
+                    preview_points=self._geometric_preview_points,
+                    active_color=self._geometric_active_color,
+                    passive_color=self._geometric_passive_color,
+                    active_frame=self._geometric_active_frame,
+                    preview_type=self._geometric_preview_type,
+                )
+            finally:
+                painter.end()
 
     def _render(self) -> None:
         """
@@ -361,9 +654,19 @@ class VideoRenderWidget(QOpenGLWidget):
         event.accept()
 
     def mousePressEvent(self, event) -> None:
+        if self._geometric_mode:
+            self.geometric_click_signal.emit(self.id_, event)
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.left_clicked_signal.emit(self.id_)
         self._send_mouse_button(event)
 
     def mouseDoubleClickEvent(self, event) -> None:
+        if self._geometric_mode:
+            self.geometric_click_signal.emit(self.id_, event)
+            event.accept()
+            return
         self._send_mouse_button(event, "_DBL")
 
     def wheelEvent(self, event) -> None:

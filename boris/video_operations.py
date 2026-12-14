@@ -266,6 +266,8 @@ def video_normalspeed_activated(self):
         return
 
     self.play_rate = 1
+    if hasattr(self, "_multicam_sync"):
+        self._multicam_sync.on_user_speed_changed(self.play_rate)
     for i, player in enumerate(self.dw_player):
         if (
             str(i + 1) in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE]
@@ -285,14 +287,15 @@ def video_faster_activated(self):
         return
 
     if self.play_rate + self.config_param["play_rate_step"] <= 60:
-        self.play_rate += self.config_param["play_rate_step"]
+        self.play_rate = round(self.play_rate + self.config_param["play_rate_step"], 3)
+        if hasattr(self, "_multicam_sync"):
+            self._multicam_sync.on_user_speed_changed(self.play_rate)
         for i, player in enumerate(self.dw_player):
             if (
                 str(i + 1) in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE]
                 and self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE][str(i + 1)]
             ):
                 player.player.speed = self.play_rate
-                print("speed")
 
         display_play_rate(self)
 
@@ -306,9 +309,11 @@ def video_slower_activated(self):
         return
 
     if self.play_rate - self.config_param["play_rate_step"] >= 0.1:
-        self.play_rate -= self.config_param["play_rate_step"]
+        self.play_rate = round(self.play_rate - self.config_param["play_rate_step"], 3)
+        if hasattr(self, "_multicam_sync"):
+            self._multicam_sync.on_user_speed_changed(self.play_rate)
 
         for i, player in enumerate(self.dw_player):
-            player.player.speed = round(self.play_rate, 3)
+            player.player.speed = self.play_rate
 
         display_play_rate(self)

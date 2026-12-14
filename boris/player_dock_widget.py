@@ -109,21 +109,25 @@ class DW_player(QDockWidget):
         super().__init__(parent)
         # print("ipc", parent.MPV_IPC_MODE)
         self.id_ = id_
+        self._media_enabled: bool = True
+        self._user_muted: bool = False
+        self._mute_forced_by_disable: bool = False
         self.setWindowTitle(f"Player #{id_ + 1}")
         self.setObjectName(f"player{id_ + 1}")
 
         self.stack1 = QWidget()
         self.hlayout = QHBoxLayout()
 
-        if parent.MPV_IPC_MODE:
+        backend = media_backend.resolve_video_backend(ipc_mode=bool(getattr(parent, "MPV_IPC_MODE", False)))
+        if backend == "ipc":
             from . import ipc_mpv
 
             self.videoframe = Clickable_video_frame(self.id_, self)
             self.player = ipc_mpv.IPC_MPV(socket_path=f"{cfg.MPV_SOCKET}{self.id_}")
-        elif sys.platform.startswith("darwin"):
+        elif backend == "opengl":
             from . import video_render_widget
 
-            self.videoframe = video_render_widget.VideoRenderWidget(self)
+            self.videoframe = video_render_widget.VideoRenderWidget(self, id_=self.id_)
             self.player = video_render_widget.EmbeddedMPV(
                 self.videoframe,
                 log_handler=functools.partial(mpv_logger, self.id_),
@@ -192,18 +196,20 @@ class DW_player(QDockWidget):
 
         self.stack.setCurrentIndex(0)
 
-    def wait_for_video_output(self) -> None:
+    def wait_for_video_output(self) -> bool:
         """
-        macOS: wait until the video widget can display the video.
-        Must be done before loading a media file
+        Wait until the video widget can display the video before loading a media file.
+
+        Returns:
+            bool: True when ready to load media (always True for non-OpenGL widgets).
         """
         if hasattr(self.videoframe, "wait_until_ready"):
-            self.videoframe.wait_until_ready()
+            return bool(self.videoframe.wait_until_ready())
+        return True
 
     def release_video_output(self) -> None:
         """
-        macOS: free the resources used for displaying the video
-        Function written by Codex - ChatGPT 6.
+        Free OpenGL render resources used for displaying the video.
         """
         if hasattr(self.videoframe, "release_render_context"):
             self.videoframe.release_render_context()

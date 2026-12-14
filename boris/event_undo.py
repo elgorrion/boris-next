@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import weakref
+from array import array
 from collections import deque
 from collections.abc import Sequence
 from contextlib import contextmanager
@@ -56,6 +57,13 @@ def _apply_delta(store: event_store_mod.EventStore, to_remove: tuple[DeltaRow, .
     store.replace_all(merged)
 
 
+def _resolve_store(window_ref: weakref.ReferenceType[Any], obs_id: str) -> event_store_mod.EventStore | None:
+    win = window_ref()
+    if win is None or getattr(win, "observationId", "") != obs_id or obs_id not in getattr(win, "pj", {}).get(cfg.OBSERVATIONS, {}):
+        return None
+    return event_store_mod.for_window(win, obs_id)
+
+
 class EventDeltaCommand(QUndoCommand):
     """Compact delta command storing only removed/inserted (index, row) tuples."""
 
@@ -65,28 +73,42 @@ class EventDeltaCommand(QUndoCommand):
         self, window: Any, obs_id: str, removed: Sequence[DeltaRow], inserted: Sequence[DeltaRow], description: str, *, applied: bool = True
     ) -> None:
         super().__init__(description)
-        self._window_ref = weakref.ref(window)
-        self._obs_id = obs_id
+        self._window_ref, self._obs_id, self._applied = weakref.ref(window), obs_id, applied
         self._removed = tuple((idx, row[:]) for idx, row in removed)
         self._inserted = tuple((idx, row[:]) for idx, row in inserted)
-        self._applied = applied
-
-    def _store(self) -> event_store_mod.EventStore | None:
-        win = self._window_ref()
-        if win is None or getattr(win, "observationId", "") != self._obs_id or self._obs_id not in getattr(win, "pj", {}).get(cfg.OBSERVATIONS, {}):
-            return None
-        return event_store_mod.for_window(win, self._obs_id)
 
     def undo(self) -> None:
-        if (store := self._store()) is not None:
+        if (store := _resolve_store(self._window_ref, self._obs_id)) is not None:
             _apply_delta(store, self._inserted, self._removed)
 
     def redo(self) -> None:
         if self._applied:
             self._applied = False
             return
-        if (store := self._store()) is not None:
+        if (store := _resolve_store(self._window_ref, self._obs_id)) is not None:
             _apply_delta(store, self._removed, self._inserted)
+
+
+class EventReorderCommand(QUndoCommand):
+    """Zero-copy permutation undo/redo command storing only compact 32-bit indices."""
+
+    __slots__ = ("_applied", "_obs_id", "_order", "_window_ref")
+
+    def __init__(self, window: Any, obs_id: str, order: Sequence[int], description: str, *, applied: bool = True) -> None:
+        super().__init__(description)
+        self._window_ref, self._obs_id, self._applied = weakref.ref(window), obs_id, applied
+        self._order = order if isinstance(order, array) else array("I", order)
+
+    def undo(self) -> None:
+        if (store := _resolve_store(self._window_ref, self._obs_id)) is not None:
+            store.apply_permutation(self._order, inverse=True)
+
+    def redo(self) -> None:
+        if self._applied:
+            self._applied = False
+            return
+        if (store := _resolve_store(self._window_ref, self._obs_id)) is not None:
+            store.apply_permutation(self._order, inverse=False)
 
 
 def init_undo_stack(window: Any) -> QUndoStack:
@@ -181,7 +203,10 @@ def _delta_from_change(change: event_store_mod.EventChange) -> tuple[tuple[Delta
     if change.kind == "insert":
         return (), tuple(sorted((idx, row[:]) for idx, row in zip(change.indices, change.new_rows)))
     if change.kind == "replace":
-        return ((change.indices[0], change.old_rows[0][:]),), ((change.indices[0], change.new_rows[0][:]),)
+        return (
+            tuple((idx, row[:]) for idx, row in zip(change.indices, change.old_rows)),
+            tuple((idx, row[:]) for idx, row in zip(change.indices, change.new_rows)),
+        )
     if change.kind == "move":
         return ((change.indices[0], change.old_rows[0][:]),), ((change.indices[1], change.new_rows[0][:]),)
     if change.kind == "delete":
@@ -196,15 +221,17 @@ def capture_deltas(window: Any, store: event_store_mod.EventStore, description: 
     if not isinstance(stack := getattr(window, "undo_stack", None), QUndoStack):
         yield
         return
-    deltas: list[tuple[tuple[DeltaRow, ...], tuple[DeltaRow, ...]]] = []
+    ops: list[tuple[str, Any]] = []
     had_reset = False
 
     def _on_change(change: event_store_mod.EventChange) -> None:
         nonlocal had_reset
-        if (delta := _delta_from_change(change)) is None:
-            had_reset = True
+        if change.kind == "sort" and change.order:
+            ops.append(("reorder", change.order))
+        elif (delta := _delta_from_change(change)) is not None:
+            ops.append(("delta", delta))
         else:
-            deltas.append(delta)
+            had_reset = True
 
     store.add_listener(_on_change)
     depth = getattr(window, "_undo_recording_depth", 0)
@@ -214,23 +241,27 @@ def capture_deltas(window: Any, store: event_store_mod.EventStore, description: 
     finally:
         window._undo_recording_depth = depth
         store.remove_listener(_on_change)
-        if deltas and not had_reset:
+        if ops and not had_reset:
             obs_id = window.observationId
-            if len(deltas) == 1:
-                stack.push(EventDeltaCommand(window, obs_id, *deltas[0], description, applied=True))
-            elif all(len(r) == 1 and len(i) == 1 and r[0][0] == i[0][0] for r, i in deltas):
+
+            def _make_cmd(kind: str, payload: Any) -> QUndoCommand:
+                return (
+                    EventReorderCommand(window, obs_id, payload, description, applied=True)
+                    if kind == "reorder"
+                    else EventDeltaCommand(window, obs_id, *payload, description, applied=True)
+                )
+
+            if len(ops) == 1:
+                stack.push(_make_cmd(*ops[0]))
+            elif all(k == "delta" and len(p[0]) == 1 and len(p[1]) == 1 and p[0][0][0] == p[1][0][0] for k, p in ops):
                 by_idx: dict[int, tuple[list[Any], list[Any]]] = {}
-                for r, i in deltas:
+                for _, (r, i) in ops:
                     idx = r[0][0]
                     by_idx[idx] = (by_idx[idx][0], i[0][1]) if idx in by_idx else (r[0][1], i[0][1])
                 items = sorted(by_idx.items())
-                stack.push(
-                    EventDeltaCommand(
-                        window, obs_id, [(k, p[0]) for k, p in items], [(k, p[1]) for k, p in items], description, applied=True
-                    )
-                )
+                stack.push(EventDeltaCommand(window, obs_id, [(k, p[0]) for k, p in items], [(k, p[1]) for k, p in items], description))
             else:
                 stack.beginMacro(description)
-                for rem, ins in deltas:
-                    stack.push(EventDeltaCommand(window, obs_id, rem, ins, description, applied=True))
+                for op in ops:
+                    stack.push(_make_cmd(*op))
                 stack.endMacro()

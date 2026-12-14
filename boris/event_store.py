@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import math
 import weakref
+from array import array
 from bisect import bisect_left, bisect_right, insort
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal as dec
+from heapq import heappop, heappush
 from typing import Any, Literal
 
 from . import config as cfg
@@ -19,6 +21,7 @@ _MODIFIER_COL = cfg.EVENT_MODIFIER_FIELD_IDX
 _IMAGE_IDX_COL = cfg.PJ_OBS_FIELDS[cfg.IMAGES][cfg.IMAGE_INDEX]
 _IMAGES_TYPES = (cfg.IMAGES, cfg.VIEWER_IMAGES)
 _NAN_SENTINEL = object()
+_NEG_INF = dec("-Infinity")
 _SIG_FULL_LIMIT = 1024
 
 ChangeKind = Literal["insert", "replace", "move", "delete", "reset", "sort"]
@@ -32,6 +35,7 @@ class EventChange:
     indices: tuple[int, ...]
     old_rows: tuple[list[Any], ...] = ()
     new_rows: tuple[list[Any], ...] = ()
+    order: Sequence[int] = ()
 
 
 EventListener = Callable[[EventChange], None]
@@ -123,38 +127,68 @@ def _legacy_cursor_row(events: Sequence[list[Any]], ct: Any, tracking_cursor_abo
     return -1
 
 
+def _build_cursor_envelope(times: list[Any]) -> tuple[list[Any], list[int]]:
+    """Build exact O(log N) piecewise-constant lookup for min {i : times[i] <= ct < times[i+1]}."""
+    intervals = [
+        (t0, t1, i)
+        for i in range(len(times) - 1)
+        if _is_orderable_number(t0 := times[i]) and _is_orderable_number(t1 := times[i + 1]) and t0 < t1
+    ]
+    if not intervals:
+        return [], []
+    intervals.sort(key=lambda item: item[0])
+    heap: list[tuple[int, Any]] = []
+    xs, vals, ptr, m, cur = [], [], 0, len(intervals), -1
+    while ptr < m or heap:
+        x = heap[0][1] if heap and (ptr == m or heap[0][1] <= intervals[ptr][0]) else intervals[ptr][0]
+        while heap and heap[0][1] <= x:
+            heappop(heap)
+        while ptr < m and intervals[ptr][0] == x:
+            heappush(heap, (intervals[ptr][2], intervals[ptr][1]))
+            ptr += 1
+        if (nxt := heap[0][0] if heap else -1) != cur:
+            xs.append(x)
+            vals.append(nxt)
+            cur = nxt
+    return xs, vals
+
+
 class EventStore:
-    """Single authoritative mutation boundary and O(log N) query index for one observation's events."""
+    """Single authoritative mutation boundary and O(log N) query index for one observation's events.
+
+    ``store.events`` aliases the plain Python ``list`` inside ``pj[OBSERVATIONS][obs_id][EVENTS]``
+    for ``.boris`` interchange compatibility. Mutate events exclusively through ``EventStore``
+    methods; any external in-place edit on lists above ``_SIG_FULL_LIMIT`` (1,024 rows) must call
+    ``store.rebuild_indices()``, because O(1) full-list external-mutation detection on a built-in
+    Python ``list`` is impossible without violating the ``< 0.5 ms`` O(log N) playback budget.
+    """
 
     __slots__ = (
-        "__weakref__", "_before_listeners", "_dirty", "_event_key_counts", "_events", "_first_row",
-        "_has_image_index", "_has_nan_time", "_index_valid", "_is_images", "_listeners", "_nan_time_count",
-        "_obs_type", "_pos_col", "_pos_sorted", "_positions", "_registered_id", "_revision", "_sig",
-        "_state_key_col", "_state_keys", "_state_prefix_max", "_state_sorted", "_subj_code_mod_times",
-        "_subj_code_times", "_time_runs", "_time_sorted", "_times", "_unsorted_ready", "_unsorted_scmt",
-        "_unsorted_sct", "_weak_self",
+        "__weakref__", "_before_listeners", "_cursor_vals", "_cursor_xs", "_dirty", "_event_key_counts",
+        "_events", "_first_row", "_has_image_index", "_has_nan_time", "_index_valid", "_is_images",
+        "_listeners", "_nan_time_count", "_obs_type", "_pos_col", "_pos_sorted", "_positions",
+        "_registered_id", "_revision", "_sig", "_state_key_col", "_state_keys", "_state_prefix_max",
+        "_state_sorted", "_subj_code_mod_times", "_subj_code_times", "_time_sorted", "_times",
+        "_unsorted_has_skipped", "_unsorted_ready", "_unsorted_scmt", "_unsorted_sct",
+        "_unsorted_time_scmt", "_weak_self",
     )
 
     def __init__(self, events: list[list[Any]], obs_type: str = cfg.LIVE) -> None:
-        self._events, self._obs_type = events, obs_type
-        self._is_images = obs_type in _IMAGES_TYPES
+        self._events, self._obs_type, self._is_images = events, obs_type, obs_type in _IMAGES_TYPES
         self._pos_col = _IMAGE_IDX_COL if self._is_images else _TIME_COL
         self._listeners: list[EventListener] = []
         self._before_listeners: list[Callable[[str, tuple[int, ...]], None]] = []
-        self._revision, self._nan_time_count = 0, 0
+        self._revision = self._nan_time_count = 0
         self._dirty, self._sig = True, None
         self._index_valid = self._has_nan_time = self._time_sorted = self._pos_sorted = self._state_sorted = False
-        self._has_image_index, self._state_key_col, self._unsorted_ready = self._is_images, _TIME_COL, False
+        self._has_image_index, self._state_key_col = self._is_images, _TIME_COL
+        self._unsorted_ready = self._unsorted_has_skipped = False
         self._times, self._positions, self._state_keys, self._state_prefix_max = [], [], [], []
-        self._time_runs: list[tuple[int, int]] = []
-        self._subj_code_times: dict[str, dict[str, list[Any]]] = {}
-        self._subj_code_mod_times: dict[str, dict[str, dict[str, list[Any]]]] = {}
-        self._unsorted_sct: dict[str, dict[str, list[int]]] = {}
-        self._unsorted_scmt: dict[str, dict[str, dict[str, list[int]]]] = {}
-        self._first_row: dict[tuple[str, str, str], int] = {}
-        self._event_key_counts: dict[tuple[Any, Any, Any], int] = {}
-        self._registered_id: int | None = None
-        self._weak_self: weakref.ReferenceType[EventStore] | None = None
+        self._cursor_xs, self._cursor_vals = [], []
+        self._subj_code_times, self._subj_code_mod_times = {}, {}
+        self._unsorted_sct, self._unsorted_scmt, self._unsorted_time_scmt = {}, {}, None
+        self._first_row, self._event_key_counts = {}, {}
+        self._registered_id = self._weak_self = None
         self._register()
         self.rebuild_indices()
 
@@ -279,7 +313,7 @@ class EventStore:
                     if r[_SUBJECT_COL] == subj and r[_CODE_COL] == code and r[_MODIFIER_COL] == mod:
                         before += 1
             return before & 1
-        if self._unsorted_ready:
+        if self._unsorted_ready and not self._unsorted_has_skipped:
             rows = self._unsorted_scmt.get(subj, {}).get(code, {}).get(mod)
             return None if not rows else (bisect_left(rows, row_idx) & 1)
         return None
@@ -292,7 +326,7 @@ class EventStore:
         if self._index_valid and self._state_sorted:
             ts = self._subj_code_mod_times.get(subject, {}).get(code, {}).get(modifier)
             return -1 if not ts else bisect_right(self._state_keys, ts[-1]) - 1
-        if self._index_valid and self._unsorted_ready:
+        if self._index_valid and self._unsorted_ready and not self._unsorted_has_skipped:
             rows = self._unsorted_scmt.get(subject, {}).get(code, {}).get(modifier)
             return -1 if not rows else rows[-1]
         return len(self._events) - 1
@@ -302,29 +336,25 @@ class EventStore:
         if bump_revision:
             self._revision += 1
         events, is_images, pos_col = self._events, self._is_images, self._pos_col
-        self._dirty, self._sig, self._unsorted_ready = False, self._snapshot_sig(), False
+        self._dirty, self._sig = False, self._snapshot_sig()
+        self._unsorted_ready = self._unsorted_has_skipped = False
         self._subj_code_times, self._subj_code_mod_times = {}, {}
-        self._unsorted_sct, self._unsorted_scmt, self._first_row, self._event_key_counts = {}, {}, {}, {}
-        self._state_prefix_max, self._time_runs = [], []
+        self._unsorted_sct, self._unsorted_scmt, self._unsorted_time_scmt = {}, {}, None
+        self._first_row, self._event_key_counts = {}, {}
+        self._state_prefix_max, self._cursor_xs, self._cursor_vals = [], [], []
 
         if not events:
             self._index_valid = self._time_sorted = self._pos_sorted = self._state_sorted = True
             self._nan_time_count, self._has_nan_time, self._has_image_index, self._state_key_col = 0, False, is_images, _TIME_COL
-            self._times = []
+            self._times = self._state_keys = []
             self._positions = [] if is_images else self._times
-            self._state_keys = self._times
             return
 
-        min_len = (_IMAGE_IDX_COL + 1) if is_images else 4
-        times: list[Any] = []
-        positions: list[Any] = [] if is_images else times
-        nan_time_count, time_sorted, pos_sorted = 0, True, True
-        prev_t = prev_p = prev_mk = run_prev = None
-        runs: list[tuple[int, int]] = []
-        run_start: int | None = None
-        key_counts = self._event_key_counts
+        min_len, times = (_IMAGE_IDX_COL + 1) if is_images else 4, []
+        positions = [] if is_images else times
+        nan_time_count, time_sorted, pos_sorted, prev_t, prev_p, prev_mk, key_counts = 0, True, True, None, None, None, self._event_key_counts
 
-        for idx, row in enumerate(events):
+        for row in events:
             if not isinstance(row, list) or len(row) < min_len:
                 self._index_valid = self._time_sorted = self._pos_sorted = self._state_sorted = False
                 self._nan_time_count = sum(1 for r in events if isinstance(r, list) and r and _is_nan(r[0]))
@@ -338,22 +368,10 @@ class EventStore:
                     time_sorted = False
                 elif time_sorted:
                     prev_t = t
-                if run_start is None:
-                    run_start, run_prev = idx, t
-                elif t < run_prev:
-                    if idx - 1 > run_start:
-                        runs.append((run_start, idx - 1))
-                    run_start, run_prev = idx, t
-                else:
-                    run_prev = t
             else:
                 if _is_nan(t):
                     nan_time_count += 1
                 time_sorted = False
-                if run_start is not None:
-                    if idx - 1 > run_start:
-                        runs.append((run_start, idx - 1))
-                    run_start = None
             times.append(t)
 
             if is_images:
@@ -377,12 +395,11 @@ class EventStore:
                 dk = (pv, row[_SUBJECT_COL], row[_CODE_COL])
                 key_counts[dk] = key_counts.get(dk, 0) + 1
 
-        if run_start is not None and len(events) - 1 > run_start:
-            runs.append((run_start, len(events) - 1))
-
         self._index_valid, self._nan_time_count, self._has_nan_time = True, nan_time_count, nan_time_count > 0
         self._has_image_index, self._time_sorted, self._pos_sorted = is_images, time_sorted, pos_sorted
-        self._times, self._positions, self._time_runs = times, positions, ([] if time_sorted else runs)
+        self._times, self._positions = times, positions
+        if not time_sorted and not (is_images and self._has_nan_time):
+            self._cursor_xs, self._cursor_vals = _build_cursor_envelope(times)
 
         if is_images and self._has_nan_time:
             self._state_key_col, state_keys, state_sorted = _IMAGE_IDX_COL, positions, pos_sorted
@@ -397,16 +414,18 @@ class EventStore:
                 sct.setdefault(subj, {}).setdefault(code, []).append(key_val)
                 scmt.setdefault(subj, {}).setdefault(code, {}).setdefault(mod, []).append(key_val)
                 first_row.setdefault((subj, code, mod), i)
-        elif all(_is_orderable_number(k) for k in state_keys):
-            pmax, cur_max = [], state_keys[0]
-            usct, uscmt = self._unsorted_sct, self._unsorted_scmt
+        else:
+            pmax, cur_max, skipped, usct, uscmt = [], _NEG_INF, False, self._unsorted_sct, self._unsorted_scmt
             for i, (row, key_val) in enumerate(zip(events, state_keys)):
-                cur_max = max(cur_max, key_val)
+                if _is_orderable_number(key_val):
+                    cur_max = max(cur_max, key_val)
+                    subj, code, mod = row[_SUBJECT_COL], row[_CODE_COL], row[_MODIFIER_COL]
+                    usct.setdefault(subj, {}).setdefault(code, []).append(i)
+                    uscmt.setdefault(subj, {}).setdefault(code, {}).setdefault(mod, []).append(i)
+                else:
+                    skipped = True
                 pmax.append(cur_max)
-                subj, code, mod = row[_SUBJECT_COL], row[_CODE_COL], row[_MODIFIER_COL]
-                usct.setdefault(subj, {}).setdefault(code, []).append(i)
-                uscmt.setdefault(subj, {}).setdefault(code, {}).setdefault(mod, []).append(i)
-            self._state_prefix_max, self._unsorted_ready = pmax, True
+            self._state_prefix_max, self._unsorted_ready, self._unsorted_has_skipped = pmax, True, skipped
 
     def _index_add_state(self, idx: int, row: list[Any], key_val: Any, *, shift: bool = True) -> None:
         subj, code, mod = row[_SUBJECT_COL], row[_CODE_COL], row[_MODIFIER_COL]
@@ -528,7 +547,10 @@ class EventStore:
 
         self._update_dup_key(row, 1)
         if not self._time_sorted:
-            self._time_runs = []
+            self._cursor_xs, self._cursor_vals = [], []
+            if not (self._is_images and self._has_nan_time):
+                self._dirty = True
+                return
 
         self._state_sorted, key_val = (
             (self._time_sorted, t) if self._state_key_col == _TIME_COL else (self._pos_sorted, row[_IMAGE_IDX_COL])
@@ -555,14 +577,61 @@ class EventStore:
         if not self._state_sorted or not self._index_remove_state(idx, old_row, old_key, shift=shift):
             self._dirty = True
 
-    def _sort_in_place(self, *, by_image_index: bool) -> None:
-        if not self._events:
+    def _row_orderable(self, row: Any, *, by_image_index: bool | None = None) -> bool:
+        use_img = self._is_images if by_image_index is None else (self._is_images and by_image_index)
+        return isinstance(row, list) and (
+            (len(row) > _IMAGE_IDX_COL and _is_orderable_number(row[_IMAGE_IDX_COL]))
+            if use_img
+            else (len(row) >= 3 and _is_orderable_number(row[_TIME_COL]))
+        )
+
+    def _sort_key_fn(self, *, by_image_index: bool) -> Callable[[list[Any]], Any] | None:
+        return ((lambda r: r[_IMAGE_IDX_COL]) if by_image_index else None) if self._is_images else _media_sort_key
+
+    def _sort_existing_minimal(self, *, by_image_index: bool) -> bool:
+        """Sort self._events in place using minimal replace (<=64 moved) or index-permutation delta."""
+        events = self._events
+        if not events:
+            return True
+        if (key_fn := self._sort_key_fn(by_image_index=by_image_index)) is None or not all(
+            self._row_orderable(r, by_image_index=by_image_index) for r in events
+        ):
+            return False
+        order = sorted(range(len(events)), key=lambda i: key_fn(events[i]))
+        moved = [i for i, orig in enumerate(order) if i != orig]
+        if not moved:
+            if self._dirty or not self._pos_sorted:
+                self.rebuild_indices()
+            return True
+        if len(moved) <= 64:
+            old_rows, new_rows = tuple(events[i] for i in moved), tuple(events[order[i]] for i in moved)
+            for i, row in zip(moved, new_rows):
+                events[i] = row
+            self.rebuild_indices()
+            self._finish_mutation(EventChange("replace", tuple(moved), old_rows, new_rows))
+        else:
+            order_arr = array("I", order)
+            self._notify_before("begin_reset")
+            events[:] = [events[i] for i in order]
+            self.rebuild_indices()
+            self._finish_mutation(EventChange("sort", (), (), (), order_arr))
+        return True
+
+    def apply_permutation(self, order: Sequence[int], *, inverse: bool = False) -> None:
+        """Reorder self._events by permutation order (or its inverse) without copying rows."""
+        events, n = self._events, len(self._events)
+        if len(order) != n or n == 0:
             return
-        if self._is_images:
-            if by_image_index and all(isinstance(r, list) and len(r) > _IMAGE_IDX_COL and _is_orderable_number(r[_IMAGE_IDX_COL]) for r in self._events):
-                self._events.sort(key=lambda x: x[_IMAGE_IDX_COL])
-        elif all(isinstance(r, list) and len(r) >= 3 and _is_orderable_number(r[_TIME_COL]) for r in self._events):
-            self._events.sort(key=_media_sort_key)
+        if inverse:
+            perm = [0] * n
+            for new_i, old_i in enumerate(order):
+                perm[old_i] = new_i
+        else:
+            perm = list(order)
+        self._notify_before("begin_reset")
+        events[:] = [events[i] for i in perm]
+        self.rebuild_indices()
+        self._finish_mutation(EventChange("sort", (), (), (), array("I", perm)))
 
     def insert(self, row: list[Any], *, index: int | None = None, keep_sorted: bool = False) -> int:
         """Insert one event row and return its inserted index."""
@@ -570,14 +639,10 @@ class EventStore:
         if keep_sorted:
             idx = self._find_sorted_insert_idx(row)
             if idx is None:
-                old_rows = tuple(r[:] for r in self._events)
-                self._notify_before("begin_reset")
-                self._events.append(row)
-                self._sort_in_place(by_image_index=self._is_images)
-                self.rebuild_indices()
-                idx = next((i for i in range(len(self._events) - 1, -1, -1) if self._events[i] is row), len(self._events) - 1)
-                self._finish_mutation(EventChange("reset", (), old_rows, tuple(r[:] for r in self._events)))
-                return idx
+                if self._row_orderable(row) and self._sort_existing_minimal(by_image_index=self._is_images):
+                    idx = self._find_sorted_insert_idx(row)
+                if idx is None:
+                    idx = len(self._events)
         elif index is None:
             idx = len(self._events)
         else:
@@ -599,7 +664,11 @@ class EventStore:
             return [self.insert(rows_list[0], keep_sorted=keep_sorted)]
 
         self._ensure_fresh()
-        if not keep_sorted:
+        orderable_rows = keep_sorted and all(self._row_orderable(r) for r in rows_list)
+        if orderable_rows and not (self._index_valid and self._pos_sorted):
+            self._sort_existing_minimal(by_image_index=self._is_images)
+
+        if not (keep_sorted and self._index_valid and self._pos_sorted and orderable_rows):
             start = len(self._events)
             self._notify_before("begin_insert", (start, start + len(rows_list) - 1))
             self._events.extend(rows_list)
@@ -612,43 +681,34 @@ class EventStore:
             self._finish_mutation(EventChange("insert", tuple(indices), (), tuple(rows_list)))
             return indices
 
-        orderable_rows = (
-            all(isinstance(r, list) and len(r) > _IMAGE_IDX_COL and _is_orderable_number(r[_IMAGE_IDX_COL]) for r in rows_list)
-            if self._is_images
-            else all(isinstance(r, list) and len(r) >= 3 and _is_orderable_number(r[_TIME_COL]) for r in rows_list)
-        )
-        if self._index_valid and self._pos_sorted and orderable_rows and len(rows_list) <= 64:
-            self._notify_before("begin_reset")
+        self._notify_before("begin_reset")
+        out_indices = [0] * len(rows_list)
+        inserted_positions, inserted_rows = [], []
+        if len(rows_list) <= 64:
             key_fn = (lambda item: item[1][_IMAGE_IDX_COL]) if self._is_images else (lambda item: _media_sort_key(item[1]))
-            out_indices = [0] * len(rows_list)
-            inserted_positions, inserted_rows = [], []
             for orig_pos, row in sorted(enumerate(rows_list), key=key_fn):
-                idx = self._find_sorted_insert_idx(row)
-                idx = len(self._events) if idx is None else idx
+                if self._dirty:
+                    self.rebuild_indices()
+                idx = len(self._events) if (pos := self._find_sorted_insert_idx(row)) is None else pos
                 self._events.insert(idx, row)
                 self._incremental_insert(idx, row)
                 out_indices[orig_pos] = idx
                 inserted_positions.append(idx)
                 inserted_rows.append(row)
-            self._finish_mutation(EventChange("insert", tuple(inserted_positions), (), tuple(inserted_rows)))
-            return out_indices
-
-        old_rows = tuple(r[:] for r in self._events)
-        self._notify_before("begin_reset")
-        marker = object()
-        combined = [(r, marker) for r in self._events] + [(r, i) for i, r in enumerate(rows_list)]
-        if self._is_images:
-            if all(isinstance(r, list) and len(r) > _IMAGE_IDX_COL and _is_orderable_number(r[_IMAGE_IDX_COL]) for r, _ in combined):
-                combined.sort(key=lambda item: item[0][_IMAGE_IDX_COL])
-        elif all(isinstance(r, list) and len(r) >= 3 and _is_orderable_number(r[_TIME_COL]) for r, _ in combined):
-            combined.sort(key=lambda item: _media_sort_key(item[0]))
-        self._events[:] = [r for r, _ in combined]
-        out_indices = [0] * len(rows_list)
-        for final_idx, (_, tag) in enumerate(combined):
-            if tag is not marker:
-                out_indices[tag] = final_idx
-        self.rebuild_indices()
-        self._finish_mutation(EventChange("reset", (), old_rows, tuple(r[:] for r in self._events)))
+            if self._dirty:
+                self.rebuild_indices()
+        else:
+            marker = object()
+            combined = [(r, marker) for r in self._events] + [(r, i) for i, r in enumerate(rows_list)]
+            combined.sort(key=(lambda item: item[0][_IMAGE_IDX_COL]) if self._is_images else (lambda item: _media_sort_key(item[0])))
+            self._events[:] = [r for r, _ in combined]
+            for final_idx, (r, tag) in enumerate(combined):
+                if tag is not marker:
+                    out_indices[tag] = final_idx
+                    inserted_positions.append(final_idx)
+                    inserted_rows.append(r)
+            self.rebuild_indices()
+        self._finish_mutation(EventChange("insert", tuple(inserted_positions), (), tuple(inserted_rows)))
         return out_indices
 
     def _same_indexed(self, old_row: list[Any], row: list[Any]) -> bool:
@@ -673,14 +733,11 @@ class EventStore:
         if keep_sorted:
             new_idx = self._find_sorted_replace_idx(index, old_row, row)
             if new_idx is None:
-                old_rows = tuple(r[:] for r in self._events)
-                self._notify_before("begin_reset")
                 self._events[index] = row
-                self._sort_in_place(by_image_index=self._is_images)
-                self.rebuild_indices()
-                new_idx = next((i for i, r in enumerate(self._events) if r is row), index)
-                self._finish_mutation(EventChange("reset", (), old_rows, tuple(r[:] for r in self._events)))
-                return new_idx
+                self._dirty = True
+                self._finish_mutation(EventChange("replace", (index,), (old_row,), (row,)))
+                self._sort_existing_minimal(by_image_index=self._is_images)
+                return next((i for i, r in enumerate(self._events) if r is row), index)
             if new_idx != index:
                 self._notify_before("begin_remove", (index, index))
                 self._events.pop(index)
@@ -733,17 +790,39 @@ class EventStore:
         """Replace all events in-place while preserving list identity in pj[OBSERVATIONS][obs_id][EVENTS]."""
         self._notify_before("begin_reset")
         self._events[:] = list(rows)
-        if sort:
-            self._sort_in_place(by_image_index=False)
+        if sort and (key_fn := self._sort_key_fn(by_image_index=False)) is not None and all(
+            self._row_orderable(r, by_image_index=False) for r in self._events
+        ):
+            self._events.sort(key=key_fn)
         self.rebuild_indices()
         self._finish_mutation(EventChange("reset", (), (), ()))
 
     def sort(self, *, by_image_index: bool = False) -> None:
         """Sort events in-place (x[:3] for MEDIA/LIVE; untouched for IMAGES unless by_image_index=True)."""
-        self._notify_before("begin_reset")
-        self._sort_in_place(by_image_index=by_image_index)
-        self.rebuild_indices()
-        self._finish_mutation(EventChange("sort", (), (), ()))
+        self._ensure_fresh()
+        self._sort_existing_minimal(by_image_index=by_image_index)
+
+    def _last_row_at(self, key_val: Any, subj: str, code: str, mod: str) -> int:
+        lo, hi, events = bisect_left(self._state_keys, key_val), bisect_right(self._state_keys, key_val), self._events
+        for i in range(hi - 1, lo - 1, -1):
+            r = events[i]
+            if r[_SUBJECT_COL] == subj and r[_CODE_COL] == code and r[_MODIFIER_COL] == mod:
+                return i
+        return lo
+
+    def _ensure_unsorted_time_scmt(self) -> dict[str, dict[str, dict[str, tuple[list[Any], list[int]]]]]:
+        if self._unsorted_time_scmt is None:
+            times = self._times
+
+            def _split(idxs: list[int]) -> tuple[list[Any], list[int]]:
+                pairs = sorted((times[i], i) for i in idxs)
+                return [t for t, _ in pairs], [i for _, i in pairs]
+
+            self._unsorted_time_scmt = {
+                s: {c: {m: _split(idxs) for m, idxs in mm.items()} for c, mm in cm.items()}
+                for s, cm in self._unsorted_scmt.items()
+            }
+        return self._unsorted_time_scmt
 
     def unpaired_states_in_range(
         self, state_codes: Iterable[str], min_time: Any, max_time: Any | None = None
@@ -751,30 +830,39 @@ class EventStore:
         """Return (subject, code, modifier) triples with odd occurrence count in [min_time, max_time)."""
         self._ensure_fresh()
         state_set = set(state_codes)
-        if (
-            self._index_valid
-            and self._state_sorted
-            and self._state_key_col == _TIME_COL
-            and _is_orderable_number(min_time)
-            and (max_time is None or _is_orderable_number(max_time))
-        ):
-            return [
-                (subj, code, mod)
-                for subj in sorted(self._subj_code_mod_times)
-                for code in sorted(c for c in self._subj_code_mod_times[subj] if c in state_set)
-                for mod, ts in self._subj_code_mod_times[subj][code].items()
-                if ((len(ts) if max_time is None else bisect_left(ts, max_time)) - bisect_left(ts, min_time)) & 1
-            ]
+        valid_bounds = _is_orderable_number(min_time) and (max_time is None or _is_orderable_number(max_time))
+        if self._index_valid and self._state_key_col == _TIME_COL and valid_bounds and (self._state_sorted or self._unsorted_ready):
+            is_sorted = self._state_sorted
+            source: dict[str, dict[str, dict[str, Any]]] = self._subj_code_mod_times if is_sorted else self._ensure_unsorted_time_scmt()
+            out: list[tuple[str, str, str]] = []
+            for subj in sorted(source):
+                code_map = source[subj]
+                for code in sorted(c for c in code_map if c in state_set):
+                    hits: list[tuple[Any, ...]] = []
+                    for mod, entry in code_map[code].items():
+                        ts = entry if is_sorted else entry[0]
+                        lo, hi = bisect_left(ts, min_time), len(ts) if max_time is None else bisect_left(ts, max_time)
+                        if (hi - lo) & 1:
+                            hits.append((ts[hi - 1], mod) if is_sorted else (lo, hi, entry[1], mod))
+                    if len(hits) > 1:
+                        if is_sorted:
+                            if len({h[0] for h in hits}) < len(hits):
+                                hits.sort(key=lambda h: (h[0], self._last_row_at(h[0], subj, code, h[1])))
+                            else:
+                                hits.sort(key=lambda h: h[0])
+                        else:
+                            hits.sort(key=lambda h: max(h[2][h[0] : h[1]]))
+                    out.extend((subj, code, h[-1]) for h in hits)
+            return out
 
         counts: dict[tuple[str, str, str], int] = {}
-        for row in self._events:
+        last_idx: dict[tuple[str, str, str], int] = {}
+        for i, row in enumerate(self._events):
             t = row[_TIME_COL]
             if _is_orderable_number(t) and t >= min_time and (max_time is None or t < max_time) and row[_CODE_COL] in state_set:
                 key = (row[_SUBJECT_COL], row[_CODE_COL], row[_MODIFIER_COL])
-                counts[key] = counts.get(key, 0) + 1
-        active = [k for k, cnt in counts.items() if cnt & 1]
-        active.sort(key=lambda k: (k[0], k[1]))
-        return active
+                counts[key], last_idx[key] = counts.get(key, 0) + 1, i
+        return sorted((k for k, cnt in counts.items() if cnt & 1), key=lambda k: (k[0], k[1], last_idx[k]))
 
     def active_states_at(
         self,
@@ -840,19 +928,16 @@ class EventStore:
 
         if self._index_valid and _is_orderable_number(time_pos):
             times = self._times
-            if self._time_sorted:
-                if time_pos >= times[-1]:
-                    return n
-                pos = bisect_right(times, time_pos)
-                return -1 if pos == 0 else (pos - 1 if tracking_cursor_above_event else pos)
             if _is_orderable_number(times[-1]) and time_pos >= times[-1]:
                 return n
-            for s, e in self._time_runs:
-                if times[s] <= time_pos < times[e]:
-                    pos = bisect_right(times, time_pos, s, e + 1)
-                    if s < pos <= e:
-                        return pos - 1 if tracking_cursor_above_event else pos
-            return -1
+            if self._time_sorted:
+                pos = bisect_right(times, time_pos)
+                return -1 if pos == 0 else (pos - 1 if tracking_cursor_above_event else pos)
+            pos = bisect_right(self._cursor_xs, time_pos)
+            if pos == 0:
+                return -1
+            idx = self._cursor_vals[pos - 1]
+            return -1 if idx < 0 else (idx if tracking_cursor_above_event else idx + 1)
 
         return _legacy_cursor_row(self._events, time_pos, tracking_cursor_above_event)
 

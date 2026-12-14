@@ -762,3 +762,133 @@ def test_f10_add_frame_indexes_supports_five_field_media_rows():
     assert win.reloaded is True
     assert store.events == [[dec("1.000"), "Alice", "Walk", "", "five fields", 42]]
     store.detach()
+
+
+def test_r23_unpaired_states_in_range_preserves_unmatched_start_order():
+    # Four MEDIA Rest events with modifiers a, a, b, a at 1-4 s -> unmatched starts in order (b, a)
+    events = [
+        [dec("1.000"), "Alice", "Rest", "a", "", cfg.NA],
+        [dec("2.000"), "Alice", "Rest", "a", "", cfg.NA],
+        [dec("3.000"), "Alice", "Rest", "b", "", cfg.NA],
+        [dec("4.000"), "Alice", "Rest", "a", "", cfg.NA],
+    ]
+    ethogram = {"0": {cfg.BEHAVIOR_CODE: "Rest", cfg.TYPE: cfg.STATE_EVENT}}
+    expected = [(r[1], r[2], r[3]) for r in project_functions.fix_unpaired_state_events2(ethogram, events, dec("10.000"))]
+    assert expected == [("Alice", "Rest", "b"), ("Alice", "Rest", "a")]
+
+    store = event_store.EventStore([r[:] for r in events], cfg.MEDIA)
+    assert store.unpaired_states_in_range(["Rest"], dec("0.000"), dec("10.000")) == expected
+    store.detach()
+
+    # Same-timestamp tie between unmatched starts: b at row 2, a reopened at row 3 -> (b, a)
+    tied = [
+        [dec("1.000"), "Alice", "Rest", "a", "", cfg.NA],
+        [dec("2.000"), "Alice", "Rest", "a", "", cfg.NA],
+        [dec("3.000"), "Alice", "Rest", "b", "", cfg.NA],
+        [dec("3.000"), "Alice", "Rest", "a", "", cfg.NA],
+    ]
+    exp_tied = [(r[1], r[2], r[3]) for r in project_functions.fix_unpaired_state_events2(ethogram, tied, dec("10.000"))]
+    t_store = event_store.EventStore([r[:] for r in tied], cfg.MEDIA)
+    assert t_store.unpaired_states_in_range(["Rest"], dec("0.000"), dec("10.000")) == exp_tied == [
+        ("Alice", "Rest", "b"),
+        ("Alice", "Rest", "a"),
+    ]
+    t_store.detach()
+
+    # Unsorted events: a(t=4), a(t=2), b(t=3), a(t=1) -> b opened at idx 2, a reopened at idx 3 -> (b, a)
+    unsorted = [
+        [dec("4.000"), "Alice", "Rest", "a", "", cfg.NA],
+        [dec("2.000"), "Alice", "Rest", "a", "", cfg.NA],
+        [dec("3.000"), "Alice", "Rest", "b", "", cfg.NA],
+        [dec("1.000"), "Alice", "Rest", "a", "", cfg.NA],
+    ]
+    exp_u = [(r[1], r[2], r[3]) for r in project_functions.fix_unpaired_state_events2(ethogram, unsorted, dec("10.000"))]
+    u_store = event_store.EventStore([r[:] for r in unsorted], cfg.MEDIA)
+    assert u_store.unpaired_states_in_range(["Rest"], dec("0.000"), dec("10.000")) == exp_u == [
+        ("Alice", "Rest", "b"),
+        ("Alice", "Rest", "a"),
+    ]
+    u_store.detach()
+
+
+def test_r24_mixed_time_images_insert_many_preserves_image_order_and_state():
+    store = event_store.EventStore([[dec("10.000"), "Alice", "Walk", "", "", 10, "img10.jpg"]], cfg.IMAGES)
+    positions = store.insert_many(
+        [
+            [dec("NaN"), "Alice", "Walk", "", "", 1, "img1.jpg"],
+            [dec("NaN"), "Alice", "Walk", "", "", 2, "img2.jpg"],
+        ],
+        keep_sorted=True,
+    )
+    assert positions == [0, 1]
+    assert [r[5] for r in store.events] == [1, 2, 10]
+    assert store.active_states_at(2, state_codes=["Walk"], subjects={"0": {"name": "Alice"}}) == {"0": []}
+    assert store.active_states_at(1, state_codes=["Walk"], subjects={"0": {"name": "Alice"}}) == {"0": ["Walk"]}
+    store.detach()
+
+
+def test_r25_unregistered_media_nan_single_matches_registered_store():
+    fixture = PROJECT_ROOT / "tests" / "files" / "interchange" / "canonical_media_live.boris"
+    _, _, pj, msg = project_functions.open_project_json(str(fixture))
+    assert msg == ""
+    plain_events = [r[:] for r in pj[cfg.OBSERVATIONS]["media_nan_single"][cfg.EVENTS]]
+    assert event_store.lookup_store(plain_events) is None
+    subjects = pj[cfg.SUBJECTS]
+    state_codes = [v[cfg.BEHAVIOR_CODE] for v in pj[cfg.ETHOGRAM].values() if v[cfg.TYPE] in cfg.STATE_EVENT_TYPES]
+
+    for inc_mod in (False, True):
+        unreg = util.get_current_states_modifiers_by_subject(state_codes, plain_events, subjects, dec("1.000"), include_modifiers=inc_mod)
+        reg_store = event_store.EventStore([r[:] for r in plain_events], cfg.MEDIA)
+        reg = reg_store.active_states_at(dec("1.000"), state_codes=state_codes, subjects=subjects, include_modifiers=inc_mod)
+        assert unreg == reg == {idx: [] for idx in subjects}
+        reg_store.detach()
+
+
+def test_r27_50k_reversed_pairs_cursor_range_and_trailing_nan_state_under_half_ms():
+    subjects = {"0": {"name": "Alice"}}
+
+    # Exact parity of cursor envelope on random unsorted timestamps with overlapping intervals
+    rng = random.Random(20261214)
+    for _ in range(10):
+        rand_ts = [dec(rng.randint(0, 15)) for _ in range(40)]
+        rand_ev = [[t, "Alice", "Rest", "", ""] for t in rand_ts]
+        r_store = event_store.EventStore(rand_ev, cfg.LIVE)
+        for q in (dec(-1), dec(0), dec("3.5"), dec(7), dec("12.5"), dec(20)):
+            for above in (True, False):
+                assert r_store.cursor_row(q, tracking_cursor_above_event=above) == _legacy_cursor_row_ref(rand_ev, cfg.LIVE, q, above)
+        r_store.detach()
+
+    # (a) 50,000 reversed pairs [1, 0, 3, 2, ...]: cursor_row and unpaired_states_in_range < 0.5 ms p95
+    pair_events = [[dec(i ^ 1), "Alice", "Rest", "m1", ""] for i in range(50_000)]
+    pair_store = event_store.EventStore(pair_events, cfg.LIVE)
+    pair_store.cursor_row(dec("49997.5"))
+    pair_store.unpaired_states_in_range(["Rest"], dec(0), dec(49_999))
+    cursor_ms, range_ms = [], []
+    for _ in range(20):
+        t0 = time.perf_counter()
+        cur = pair_store.cursor_row(dec("49997.5"))
+        cursor_ms.append((time.perf_counter() - t0) * 1000.0)
+        assert cur == 49_997
+
+        t0 = time.perf_counter()
+        unpaired = pair_store.unpaired_states_in_range(["Rest"], dec(0), dec(49_999))
+        range_ms.append((time.perf_counter() - t0) * 1000.0)
+        assert unpaired == [("Alice", "Rest", "m1")]
+    assert _p95(cursor_ms) < 0.5, f"50k reversed-pairs cursor_row p95={_p95(cursor_ms):.3f}ms"
+    assert _p95(range_ms) < 0.5, f"50k reversed-pairs unpaired_states_in_range p95={_p95(range_ms):.3f}ms"
+    pair_store.detach()
+
+    # (b) 49,999 finite MEDIA rows + 1 trailing NaN: active_states_at(include_modifiers=True) < 0.5 ms p95
+    nan_tail = [[dec(i), "Alice", "Rest", "m1", "", cfg.NA] for i in range(49_999)] + [
+        [dec("NaN"), "Alice", "Rest", "m1", "", cfg.NA]
+    ]
+    nan_store = event_store.EventStore(nan_tail, cfg.MEDIA)
+    nan_store.active_states_at(dec("49997.5"), state_codes=["Rest"], subjects=subjects, include_modifiers=True)
+    mod_ms = []
+    for _ in range(20):
+        t0 = time.perf_counter()
+        res = nan_store.active_states_at(dec("49997.5"), state_codes=["Rest"], subjects=subjects, include_modifiers=True)
+        mod_ms.append((time.perf_counter() - t0) * 1000.0)
+        assert res == {"0": []}
+    assert _p95(mod_ms) < 0.5, f"50k finite+NaN active_states_at(mod) p95={_p95(mod_ms):.3f}ms"
+    nan_store.detach()

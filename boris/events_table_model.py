@@ -36,18 +36,15 @@ class EventsTableModel(QAbstractTableModel):
         self._before_listener: Callable[[str, tuple[int, ...]], None] | None = None
         self._after_listener: event_store_mod.EventListener | None = None
         self._header: list[str] = []
-        self._col_count: int = 0
-        self._time_format: str = cfg.HHMMSS
-        self._observation_type: str = cfg.LIVE
+        self._col_count, self._time_format, self._observation_type = 0, cfg.HHMMSS, cfg.LIVE
         self._state_codes: frozenset[str] = frozenset()
         self._col_map: tuple[int | None, ...] = ()
-        self._type_col: int = -1
-        self._frame_idx: int = -1
-        self._is_media: bool = False
-        self._synced_revision: int = -1
-        self._pending_op: str = ""
-        self._fallback_rev: int = -1
-        self._fallback_states: list[str] = []
+        self._type_col = self._frame_idx = self._synced_revision = self._fallback_rev = -1
+        self._is_media, self._pending_op, self._fallback_states = False, "", []
+        self._proxy_ref: weakref.ReferenceType[EventsFilterProxyModel] | None = None
+
+    def _proxy(self) -> EventsFilterProxyModel | None:
+        return None if self._proxy_ref is None else self._proxy_ref()
 
     def _configure_schema(self, header: Sequence[str], observation_type: str) -> None:
         self._header = list(header)
@@ -142,12 +139,8 @@ class EventsTableModel(QAbstractTableModel):
             return
         self.beginResetModel()
         self._unsubscribe()
-        self._store = None
-        self._events = []
-        self._synced_revision = -1
-        self._pending_op = ""
-        self._fallback_rev = -1
-        self._fallback_states = []
+        self._store, self._events, self._pending_op, self._fallback_states = None, [], "", []
+        self._synced_revision = self._fallback_rev = -1
         self.endResetModel()
 
     @property
@@ -236,7 +229,15 @@ class EventsTableModel(QAbstractTableModel):
         lo, hi = max(0, first_row), min(n - 1, last_row)
         if lo > hi:
             return False
-        self.dataChanged.emit(self.index(lo, self._type_col), self.index(hi, self._type_col), _DISPLAY_ROLES)
+        proxy = self._proxy()
+        suppress = proxy is not None and proxy.is_filtered and not proxy.depends_on_state_type and proxy.dynamicSortFilter()
+        if suppress:
+            proxy.setDynamicSortFilter(False)
+        try:
+            self.dataChanged.emit(self.index(lo, self._type_col), self.index(hi, self._type_col), _DISPLAY_ROLES)
+        finally:
+            if suppress:
+                proxy.setDynamicSortFilter(True)
         return True
 
     def _state_key(self, row: Sequence[Any]) -> tuple[str, str, str] | None:
@@ -296,13 +297,18 @@ class EventsTableModel(QAbstractTableModel):
             pairs = ((orig_idx - pos, self._state_key(row)) for pos, (orig_idx, row) in enumerate(zip(change.indices, change.old_rows)))
             self._emit_state_keys_from(pairs)
         elif kind == "replace":
-            idx = change.indices[0]
-            if self._header:
-                self.dataChanged.emit(self.index(idx, 0), self.index(idx, len(self._header) - 1), _DISPLAY_ROLES)
-            old_key = self._state_key(change.old_rows[0]) if change.old_rows else None
-            new_key = self._state_key(change.new_rows[0]) if change.new_rows else None
-            if old_key != new_key:
-                self._emit_state_keys_from(((idx + 1, old_key), (idx + 1, new_key)))
+            last_col = len(self._header) - 1
+            state_pairs: list[tuple[int, tuple[str, str, str] | None]] = []
+            for i, idx in enumerate(change.indices):
+                if last_col >= 0:
+                    self.dataChanged.emit(self.index(idx, 0), self.index(idx, last_col), _DISPLAY_ROLES)
+                old_key = self._state_key(change.old_rows[i]) if i < len(change.old_rows) else None
+                new_key = self._state_key(change.new_rows[i]) if i < len(change.new_rows) else None
+                if old_key != new_key:
+                    state_pairs.append((idx + 1, old_key))
+                    state_pairs.append((idx + 1, new_key))
+            if state_pairs:
+                self._emit_state_keys_from(state_pairs)
         elif kind == "move":
             old_idx, new_idx = change.indices[0], change.indices[1]
             old_key = self._state_key(change.old_rows[0]) if change.old_rows else None
@@ -320,18 +326,27 @@ class EventsFilterProxyModel(QSortFilterProxyModel):
         super().__init__(parent)
         self.setDynamicSortFilter(False)
         self.setFilterKeyColumn(-1)
-        self._subjects: frozenset[str] = frozenset()
-        self._behaviors: frozenset[str] = frozenset()
-        self._state_types: frozenset[str] = frozenset()
-        self._modifier_text: str = ""
-        self._comment_text: str = ""
+        self._subjects = self._behaviors = self._state_types = frozenset()
+        self._modifier_text = self._comment_text = ""
         self._time_range: tuple[Any, Any] | None = None
         self._predicate: Callable[[list[Any], str], bool] | None = None
-        self._active: bool = False
+        self._active = False
 
     @property
     def is_filtered(self) -> bool:
         return self._active
+
+    @property
+    def depends_on_state_type(self) -> bool:
+        return bool(self._state_types or self._predicate is not None)
+
+    def setSourceModel(self, source_model: Any) -> None:
+        prev = self.sourceModel()
+        if isinstance(prev, EventsTableModel) and prev._proxy() is self:
+            prev._proxy_ref = None
+        super().setSourceModel(source_model)
+        if isinstance(source_model, EventsTableModel):
+            source_model._proxy_ref = weakref.ref(self)
 
     def set_filters(
         self,
@@ -354,18 +369,9 @@ class EventsFilterProxyModel(QSortFilterProxyModel):
             time_range,
             predicate,
         )
-        cur_spec = (
-            self._subjects,
-            self._behaviors,
-            self._state_types,
-            self._modifier_text,
-            self._comment_text,
-            self._time_range,
-            self._predicate,
-        )
+        cur_spec = (self._subjects, self._behaviors, self._state_types, self._modifier_text, self._comment_text, self._time_range, self._predicate)
         if new_spec[:-1] == cur_spec[:-1] and predicate is self._predicate:
             return False
-
         self.beginFilterChange()
         (
             self._subjects,

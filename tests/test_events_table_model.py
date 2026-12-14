@@ -792,3 +792,134 @@ def test_f8_move_selection_images_delete_scroll_and_filtered_fix(qapp):
         assert scrolled_rows == [1]
     finally:
         _teardown_window(qapp, win_f)
+
+
+def test_r28_50k_filtered_state_edit_under_5ms_p95_and_updates_parity(qapp):
+    events = [[dec(i) / dec(10), "Alice", "Rest", "", ""] for i in range(50_000)]
+    store = event_store.EventStore(events, cfg.LIVE)
+    view = QTableView()
+    view.resize(800, 400)
+    proxy = events_table_model.EventsFilterProxyModel(view)
+    model = events_table_model.EventsTableModel(proxy)
+    proxy.setSourceModel(model)
+    view.setModel(proxy)
+    header = [f.capitalize() for f in cfg.TW_EVENTS_FIELDS[cfg.LIVE]]
+    model.bind(store, header=header, time_format=cfg.S, observation_type=cfg.LIVE, state_codes=("Rest",))
+    proxy.set_filters(subjects=("Alice",))
+    view.show()
+    view.verticalScrollBar().setValue(25_000)
+    qapp.processEvents()
+    type_col = cfg.TW_EVENTS_FIELDS[cfg.LIVE].index("type")
+    try:
+        assert proxy.rowCount() == 50_000
+        assert proxy.data(proxy.index(25_001, type_col)) == cfg.STOP
+        mut_ms: list[float] = []
+        for i in range(22):
+            subj = "Bob" if i % 2 == 0 else "Alice"
+            t0 = time.perf_counter()
+            store.replace(25_000, [dec(25_000) / dec(10), subj, "Rest", "", ""], keep_sorted=True)
+            t1 = time.perf_counter()
+            assert proxy.rowCount() == (49_999 if subj == "Bob" else 50_000)
+            # Verify downstream parity actually updated in the proxy view
+            if subj == "Bob":
+                assert proxy.data(proxy.index(25_000, type_col)) == cfg.START
+            else:
+                assert proxy.data(proxy.index(25_001, type_col)) == cfg.STOP
+            if i >= 2:
+                mut_ms.append((t1 - t0) * 1000.0)
+        assert _percentile(mut_ms, 95.0) < 5.0, f"50k filtered Rest edit p95={_percentile(mut_ms, 95.0):.2f}ms"
+    finally:
+        model.detach()
+        store.detach()
+        view.setModel(None)
+        proxy.deleteLater()
+        view.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        qapp.processEvents()
+
+    # Verify QAbstractItemModelTester(Fatal) with subject-filtered state edits
+    small_store = event_store.EventStore([[dec(i), "Alice", "Rest", "", ""] for i in range(10)], cfg.LIVE)
+    s_proxy = events_table_model.EventsFilterProxyModel()
+    s_model = events_table_model.EventsTableModel(s_proxy)
+    s_proxy.setSourceModel(s_model)
+    m_tester = QAbstractItemModelTester(s_model, QAbstractItemModelTester.FailureReportingMode.Fatal)
+    p_tester = QAbstractItemModelTester(s_proxy, QAbstractItemModelTester.FailureReportingMode.Fatal)
+    try:
+        s_model.bind(small_store, header=header, time_format=cfg.S, observation_type=cfg.LIVE, state_codes=("Rest",))
+        s_proxy.set_filters(subjects=("Alice",))
+        small_store.replace(4, [dec(4), "Bob", "Rest", "", ""], keep_sorted=True)
+        small_store.replace(4, [dec(4), "Alice", "Rest", "", ""], keep_sorted=True)
+        assert s_proxy.rowCount() == 10
+    finally:
+        del p_tester
+        del m_tester
+        s_model.detach()
+        small_store.detach()
+        s_proxy.deleteLater()
+        qapp.processEvents()
+
+
+def test_r29_insert_preserves_scroll_unsorted_keeps_selection_and_move_keeps_multiselection(qapp):
+    # (1) 50k LIVE window with clock at 10 s scrolled to row 24,974: insert at 25,000.125 s preserves scrollbar
+    big_events = [[dec(i), "Alice", "Call", "", ""] for i in range(50_000)]
+    win = _build_window(qapp, big_events)
+    try:
+        win.show()
+        win.tv_events.resize(800, 400)
+        win.tv_events.verticalScrollBar().setValue(24_974)
+        qapp.processEvents()
+        before_scroll = win.tv_events.verticalScrollBar().value()
+        win.getLaps = lambda _n=0: dec("10.000")
+        ev_ins = {cfg.TYPE: cfg.POINT_EVENT, cfg.BEHAVIOR_CODE: "Call", cfg.SUBJECT: "Alice", cfg.MODIFIERS: {}, cfg.EXCLUDED: "", cfg.COMMENT: "mid"}
+        assert write_event.write_event(win, ev_ins, dec("25000.125")) == 0
+        qapp.processEvents()
+        assert abs(win.tv_events.verticalScrollBar().value() - before_scroll) < 50
+    finally:
+        _teardown_window(qapp, win)
+
+    # (2) 50k LIVE with inverted tail [..., 49999, 49998] and untouched row 44 selected: insert keeps row 44 selected
+    inv_events = [[dec(i), "Alice", "Call", "", ""] for i in range(50_000)]
+    inv_events[-2][0], inv_events[-1][0] = dec(49_999), dec(49_998)
+    win_inv = _build_window(qapp, inv_events)
+    try:
+        win_inv.tv_events.selectRow(44)
+        assert win_inv.selected_event_indices() == [44]
+        ev_ins = {cfg.TYPE: cfg.POINT_EVENT, cfg.BEHAVIOR_CODE: "Call", cfg.SUBJECT: "Alice", cfg.MODIFIERS: {}, cfg.EXCLUDED: "", cfg.COMMENT: "ins"}
+        assert write_event.write_event(win_inv, ev_ins, dec("25000.5")) == 0
+        assert win_inv.selected_event_indices() == [44]
+    finally:
+        _teardown_window(qapp, win_inv)
+
+    # (3) Moving selected row 1 past row 2 with rows [0, 1] selected leaves [0, 2] selected
+    win_m = _build_window(
+        qapp,
+        [
+            [dec("1.000"), "Alice", "Call", "", "a"],
+            [dec("3.000"), "Alice", "Call", "", "b"],
+            [dec("5.000"), "Alice", "Call", "", "c"],
+        ],
+    )
+    try:
+        from PySide6.QtCore import QItemSelection, QItemSelectionModel
+
+        sel = win_m.tv_events.selectionModel()
+        model = win_m.tv_events.model()
+        qsel = QItemSelection()
+        qsel.select(model.index(0, 0), model.index(1, model.columnCount() - 1))
+        sel.select(qsel, QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows)
+        assert win_m.selected_event_indices() == [0, 1]
+
+        ev_move = {
+            cfg.TYPE: cfg.POINT_EVENT,
+            cfg.BEHAVIOR_CODE: "Call",
+            cfg.SUBJECT: "Alice",
+            cfg.MODIFIERS: {},
+            cfg.EXCLUDED: "",
+            cfg.COMMENT: "moved",
+            "row": 1,
+        }
+        assert write_event.write_event(win_m, ev_move, dec("6.000")) == 0
+        assert ev_move["row"] == 2
+        assert win_m.selected_event_indices() == [0, 2]
+    finally:
+        _teardown_window(qapp, win_m)

@@ -452,11 +452,11 @@ def write_event(self, event: dict, mem_time: dec) -> int:
             new_row.append(frame_idx)
         elif obs_type == cfg.IMAGES:
             new_row.extend((image_idx, image_path))
-        old_row_idx = event["row"] if editing_event else -1
-        was_selected = False
+        old_row_idx, was_pos_sorted = (event["row"] if editing_event else -1), store._pos_sorted
+        selected_src: list[int] = []
         if editing_event and (tv := getattr(self, "tv_events", None)) is not None and (sel := tv.selectionModel()) is not None:
-            old_tv = self.map_event_idx_to_tv_row(old_row_idx) if hasattr(self, "map_event_idx_to_tv_row") else old_row_idx
-            was_selected = old_tv >= 0 and sel.isRowSelected(old_tv)
+            selected_src = self.selected_event_indices() if hasattr(self, "selected_event_indices") else sorted({i.row() for i in sel.selectedIndexes()})
+        other_refs = [] if was_pos_sorted else [store.events[s] for s in selected_src if s != old_row_idx and 0 <= s < len(store.events)]
         if obs_type in (cfg.MEDIA, cfg.LIVE, cfg.IMAGES):
             if editing_event:
                 event["row"] = store.replace(old_row_idx, new_row, keep_sorted=True)
@@ -469,12 +469,35 @@ def write_event(self, event: dict, mem_time: dec) -> int:
     event_undo.mark_undoable_change(self)
 
     if editing_event:
-        if was_selected and event["row"] != old_row_idx and (tv := getattr(self, "tv_events", None)) is not None:
-            new_tv = self.map_event_idx_to_tv_row(event["row"]) if hasattr(self, "map_event_idx_to_tv_row") else event["row"]
-            if new_tv >= 0:
-                tv.selectRow(new_tv)
+        new_idx = event["row"]
+        if selected_src and (new_idx != old_row_idx or not was_pos_sorted) and (tv := getattr(self, "tv_events", None)) is not None and (sel := tv.selectionModel()) is not None and (model := tv.model()) is not None:
+            from PySide6.QtCore import QItemSelection, QItemSelectionModel
+
+            if was_pos_sorted:
+                remapped = [
+                    new_idx if s == old_row_idx else (s - 1 if old_row_idx < s <= new_idx else (s + 1 if new_idx <= s < old_row_idx else s))
+                    for s in selected_src
+                ]
+            else:
+                other_ids = {id(r) for r in other_refs}
+                remapped = [i for i, r in enumerate(store.events) if id(r) in other_ids] + ([new_idx] if old_row_idx in selected_src else [])
+            selection, last_col = QItemSelection(), max(0, model.columnCount() - 1)
+            for src_idx in sorted(set(remapped)):
+                tv_row = self.map_event_idx_to_tv_row(src_idx) if hasattr(self, "map_event_idx_to_tv_row") else src_idx
+                if tv_row >= 0:
+                    selection.select(model.index(tv_row, 0), model.index(tv_row, last_col))
+            if not selection.isEmpty():
+                sel.select(selection, QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows)
     else:
-        self.get_events_current_row()
+        ct = self.getLaps() if getattr(self, "tv_events", None) is not None else None
+        if ct is None or (
+            isinstance(ct, dec)
+            and not ct.is_nan()
+            and isinstance(mem_time, dec)
+            and not mem_time.is_nan()
+            and abs(mem_time - (ct + dec(self.pj[cfg.OBSERVATIONS][self.observationId].get(cfg.TIME_OFFSET, 0)))) <= dec("1.0")
+        ):
+            self.get_events_current_row()
 
     # index of current subject selected by observer
     subject_idx = self.subject_name_index[self.currentSubject] if self.currentSubject else ""

@@ -645,64 +645,17 @@ def get_current_states_modifiers_by_subject(
 
     store = event_store_mod.lookup_store(events)
     if store is not None:
-        return store.active_states_at(
-            time_,
-            state_codes=state_behaviors_codes,
-            subjects=subjects,
-            include_modifiers=include_modifiers,
-        )
+        return store.active_states_at(time_, state_codes=state_behaviors_codes, subjects=subjects, include_modifiers=include_modifiers)
 
-    # check if time contains NA
-    if any(
-        len(x) > cfg.PJ_OBS_FIELDS[cfg.IMAGES][cfg.IMAGE_INDEX]
-        and (
-            (isinstance(x[cfg.EVENT_TIME_FIELD_IDX], float) and math.isnan(x[cfg.EVENT_TIME_FIELD_IDX]))
-            or (isinstance(x[cfg.EVENT_TIME_FIELD_IDX], dec) and x[cfg.EVENT_TIME_FIELD_IDX].is_nan())
-        )
+    img_col = cfg.PJ_OBS_FIELDS[cfg.IMAGES][cfg.IMAGE_INDEX]
+    is_images = any(
+        len(x) > img_col
+        and event_store_mod._is_nan(x[cfg.EVENT_TIME_FIELD_IDX])
+        and isinstance(x[img_col], int)
+        and not isinstance(x[img_col], bool)
         for x in events
-    ):
-        check_index = cfg.PJ_OBS_FIELDS[cfg.IMAGES][cfg.IMAGE_INDEX]
-    else:
-        check_index = cfg.EVENT_TIME_FIELD_IDX
-
-    if include_modifiers:
-        for idx in subjects:
-            current_states[subjects[idx]["name"]] = {}
-        for x in events:
-            if x[check_index] > time_:
-                break
-            if x[cfg.EVENT_BEHAVIOR_FIELD_IDX] in state_behaviors_codes:
-                if (x[cfg.EVENT_BEHAVIOR_FIELD_IDX], x[cfg.EVENT_MODIFIER_FIELD_IDX]) not in current_states[x[cfg.EVENT_SUBJECT_FIELD_IDX]]:
-                    current_states[x[cfg.EVENT_SUBJECT_FIELD_IDX]][(x[cfg.EVENT_BEHAVIOR_FIELD_IDX], x[cfg.EVENT_MODIFIER_FIELD_IDX])] = (
-                        False
-                    )
-
-                current_states[x[cfg.EVENT_SUBJECT_FIELD_IDX]][
-                    (x[cfg.EVENT_BEHAVIOR_FIELD_IDX], x[cfg.EVENT_MODIFIER_FIELD_IDX])
-                ] = not current_states[x[cfg.EVENT_SUBJECT_FIELD_IDX]][(x[cfg.EVENT_BEHAVIOR_FIELD_IDX], x[cfg.EVENT_MODIFIER_FIELD_IDX])]
-
-        r: dict = {}
-        for idx in subjects:
-            r[idx] = [f"{bm[0]} ({bm[1]})" for bm in current_states[subjects[idx]["name"]] if current_states[subjects[idx]["name"]][bm]]
-
-    else:
-        for idx in subjects:
-            current_states[subjects[idx]["name"]] = {}
-            for b in state_behaviors_codes:
-                current_states[subjects[idx]["name"]][b] = False
-        for x in events:
-            if x[check_index] > time_:
-                break
-            if x[cfg.EVENT_BEHAVIOR_FIELD_IDX] in state_behaviors_codes:
-                current_states[x[cfg.EVENT_SUBJECT_FIELD_IDX]][x[cfg.EVENT_BEHAVIOR_FIELD_IDX]] = not current_states[
-                    x[cfg.EVENT_SUBJECT_FIELD_IDX]
-                ][x[cfg.EVENT_BEHAVIOR_FIELD_IDX]]
-
-        r: dict = {}
-        for idx in subjects:
-            r[idx] = [b for b in state_behaviors_codes if current_states[subjects[idx]["name"]][b]]
-
-    return r
+    )
+    return event_store_mod._legacy_active_states(state_behaviors_codes, events, subjects, time_, include_modifiers, is_images)
 
 
 def get_current_states_modifiers_by_subject_2(state_behaviors_codes: list, events: list, subjects: dict, time: dec) -> dict:

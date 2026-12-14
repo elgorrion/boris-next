@@ -257,9 +257,13 @@ def _refresh_active_states(self) -> None:
     obs = self.pj.get(cfg.OBSERVATIONS, {}).get(self.observationId)
     if obs is None:
         return
+    obs_type = obs.get(cfg.TYPE)
     time_pos = self.getLaps()
-    if obs.get(cfg.TYPE) == cfg.IMAGES and hasattr(self, "image_idx") and isinstance(time_pos, dec) and time_pos.is_nan():
-        time_pos = dec(self.image_idx)
+    if obs_type in (cfg.IMAGES, cfg.VIEWER_IMAGES) and hasattr(self, "image_idx"):
+        if (isinstance(time_pos, dec) and time_pos.is_nan()) or event_store.for_window(self).has_nan_time:
+            time_pos = dec(self.image_idx + 1)
+    elif obs_type in (cfg.MEDIA, cfg.VIEWER_MEDIA) and isinstance(time_pos, dec) and not time_pos.is_nan():
+        time_pos = time_pos + dec(obs.get(cfg.TIME_OFFSET, 0))
     self.currentStates = util.get_current_states_modifiers_by_subject(
         getattr(self, "state_behaviors_codes", []),
         obs[cfg.EVENTS],
@@ -900,13 +904,10 @@ def edit_time_selected_events(self):
         inserted = sorted((idx, store.events[idx][:]) for idx in store.insert_many(updated_rows, keep_sorted=True))
         event_undo.push_delta(self, "'Edit time'", removed=removed, inserted=inserted)
     else:
-        before = [r[:] for r in store.events] if event_undo.has_undo_stack(self) else None
-        for pj_event_idx, updated in zip(selected_indices, updated_rows):
-            store.replace(pj_event_idx, updated)
-        store.sort()
-        if before is not None:
-            diff = [(i, before[i], store.events[i][:]) for i in range(len(before)) if before[i] != store.events[i]]
-            event_undo.push_delta(self, "'Edit time'", removed=[(i, o) for i, o, _ in diff], inserted=[(i, n) for i, _, n in diff])
+        with event_undo.capture_deltas(self, store, "'Edit time'"):
+            for pj_event_idx, updated in zip(selected_indices, updated_rows):
+                store.replace(pj_event_idx, updated)
+            store.sort()
     if updated_rows:
         event_undo.mark_undoable_change(self)
     self.load_tw_events(self.observationId)
@@ -989,12 +990,12 @@ def paste_clipboard_to_events(self):
 
         rows_to_add.append(event)
 
-    if rows_to_add:
-        with event_undo.capture_deltas(self, store, "'Paste events'"):
-            store.insert_many(rows_to_add, keep_sorted=True)
-            self.project_changed()
-    else:
-        store.sort()
+    if not rows_to_add:
+        return
+
+    with event_undo.capture_deltas(self, store, "'Paste events'"):
+        store.insert_many(rows_to_add, keep_sorted=True)
+        self.project_changed()
     self.load_tw_events(self.observationId)
 
     self.update_realtime_plot(force_plot=True)

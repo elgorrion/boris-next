@@ -675,3 +675,183 @@ def test_f9_undo_and_redo_refresh_active_state_display(qapp):
         assert "Rest ()" in win.lbCurrentStates.text()
     finally:
         _teardown_window(qapp, win)
+
+
+def test_r21_duplicate_only_paste_preserves_order_undo_and_clean_state(qapp):
+    # (1) LIVE [3, 1], edit comment at source 0, paste exact duplicate of row at 1 s -> Undo restores [3, 1] + clean
+    win = _build_window(qapp, [[dec("3.000"), "Alice", "Call", "", "orig0"], [dec("1.000"), "Alice", "Call", "", "orig1"]])
+    try:
+        win.tv_events.selectRow(0)
+        with patch.object(event_operations.QInputDialog, "getText", return_value=("edited0", True)):
+            event_operations.add_comment(win)
+        assert win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS][0][4] == "edited0"
+        assert win.undo_stack.count() == 1
+
+        qapp.clipboard().setText("1.000\tAlice\tCall\t\torig1")
+        event_operations.paste_clipboard_to_events(win)
+        assert [r[0] for r in win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]] == [dec("3.000"), dec("1.000")]
+        assert win.undo_stack.count() == 1
+
+        event_operations.undo_event_operation(win)
+        assert win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS] == [
+            [dec("3.000"), "Alice", "Call", "", "orig0"],
+            [dec("1.000"), "Alice", "Call", "", "orig1"],
+        ]
+        assert win.projectChanged is False
+    finally:
+        _teardown_window(qapp, win)
+
+    # (2) Clean LIVE [3, 1] duplicate-only paste leaves order [3, 1], 0 undo commands, projectChanged == False
+    win_clean = _build_window(qapp, [[dec("3.000"), "Alice", "Call", "", "a"], [dec("1.000"), "Alice", "Call", "", "b"]])
+    try:
+        qapp.clipboard().setText("1.000\tAlice\tCall\t\tb")
+        event_operations.paste_clipboard_to_events(win_clean)
+        assert [r[0] for r in win_clean.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]] == [dec("3.000"), dec("1.000")]
+        assert win_clean.undo_stack.count() == 0
+        assert win_clean.projectChanged is False
+    finally:
+        _teardown_window(qapp, win_clean)
+
+
+def test_r22_unsorted_50k_insert_minimal_delta_memory_and_exact_undo(qapp):
+    # (1) 50,000 LIVE point events with inverted tail [..., 49999, 49998] + 1 insert + 999 edits: < 2 MB & exact Undo
+    events = [[dec(i), "Alice", "Call", "", ""] for i in range(50_000)]
+    events[-2][0], events[-1][0] = dec(49_999), dec(49_998)
+    win = _build_window(qapp, events)
+    try:
+        store = win.get_event_store(OBS_ID)
+        gc.collect()
+        tracemalloc.start()
+        try:
+            with event_undo.capture_deltas(win, store, "insert into nearly sorted"):
+                store.insert([dec("25000.5"), "Alice", "Call", "", "mid"], keep_sorted=True)
+            for i in range(999):
+                with event_undo.capture_deltas(win, store, "edit"):
+                    store.replace(i, [dec(i), "Alice", "Call", "", f"c{i}"])
+            cur_with_stack, _ = tracemalloc.get_traced_memory()
+
+            assert [r[0] for r in store.events[-2:]] == [dec(49_998), dec(49_999)]
+            cmd0 = win.undo_stack.command(0)
+            assert cmd0.childCount() == 2
+            assert len(cmd0.child(0)._removed) == 2 and len(cmd0.child(0)._inserted) == 2
+            assert len(cmd0.child(1)._removed) == 0 and len(cmd0.child(1)._inserted) == 1
+
+            for _ in range(1000):
+                win.undo_stack.undo()
+            assert len(store.events) == 50_000
+            assert [r[0] for r in store.events[-2:]] == [dec(49_999), dec(49_998)]
+            assert win.undo_stack.isClean() is True
+
+            # Measure exact retained bytes held by all 1,000 undo commands
+            win.undo_stack.clear()
+            gc.collect()
+            cur_after_clear, _ = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        undo_retained = cur_with_stack - cur_after_clear
+        assert undo_retained < 2 * 1024 * 1024, f"unsorted 50k undo stack retained={undo_retained:,} B"
+    finally:
+        _teardown_window(qapp, win)
+
+    # (2) 50,000 completely reversed LIVE rows + insert uses zero-copy EventReorderCommand (< 2 MB) & exact Undo/Redo
+    rev_events = [[dec(49_999 - i), "Alice", "Call", "", ""] for i in range(50_000)]
+    win_rev = _build_window(qapp, rev_events)
+    try:
+        store = win_rev.get_event_store(OBS_ID)
+        gc.collect()
+        tracemalloc.start()
+        try:
+            with event_undo.capture_deltas(win_rev, store, "insert into reversed"):
+                store.insert([dec("25000.5"), "Alice", "Call", "", "mid"], keep_sorted=True)
+            cur_with, _ = tracemalloc.get_traced_memory()
+            assert store.events[0][0] == dec(0) and store.events[-1][0] == dec(49_999)
+            win_rev.undo_stack.undo()
+            assert len(store.events) == 50_000
+            assert store.events[0][0] == dec(49_999) and store.events[-1][0] == dec(0)
+            win_rev.undo_stack.redo()
+            assert len(store.events) == 50_001
+            assert store.events[0][0] == dec(0) and store.events[-1][0] == dec(49_999)
+
+            win_rev.undo_stack.clear()
+            gc.collect()
+            cur_after, _ = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        rev_retained = cur_with - cur_after
+        assert rev_retained < 2 * 1024 * 1024, f"reversed 50k reorder undo retained={rev_retained:,} B"
+    finally:
+        _teardown_window(qapp, win_rev)
+
+
+def test_r24_mixed_time_images_paste_undo_redo_order(qapp):
+    win = _build_window(qapp, [])
+    try:
+        win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.TYPE] = cfg.IMAGES
+        win.playerType = cfg.IMAGES
+        store = event_store.EventStore([[dec("10.000"), "Alice", "Rest", "", "", 10, "img10.jpg"]], cfg.IMAGES)
+        win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS] = store.events
+        win.load_tw_events(OBS_ID)
+        event_undo.reset_undo_stack(win)
+
+        qapp.clipboard().setText("NaN\tAlice\tRest\t\t\t1\timg1.jpg\nNaN\tAlice\tRest\t\t\t2\timg2.jpg")
+        event_operations.paste_clipboard_to_events(win)
+        assert [r[5] for r in store.events] == [1, 2, 10]
+        assert store.active_states_at(2, state_codes=["Rest"], subjects=win.pj[cfg.SUBJECTS]) == {"0": [], "1": []}
+
+        event_operations.undo_event_operation(win)
+        assert [r[5] for r in store.events] == [10]
+        event_operations.redo_event_operation(win)
+        assert [r[5] for r in store.events] == [1, 2, 10]
+        assert store.active_states_at(2, state_codes=["Rest"], subjects=win.pj[cfg.SUBJECTS]) == {"0": [], "1": []}
+        store.detach()
+    finally:
+        _teardown_window(qapp, win)
+
+
+def test_r210_undo_redo_refresh_media_offset_and_untimed_images(qapp):
+    # (1) MEDIA with +5 s TIME_OFFSET, clock at 10 s, Rest at 12 s -> Undo refreshes at 15 s and shows Rest ()
+    win = _build_window(qapp, [[dec("12.000"), "Alice", "Rest", "", "", cfg.NA]])
+    try:
+        obs = win.pj[cfg.OBSERVATIONS][OBS_ID]
+        obs[cfg.TYPE] = cfg.MEDIA
+        obs[cfg.TIME_OFFSET] = dec("5.000")
+        win.playerType = cfg.MEDIA
+        win.getLaps = lambda _n=0: dec("10.000")
+        store = event_store.EventStore(obs[cfg.EVENTS], cfg.MEDIA)
+        win.load_tw_events(OBS_ID)
+        event_undo.reset_undo_stack(win)
+
+        with event_undo.capture_deltas(win, store, "insert extra"):
+            store.insert([dec("14.000"), "Alice", "Call", "", "", cfg.NA], keep_sorted=True)
+        event_operations.undo_event_operation(win)
+        assert win.currentStates["0"] == ["Rest ()"]
+        assert "Rest ()" in win.lbCurrentStates.text()
+        store.detach()
+    finally:
+        _teardown_window(qapp, win)
+
+    # (2) Untimed first IMAGES observation (image_idx=0, getLaps=NaN) with Rest at stored image 1 -> Redo shows Rest ()
+    win_img = _build_window(qapp, [])
+    try:
+        obs = win_img.pj[cfg.OBSERVATIONS][OBS_ID]
+        obs[cfg.TYPE] = cfg.IMAGES
+        win_img.playerType = cfg.IMAGES
+        win_img.image_idx = 0
+        win_img.getLaps = lambda _n=0: dec("NaN")
+        store = event_store.EventStore([], cfg.IMAGES)
+        obs[cfg.EVENTS] = store.events
+        win_img.load_tw_events(OBS_ID)
+        event_undo.reset_undo_stack(win_img)
+
+        with event_undo.capture_deltas(win_img, store, "insert image rest"):
+            store.insert([dec("NaN"), "Alice", "Rest", "", "", 1, "img1.jpg"], keep_sorted=True)
+        event_operations.undo_event_operation(win_img)
+        assert win_img.currentStates["0"] == []
+        event_operations.redo_event_operation(win_img)
+        assert win_img.currentStates["0"] == ["Rest ()"]
+        assert "Rest ()" in win_img.lbCurrentStates.text()
+        store.detach()
+    finally:
+        _teardown_window(qapp, win_img)

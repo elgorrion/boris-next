@@ -877,3 +877,66 @@ def test_snippet_replay_consecutive_state_bouts_respects_start_stop_edges(qapp, 
         assert observation_operations.close_observation(win, check_unpaired=False) is True
     finally:
         _teardown(qapp, win)
+
+
+def test_r2_blind_mode_review_workspace_masks_image_info_and_keeps_stage_mounted(qapp, tmp_path, monkeypatch):
+    from PySide6.QtGui import QImage
+
+    from boris import workspace_ux
+
+    monkeypatch.setattr(observation_operations.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(player_dock_widget, "DW_player", _StubPlayerDock)
+    win = _make_window(qapp, tmp_path, monkeypatch)
+    try:
+        img_dir = tmp_path / "secret_subject_dir"
+        img_dir.mkdir()
+        img_file = img_dir / "secret_dog_01.png"
+        QImage(32, 32, QImage.Format.Format_RGB32).save(str(img_file))
+        media_file = tmp_path / "clip.mp4"
+        media_file.write_bytes(b"mp4")
+        pj = _sample_project(str(media_file), img_dir=str(img_dir))
+        win.load_project(str(tmp_path / "study.boris"), False, pj)
+
+        # A + B on IMAGES under Review workspace
+        win.studio_stage.set_blind_mode(True, seed=1)
+        assert observation_operations.load_observation(win, "obs_images", cfg.OBS_START) == ""
+        assert workspace_ux.apply_workspace_preset(win, "review") is True
+        assert win.studio_stage.image_grid.count() == 1
+        assert "secret_dog_01.png" not in win.lb_current_media_time.text()
+        assert "secret_subject_dir" not in win.lb_current_media_time.text()
+        assert "Masked" in win.lb_current_media_time.text()
+
+        # Restores immediately when Blind Mode is turned off
+        win.studio_stage.set_blind_mode(False)
+        assert "secret_dog_01.png" in win.lb_current_media_time.text()
+        assert "secret_subject_dir" in win.lb_current_media_time.text()
+        assert observation_operations.close_observation(win, check_unpaired=False) is True
+
+        # B on MEDIA across coding / multi_cam / review presets
+        assert observation_operations.load_observation(win, "obs_media", cfg.OBS_START) == ""
+        for preset in ("coding", "multi_cam", "review"):
+            assert workspace_ux.apply_workspace_preset(win, preset) is True
+            assert win.studio_stage.media_grid.count() == 1
+            assert win.studio_stage.is_player_mounted(win.dw_player[0]) is True
+        assert observation_operations.close_observation(win, check_unpaired=False) is True
+    finally:
+        _teardown(qapp, win)
+
+
+def test_r2_screen_removed_after_window_teardown_raises_no_runtime_error(qapp, tmp_path, monkeypatch):
+    import sys
+
+    win = _make_window(qapp, tmp_path, monkeypatch)
+    win.show()
+    qapp.processEvents()
+    _teardown(qapp, win)
+
+    errors: list[BaseException] = []
+    orig_hook = sys.excepthook
+    monkeypatch.setattr(sys, "excepthook", lambda _t, exc, _tb: errors.append(exc))
+    try:
+        qapp.screenRemoved.emit(qapp.primaryScreen())
+        qapp.processEvents()
+    finally:
+        monkeypatch.setattr(sys, "excepthook", orig_hook)
+    assert not errors, f"screenRemoved raised after MainWindow teardown: {errors}"

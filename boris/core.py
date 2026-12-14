@@ -399,12 +399,16 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         # bring back on screen the floating dock widgets (video players included) when a monitor is disconnected.
         # Delayed: the windows of the removed screen are moved by the system after the signal
-        QApplication.instance().screenRemoved.connect(
-            lambda _screen: QTimer.singleShot(1000, self, lambda: gui_utilities.fit_floating_dock_widgets(self))
-        )
+        QApplication.instance().screenRemoved.connect(self._on_screen_removed)
 
         self._plugins_loaded = False
         self.menu_plugins.aboutToShow.connect(self._ensure_plugins_loaded)
+
+    def _on_screen_removed(self, _screen=None) -> None:
+        QTimer.singleShot(1000, self, self._fit_floating_docks_safe)
+
+    def _fit_floating_docks_safe(self) -> None:
+        gui_utilities.fit_floating_dock_widgets(self)
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
@@ -1556,8 +1560,12 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 msg += f"<br>Time from 1st image: <b>{seconds_from_1st_formated}</b>"
 
             # image path
-            msg += f"<br><br>Directory: <b>{Path(self.images_list[self.image_idx]).parent}</b>"
-            msg += f"<br>File name: <b>{Path(self.images_list[self.image_idx]).name}</b>"
+            if getattr(self, "blind_mode_enabled", False):
+                msg += "<br><br>Directory: <b>Masked</b>"
+                msg += "<br>File name: <b>Masked</b>"
+            else:
+                msg += f"<br><br>Directory: <b>{Path(self.images_list[self.image_idx]).parent}</b>"
+                msg += f"<br>File name: <b>{Path(self.images_list[self.image_idx]).name}</b>"
             msg += f"<br><small>Image resolution: <b>{pixmap.size().width()}x{pixmap.size().height()}</b></small>"
 
             self.lb_current_media_time.setText(msg)

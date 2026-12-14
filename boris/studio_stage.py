@@ -299,6 +299,8 @@ class StudioStage(qtw.QStackedWidget):
             self.refresh_hub()
         elif getattr(self._win, "playerType", "") == cfg.IMAGES:
             self.sync_images_state()
+            if getattr(self._win, "dw_player", None) and getattr(self._win, "images_list", None) and hasattr(self._win, "extract_frame"):
+                self._win.extract_frame(self._win.dw_player[0])
         elif getattr(self._win, "playerType", "") in cfg.VIEWERS and getattr(self._win, "observationId", ""):
             self.lb_viewer_info.setText(f"View-only mode — {self.blind_label_for(self._win.observationId)}")
 
@@ -623,6 +625,9 @@ class StudioStage(qtw.QStackedWidget):
             self.scrub_layout.removeWidget(target)
         if target is self._mounted_slider or slider is None:
             self._mounted_slider = None
+
+    def is_player_mounted(self, dw: qtw.QDockWidget) -> bool:
+        return dw in self._mounted_players
 
     def release_players(self) -> None:
         for grid in (self.media_grid, self.image_grid):

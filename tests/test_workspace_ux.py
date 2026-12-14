@@ -881,3 +881,105 @@ def test_unpaired_state_badge_offset_and_untimed_images(qapp, tmp_path, monkeypa
         assert workspace_ux.unpaired_state_rows(proxy_win) == [0]
     finally:
         _teardown_window(qapp, win)
+
+
+def test_f1a_f1b_cancelled_bulk_edit_and_excluded_write_rollback_and_keep_undo_isolated(qapp, tmp_path, monkeypatch):
+    """F1a/F1b: observation switch during pending modifier cancels partial edits and never pushes Undo onto the new obs."""
+    from boris import event_operations
+
+    for case in ("bulk", "exclusions"):
+        win = _make_window(qapp, tmp_path, monkeypatch)
+        try:
+            pj = _sample_project()
+            for key, subject, start in (("A", "Alice", 1), ("B", "Bob", 11)):
+                pj[cfg.OBSERVATIONS][key] = {
+                    cfg.TYPE: cfg.LIVE,
+                    "date": "2026-01-01T00:00:00",
+                    cfg.DESCRIPTION: "",
+                    cfg.TIME_OFFSET: dec(0),
+                    cfg.OBSERVATION_TIME_INTERVAL: [0, 0],
+                    cfg.INDEPENDENT_VARIABLES: {},
+                    cfg.EVENTS: [[dec(t), subject, "TAP", "Left", key] for t in (start, start + 1)],
+                }
+            if case == "exclusions":
+                pj[cfg.ETHOGRAM]["2"][cfg.MODIFIERS] = {
+                    "0": {"type": cfg.SINGLE_SELECTION, "name": "Depth", "values": ["Light", "Deep"], "ask at stop": True}
+                }
+                pj[cfg.ETHOGRAM]["1"].update({cfg.EXCLUDED: "RUN,SLEEP", cfg.MODIFIERS: {}})
+                pj[cfg.OBSERVATIONS]["A"][cfg.EVENTS] = [
+                    [dec(1), "Alice", "RUN", "Fast", ""],
+                    [dec(2), "Alice", "SLEEP", "", ""],
+                ]
+            orig_a = [row[:] for row in pj[cfg.OBSERVATIONS]["A"][cfg.EVENTS]]
+            orig_b = [row[:] for row in pj[cfg.OBSERVATIONS]["B"][cfg.EVENTS]]
+
+            win.load_project(str(tmp_path / f"{case}.boris"), False, pj)
+            win.show()
+            qapp.processEvents()
+            workspace_ux._switch_observation(win, "A")
+
+            def _switch_to_b(w=win):
+                assert select_modifiers.active_popover() is not None
+                w.command_palette.open_palette()
+                w.command_palette.search.setText("Open observation: B")
+                w.command_palette.execute_selected()
+
+            if case == "bulk":
+                win.tv_events.selectAll()
+
+                def _accept_edit_dialog():
+                    dlg = qapp.activeModalWidget()
+                    assert dlg is not None
+                    dlg.rbComment.setChecked(True)
+                    dlg.commentText.setText("updated")
+                    QTimer.singleShot(0, _switch_to_b)
+                    dlg.pbOK.click()
+
+                QTimer.singleShot(0, _accept_edit_dialog)
+                event_operations.edit_selected_events(win)
+            else:
+                win.currentSubject = "Alice"
+                QTimer.singleShot(0, _switch_to_b)
+                rc = write_event.write_event(win, win.full_event("1"), dec(5))
+                assert rc == 1
+
+            assert win.observationId == "B"
+            assert win.pj[cfg.OBSERVATIONS]["A"][cfg.EVENTS] == orig_a
+            assert win.pj[cfg.OBSERVATIONS]["B"][cfg.EVENTS] == orig_b
+            assert win.undo_stack.count() == 0
+            assert not win.actionUndo.isEnabled()
+        finally:
+            _teardown_window(qapp, win)
+
+
+def test_f4a_f4b_relink_reserves_relative_existing_files_and_existing_media_info_keys(tmp_path):
+    """F4a/F4b: project-relative occupied paths and pre-existing MEDIA_INFO destination keys block colliding relinks."""
+    cam1 = tmp_path / "cam1" / "a.mp4"
+    cam1.parent.mkdir()
+    cam1.write_bytes(b"cam1")
+    old = "old/cam2/a.mp4"
+    proj = str(tmp_path / "p.boris")
+
+    # F4a: player 1 holds project-relative "cam1/a.mp4" -> player 2's missing "old/cam2/a.mp4" must stay missing
+    obs_rel = {
+        cfg.TYPE: cfg.MEDIA,
+        cfg.FILE: {"1": ["cam1/a.mp4"], "2": [old]},
+        cfg.MEDIA_INFO: {cfg.FPS: {old: 60, "cam1/a.mp4": 25}},
+    }
+    res_rel = project_functions.relink_missing_media({cfg.OBSERVATIONS: {"x": obs_rel}}, proj, [tmp_path])
+    assert res_rel["relinked"] == []
+    assert len(res_rel["still_missing"]) == 1
+    assert obs_rel[cfg.FILE]["2"] == [old]
+    assert obs_rel[cfg.MEDIA_INFO][cfg.FPS] == {old: 60, "cam1/a.mp4": 25}
+
+    # F4b: destination key already exists in MEDIA_INFO outside FILE -> must not overwrite destination metadata
+    obs_meta = {
+        cfg.TYPE: cfg.MEDIA,
+        cfg.FILE: {"1": [], "2": [old]},
+        cfg.MEDIA_INFO: {cfg.FPS: {old: 60, str(cam1): 25}},
+    }
+    res_meta = project_functions.relink_missing_media({cfg.OBSERVATIONS: {"x": obs_meta}}, proj, [tmp_path])
+    assert res_meta["relinked"] == []
+    assert len(res_meta["still_missing"]) == 1
+    assert obs_meta[cfg.FILE]["2"] == [old]
+    assert obs_meta[cfg.MEDIA_INFO][cfg.FPS] == {old: 60, str(cam1): 25}

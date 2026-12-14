@@ -313,7 +313,7 @@ def write_event(self, event: dict, mem_time: dec) -> int:
         selected_src = self.selected_event_indices() if hasattr(self, "selected_event_indices") else sorted({i.row() for i in sel.selectedIndexes()})
     other_refs = [] if was_pos_sorted else [store.events[s] for s in selected_src if s != old_row_idx and 0 <= s < len(store.events)]
 
-    with event_undo.capture_deltas(self, store, undo_desc):
+    with event_undo.capture_deltas(self, store, undo_desc) as abort_tx:
         if not editing_event:
             if self.currentSubject:
                 csj: list = []  # list of current state for the current subject
@@ -407,8 +407,10 @@ def write_event(self, event: dict, mem_time: dec) -> int:
 
                             r = modifiers_selector.exec_()
                             if not orig_obs_id or self.pj is not orig_pj or self.observationId != orig_obs_id:
+                                abort_tx()
                                 return 1
                             if not r:
+                                abort_tx()
                                 return
                             selected_modifiers = modifiers_selector.get_modifiers()
                             behavior_to_stop_modifier_str = select_modifiers.format_selected_modifiers(selected_modifiers)

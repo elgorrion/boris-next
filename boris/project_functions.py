@@ -2061,6 +2061,10 @@ def _pick_relink_candidate(raw_path: str, candidates: list[Path]) -> Path | None
     return winners[0] if len(winners) == 1 else None
 
 
+def _canon_media_path(path_str: str) -> str:
+    return os.path.normcase(os.path.normpath(os.path.abspath(path_str)))
+
+
 def relink_missing_media(
     project: dict, project_file_name: str = "", search_dirs: Sequence[str | Path] | str | Path | None = None, *, max_depth: int = 4
 ) -> dict[str, list[dict[str, str]]]:
@@ -2091,23 +2095,35 @@ def relink_missing_media(
         if obs.get(cfg.TYPE) != cfg.MEDIA or not isinstance(obs.get(cfg.FILE), dict):
             continue
         missing_slots: list[tuple[str, list, int, str]] = []
-        existing_paths: set[str] = set()
+        blocked_raw: set[str] = set()
+        blocked_canon: set[str] = set()
         for player_id, file_list in obs[cfg.FILE].items():
             if not isinstance(file_list, list):
                 continue
             for i, raw_path in enumerate(file_list):
                 if not raw_path:
                     continue
-                if full_path(raw_path, project_file_name):
-                    existing_paths.add(raw_path)
+                if resolved := full_path(raw_path, project_file_name):
+                    blocked_raw.add(raw_path)
+                    blocked_canon.add(_canon_media_path(resolved))
                 else:
                     missing_slots.append((str(player_id), file_list, i, raw_path))
+        missing_raw_set = {slot[3] for slot in missing_slots}
+        if isinstance(obs.get(cfg.MEDIA_INFO), dict):
+            for sub_val in obs[cfg.MEDIA_INFO].values():
+                if isinstance(sub_val, dict):
+                    for k in sub_val:
+                        if k not in missing_raw_set:
+                            blocked_raw.add(k)
+                            if res_k := full_path(k, project_file_name):
+                                blocked_canon.add(_canon_media_path(res_k))
+                            elif os.path.isabs(k):
+                                blocked_canon.add(_canon_media_path(k))
         proposed: dict[str, str] = {}
         target_claims: dict[str, list[str]] = {}
         for old_p in dict.fromkeys(slot[3] for slot in missing_slots):
             match = _pick_relink_candidate(old_p, by_name.get(_norm_filename(old_p), []))
-            if match is not None and str(match) not in existing_paths:
-                new_p = str(match)
+            if match is not None and (new_p := str(match)) not in blocked_raw and _canon_media_path(new_p) not in blocked_canon:
                 proposed[old_p] = new_p
                 target_claims.setdefault(new_p, []).append(old_p)
         replacements: dict[str, str] = {}

@@ -1,0 +1,209 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - modernization
+      - "wave-*"
+  pull_request:
+    branches:
+      - modernization
+  workflow_dispatch:
+
+jobs:
+  test-lint-bench:
+    runs-on: ubuntu-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+      UV_PYTHON: "3.13"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install headless Qt system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 \
+            libgl1 \
+            libxkbcommon0 \
+            libdbus-1-3 \
+            libfontconfig1 \
+            libglib2.0-0
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.13"
+
+      - name: Sync project dependencies
+        run: uv sync --python 3.13
+
+      - name: Run headless pytest suite
+        run: uv run --python 3.13 pytest -q tests/
+
+      - name: Run diff-scoped ruff check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          uv run --python 3.13 python - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          ZERO_SHA = "0" * 40
+
+          def git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+              return subprocess.run(["git", *args], capture_output=True, text=True, check=check)
+
+          def commit_exists(ref: str) -> bool:
+              if not ref or ref == ZERO_SHA:
+                  return False
+              return git("cat-file", "-e", f"{ref}^{{commit}}", check=False).returncode == 0
+
+          def resolve_base() -> str | None:
+              event = os.environ.get("EVENT_NAME", "")
+              pr_base = os.environ.get("PR_BASE_SHA", "")
+              push_before = os.environ.get("PUSH_BEFORE_SHA", "")
+              if event == "pull_request" and commit_exists(pr_base):
+                  mb = git("merge-base", pr_base, "HEAD", check=False)
+                  return mb.stdout.strip() if mb.returncode == 0 else pr_base
+              if commit_exists(push_before):
+                  return push_before
+              for fallback in ("origin/modernization", "modernization", "HEAD~1"):
+                  proc = git("rev-parse", "--verify", "--quiet", fallback, check=False)
+                  if proc.returncode == 0:
+                      sha = proc.stdout.strip()
+                      head = git("rev-parse", "HEAD").stdout.strip()
+                      if sha != head:
+                          mb = git("merge-base", sha, head, check=False)
+                          return mb.stdout.strip() if mb.returncode == 0 else sha
+              return None
+
+          base = resolve_base()
+          if base is None:
+              print("No base commit available; skipping diff-scoped ruff check.")
+              sys.exit(0)
+
+          diff_range = f"{base}..HEAD"
+          print(f"Checking Python diff against {diff_range}")
+
+          added = [
+              p
+              for p in git("diff", "--name-only", "--diff-filter=A", diff_range, "--", "*.py").stdout.splitlines()
+              if p and Path(p).is_file()
+          ]
+          modified = [
+              p
+              for p in git("diff", "--name-only", "--diff-filter=MR", diff_range, "--", "*.py").stdout.splitlines()
+              if p and Path(p).is_file()
+          ]
+
+          failures: list[str] = []
+
+          if added:
+              print(f"Checking {len(added)} newly added Python file(s)...")
+              proc = subprocess.run(
+                  ["uvx", "ruff", "check", "--force-exclude", *added],
+                  capture_output=True,
+                  text=True,
+              )
+              if proc.stdout:
+                  print(proc.stdout, end="")
+              if proc.stderr:
+                  print(proc.stderr, file=sys.stderr, end="")
+              if proc.returncode != 0:
+                  failures.append(f"Ruff reported findings in newly added files: {', '.join(added)}")
+
+          if modified:
+              print(f"Checking changed lines in {len(modified)} modified Python file(s)...")
+              changed_lines: dict[str, set[int]] = {}
+              diff_text = git("diff", "-U0", diff_range, "--", *modified).stdout
+              current_file: str | None = None
+              hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+              for line in diff_text.splitlines():
+                  if line.startswith("+++ b/"):
+                      current_file = line[6:]
+                      changed_lines.setdefault(current_file, set())
+                  elif current_file is not None and line.startswith("@@ "):
+                      match = hunk_re.match(line)
+                      if match:
+                          start = int(match.group(1))
+                          count = int(match.group(2)) if match.group(2) is not None else 1
+                          if count > 0:
+                              changed_lines[current_file].update(range(start, start + count))
+
+              proc = subprocess.run(
+                  ["uvx", "ruff", "check", "--force-exclude", "--output-format", "json", *modified],
+                  capture_output=True,
+                  text=True,
+              )
+              if proc.returncode not in (0, 1):
+                  print(proc.stderr, file=sys.stderr)
+                  sys.exit(proc.returncode)
+              findings = json.loads(proc.stdout or "[]")
+              repo_root = Path.cwd().resolve()
+              matched: list[str] = []
+              for item in findings:
+                  rel = str(Path(item["filename"]).resolve().relative_to(repo_root))
+                  lines_for_file = changed_lines.get(rel, set())
+                  start_row = item["location"]["row"]
+                  end_row = item.get("end_location", {}).get("row", start_row)
+                  if any(r in lines_for_file for r in range(start_row, end_row + 1)):
+                      col = item["location"]["column"]
+                      code = item.get("code") or "RUFF"
+                      matched.append(f"{rel}:{start_row}:{col}: {code} {item['message']}")
+              if matched:
+                  print("\n".join(matched))
+                  failures.append(f"Ruff reported {len(matched)} finding(s) on changed lines.")
+
+          if failures:
+              for msg in failures:
+                  print(f"ERROR: {msg}", file=sys.stderr)
+              sys.exit(1)
+
+          print("Diff-scoped ruff check passed with 0 findings.")
+          PY
+
+      - name: Repo-wide ruff debt summary (non-blocking)
+        continue-on-error: true
+        run: uvx ruff check --statistics boris/
+
+      - name: Run benchmark smoke test and enforce LOC budget
+        run: |
+          uv run --python 3.13 python benchmarks/bench_boris.py --quick --json > /tmp/bench_smoke.json
+          uv run --python 3.13 python - <<'PY'
+          import json
+          from pathlib import Path
+
+          data = json.loads(Path("/tmp/bench_smoke.json").read_text(encoding="utf-8"))
+          assert data["metadata"]["mode"] == "quick"
+          loc = data["loc"]
+          assert loc["handwritten_loc"] <= 51478, (
+              f"Handwritten LOC budget exceeded: {loc['handwritten_loc']} > 51478"
+          )
+          for scale_key, ops in data["event_scale"].items():
+              redo = ops["redo"]
+              valid_redo = redo == "N/A" or (
+                  isinstance(redo, dict)
+                  and "cold" in redo
+                  and "warm" in redo
+                  and "median_ms" in redo["warm"]
+              )
+              assert valid_redo, f"Unexpected redo entry at scale {scale_key}: {redo!r}"
+          print(
+              f"Benchmark smoke OK: handwritten_loc={loc['handwritten_loc']} "
+              f"(delta {loc['handwritten_delta_vs_baseline']:+d}), "
+              f"warm import={data['import_boris_core']['warm']['median_ms']:.1f}ms, "
+              f"warm first_paint={data['first_paint']['total_ms']['warm']['median_ms']:.1f}ms"
+          )
+          PY

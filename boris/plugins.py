@@ -608,6 +608,7 @@ def load_plugins(self):
                 self.config_param[cfg.ANALYSIS_PLUGINS][plugin_name] = str(file_)
 
     self.menu_plugins.clear()
+    self._plugins_loaded = False
     self.config_param[cfg.ANALYSIS_PLUGINS] = {}
 
     # load official BORIS plugins from the external repository

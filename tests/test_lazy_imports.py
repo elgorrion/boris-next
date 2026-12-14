@@ -157,3 +157,108 @@ def test_core_lazy_module_self_replaces_and_supports_monkeypatch(monkeypatch):
     monkeypatch.setitem(core.__dict__, "_test_lazy_version2", proxy2)
     monkeypatch.setattr(proxy2, "_wave1_sentinel", "ok", raising=False)
     assert core.version._wave1_sentinel == "ok"
+
+    # Retained alias to an earlier proxy must not overwrite a later monkeypatch
+    proxy3 = core._LazyModule(".version", "_test_lazy_version3")
+    monkeypatch.setitem(core.__dict__, "_test_lazy_version3", proxy3)
+    sentinel = object()
+    monkeypatch.setitem(core.__dict__, "_test_lazy_version3", sentinel)
+    assert proxy3.__version__ == core.__version__
+    assert core.__dict__["_test_lazy_version3"] is sentinel
+
+
+def test_gui_main_overrides_inherited_mplbackend_agg_lazily(tmp_path):
+    probe = """
+import os
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+
+assert os.environ.get("MPLBACKEND") == "Agg"
+from boris import core
+
+assert "matplotlib" not in sys.modules
+
+class _StopAfterBackend(RuntimeError):
+    pass
+
+opts = SimpleNamespace(ipc=True, nosplashscreen=True, project=None, observation=None, quit=True, no_first_launch_dialog=True)
+with (
+    patch.object(core, "bootstrap", return_value=(opts, [])),
+    patch.object(core.util, "check_ffmpeg_path", side_effect=_StopAfterBackend()),
+):
+    try:
+        core.main(["-i"])
+    except _StopAfterBackend:
+        pass
+
+assert "matplotlib" not in sys.modules, "core.main() should not eagerly import matplotlib"
+assert os.environ.get("MPLBACKEND") == "QtAgg"
+
+import matplotlib
+
+assert matplotlib.get_backend().lower() == "qtagg", f"got {matplotlib.get_backend()!r}"
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(PROJECT_ROOT)
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    env["MPLBACKEND"] = "Agg"
+    env["HOME"] = str(tmp_path)
+    env["XDG_CONFIG_HOME"] = str(tmp_path)
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+
+
+def test_plugins_failed_reload_resets_loaded_flag_for_menu_retry(monkeypatch, tmp_path):
+    from PySide6.QtWidgets import QMenu, QWidget
+
+    from boris import config as cfg
+    from boris import core, plugins
+
+    parent = QWidget()
+    menu = QMenu(parent)
+    parent.menu_plugins = menu
+    parent.config_param = {
+        cfg.EXCLUDED_PLUGINS: set(),
+        cfg.PERSONAL_PLUGINS_DIR: "",
+        cfg.ANALYSIS_PLUGINS: {},
+    }
+    parent._plugins_loaded = False
+    parent.run_plugin = lambda _name: None
+
+    plugin_dir = tmp_path / "official_plugins"
+    plugin_dir.mkdir()
+    (plugin_dir / "demo_plugin.py").write_text(
+        '__plugin_name__ = "Demo Plugin"\n__version__ = "1.0"\n__version_date__ = "2026-12-14"\ndef run(df):\n    return df\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(plugins, "get_official_plugins_dir", lambda _cfg: plugin_dir)
+    monkeypatch.setattr(plugins, "get_official_plugin_files", lambda _cfg: [plugin_dir / "demo_plugin.py"])
+
+    # Initial load succeeds (as Preferences does)
+    plugins.load_plugins(parent)
+    plugins.add_plugins_to_menu(parent)
+    assert parent._plugins_loaded is True
+    assert len(menu.actions()) == 1
+
+    # Inject a discovery failure after menu clear
+    monkeypatch.setattr(plugins, "get_official_plugin_files", lambda _cfg: (_ for _ in ()).throw(ImportError("boom")))
+    with pytest.raises(ImportError, match="boom"):
+        plugins.load_plugins(parent)
+    assert parent._plugins_loaded is False
+    assert len(menu.actions()) == 0
+
+    # Once discovery recovers, MainWindow._ensure_plugins_loaded retries and repopulates
+    monkeypatch.setattr(plugins, "get_official_plugin_files", lambda _cfg: [plugin_dir / "demo_plugin.py"])
+    core.MainWindow._ensure_plugins_loaded(parent)
+    assert parent._plugins_loaded is True
+    assert len(menu.actions()) == 1
+
+    parent.deleteLater()

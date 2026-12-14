@@ -86,7 +86,8 @@ class _LazyModule:
         mod_name = object.__getattribute__(self, "_mod")
         attr = object.__getattribute__(self, "_attr")
         mod = importlib.import_module(mod_name, __package__ if mod_name.startswith(".") else None)
-        globals()[attr] = mod
+        if globals().get(attr) is self:
+            globals()[attr] = mod
         return mod
 
     def __getattr__(self, name: str):
@@ -5852,7 +5853,7 @@ def main(argv=None):
         if matplotlib.get_backend().lower() != "qtagg":
             matplotlib.use("QtAgg")
     else:
-        os.environ.setdefault("MPLBACKEND", "QtAgg")
+        os.environ["MPLBACKEND"] = "QtAgg"
     app.setStyle("Fusion")
 
     locale.setlocale(locale.LC_NUMERIC, "C")

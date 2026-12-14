@@ -39,8 +39,8 @@ def get_latency(self):
         cfg.programName,
         (
             "This function is experimental. Please test it and report any bug at <br>"
-            '<a href="https://github.com/olivierfriard/BORIS/issues">'
-            "https://github.com/olivierfriard/BORIS/issues</a><br>"
+            '<a href="https://github.com/elgorrion/boris-next/issues">'
+            "https://github.com/elgorrion/boris-next/issues</a><br>"
             "Thank you for your collaboration!"
         ),
         QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,

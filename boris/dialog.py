@@ -120,7 +120,7 @@ def global_error_message(exception_type, exception_value, traceback_object):
     text: str = (
         f"An error has occured!\n\n"
         "to improve the software please report this problem at:\n"
-        "https://github.com/olivierfriard/BORIS/issues\n\n"
+        "https://github.com/elgorrion/boris-next/issues\n\n"
         "Please no screenshot, the error message was copied to the clipboard.\n\n"
         "Thank you for your collaboration!\n\n"
         f"{error_text}"

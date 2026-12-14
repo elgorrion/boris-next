@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ElGorrion
 """Streaming ffmpeg audio peak pyramid cache, windowed PCM reader, and pure-NumPy STFT."""
 
 from __future__ import annotations

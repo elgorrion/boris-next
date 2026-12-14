@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ElGorrion
 """Revision-tracked background atomic save (QSaveFile) and single-writer JSONL crash-recovery journal."""
 
 from __future__ import annotations

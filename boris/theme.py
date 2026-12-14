@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ElGorrion
 """Token-based Light, Dark, and High-Contrast theme engine and tabular typography."""
 
 from __future__ import annotations

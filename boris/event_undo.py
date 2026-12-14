@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ElGorrion
 """Compact delta-based QUndoStack undo/redo and macro support for EventStore."""
 
 from __future__ import annotations

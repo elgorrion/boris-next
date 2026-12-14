@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ElGorrion
 """Non-blocking media probing (QProcess) and pure-compute workers (QThreadPool).
 
 Functions dispatched via ``ComputeTask`` / ``run_in_thread_pool`` must be strictly pure Python:

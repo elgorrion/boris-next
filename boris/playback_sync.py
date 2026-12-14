@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ElGorrion
 """Seconds-based playlist clock, observer coalescing, and multi-camera sync controller."""
 
 from __future__ import annotations

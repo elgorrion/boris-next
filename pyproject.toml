@@ -5,12 +5,13 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "BORIS"
 version = "10.0.4"
-description = "BORIS - Behavioral Observation Research Interactive Software"
-authors = [{ name="Olivier Friard", email="olivier.friard@unito.it" }]
+description = "BORIS-next - Self-contained modernization fork of BORIS (Behavioral Observation Research Interactive Software)"
+authors = [{ name = "Olivier Friard", email = "olivier.friard@unito.it" }]
+maintainers = [{ name = "ElGorrion", email = "elgorrion.eu@gmail.com" }]
 readme = "README.md"
 requires-python = ">=3.13,<3.16"
-license = "GPL-3.0-only"
-license-files = ["LICENSE.TXT", "boris/icons/lucide/LICENSE"]
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE.TXT", "THIRD_PARTY_NOTICES.md", "boris/icons/lucide/LICENSE"]
 classifiers=[
         "Topic :: Scientific/Engineering",
         "Intended Audience :: Science/Research",
@@ -35,11 +36,12 @@ analysis = ["matplotlib", "pandas", "pyreadr"]
 r = ["pyreadr", "rpy2"]
 
 [project.urls]
-Homepage = "http://www.boris.unito.it"
+Homepage = "https://github.com/elgorrion/boris-next"
+Source_code = "https://github.com/elgorrion/boris-next"
+Issues = "https://github.com/elgorrion/boris-next/issues"
+Upstream = "https://github.com/olivierfriard/BORIS"
+Upstream_Website = "https://www.boris.unito.it"
 Documentation = "https://www.boris.unito.it/user_guide/"
-Change_log = "https://github.com/olivierfriard/BORIS/wiki/BORIS-change-log-v.8"
-Source_code = "https://github.com/olivierfriard/BORIS"
-Issues = "https://github.com/olivierfriard/BORIS/issues"
 
 [project.scripts]
 boris = "boris.launcher:main"

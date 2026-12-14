@@ -262,7 +262,8 @@ def test_missing_analysis_extra_guards_and_core_tablib_exports(qapp, tmp_path: P
         def setStandardButtons(self, _b): ...
         def setDefaultButton(self, _b): ...
         def setEscapeButton(self, _b): ...
-        def setInformativeText(self, _t): ...
+        def setInformativeText(self, text: str):
+            captured["info"] = text
 
         def setDetailedText(self, text: str):
             captured["details"] = text
@@ -273,6 +274,9 @@ def test_missing_analysis_extra_guards_and_core_tablib_exports(qapp, tmp_path: P
     monkeypatch.setattr(about, "QMessageBox", _FakeMsgBox)
     about.actionAbout_activated(SimpleNamespace(ffmpeg_bin="ffmpeg"))
     assert "not installed (optional [analysis])" in captured["details"]
+    assert "BORIS-next" in captured["info"]
+    assert "ElGorrion" in captured["info"]
+    assert "Olivier Friard" in captured["info"]
 
     # Core tablib exports (CSV, TSV, XLSX, ODS, HTML) work without pandas; PANDAS/RDS return clean error
     ds = tablib.Dataset(["1.0", "Alice", "Run"], headers=["Time", "Subject", "Behavior"])
@@ -378,6 +382,7 @@ def test_uv_build_wheel_and_sdist_smoke(tmp_path: Path):
         whl_names = whl.namelist()
         assert any(n.endswith("boris/core_qrc.py") for n in whl_names)
         assert any(b"Lucide Icons and Contributors" in whl.read(n) for n in whl_names if "license" in n.lower())
+        assert any(b"Third-Party Notices" in whl.read(n) for n in whl_names if "third_party_notices" in n.lower())
 
     with tarfile.open(sdists[0]) as sdist:
         sdist_members = [m for m in sdist.getmembers() if m.isfile()]
@@ -387,3 +392,4 @@ def test_uv_build_wheel_and_sdist_smoke(tmp_path: Path):
             for m in sdist_members
             if "license" in m.name.lower()
         )
+        assert any(m.name.endswith("THIRD_PARTY_NOTICES.md") for m in sdist_members)

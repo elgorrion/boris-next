@@ -113,22 +113,23 @@ def actionAbout_activated(self):
     about_dialog.setEscapeButton(QMessageBox.StandardButton.Ok)
 
     about_dialog.setInformativeText(
-        (
-            f"<b>{cfg.programName}</b> v. {version.__version__} - {version.__version_date__}"
-            "<p>Copyright &copy; 2012-2026 Olivier Friard - Marco Gamba<br>"
-            "Department of Life Sciences and Systems Biology<br>"
-            "University of Torino - Italy<br>"
-            "<br>"
-            'BORIS is released under the <a href="https://www.gnu.org/copyleft/gpl.html">GNU General Public License</a><br>'
-            'See <a href="https://www.boris.unito.it">www.boris.unito.it</a> for more details.<br>'
-            "<br>"
-            "The authors would like to acknowledge Valentina Matteucci for her precious help."
-            "<hr>"
-            "How to cite BORIS:<br>"
-            "Friard, O. and Gamba, M. (2016), BORIS: a free, versatile open-source event-logging software for video/audio "
-            "coding and live observations. Methods Ecol Evol, 7: 1325–1330.<br>"
-            '<a href="https://besjournals.onlinelibrary.wiley.com/doi/full/10.1111/2041-210X.12584">DOI:10.1111/2041-210X.12584</a>'
-        )
+        f"<b>{cfg.programName}-next</b> (based on {cfg.programName} v. {version.__version__} - {version.__version_date__})"
+        "<p>Modified fork: Copyright &copy; 2026 ElGorrion &mdash; "
+        '<a href="https://github.com/elgorrion/boris-next">github.com/elgorrion/boris-next</a><br>'
+        "Original BORIS: Copyright &copy; 2012-2026 Olivier Friard - Marco Gamba<br>"
+        "Department of Life Sciences and Systems Biology<br>"
+        "University of Torino - Italy<br>"
+        "<br>"
+        'Released under the <a href="https://www.gnu.org/copyleft/gpl.html">GNU General Public License v3.0 or later</a>.<br>'
+        'Upstream project: <a href="https://www.boris.unito.it">www.boris.unito.it</a> &middot; '
+        "Icons: Lucide (ISC/MIT).<br>"
+        "<br>"
+        "The original authors acknowledge Valentina Matteucci for her precious help."
+        "<hr>"
+        "How to cite BORIS:<br>"
+        "Friard, O. and Gamba, M. (2016), BORIS: a free, versatile open-source event-logging software for video/audio "
+        "coding and live observations. Methods Ecol Evol, 7: 1325–1330.<br>"
+        '<a href="https://besjournals.onlinelibrary.wiley.com/doi/full/10.1111/2041-210X.12584">DOI:10.1111/2041-210X.12584</a>'
     )
     details = util.get_systeminfo() + "\n".join(programs_versions)
     about_dialog.setDetailedText(details)

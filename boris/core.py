@@ -1112,85 +1112,55 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
     def actionCheckUpdate_activated(self, flagMsgOnlyIfNew=False):
         """
-        check BORIS web site for updates
-        ask user for updating
+        Check BORIS-next GitHub releases for updates (read-only, never overwrites in place).
         """
 
+        import urllib.error
         import urllib.request
-        import zipfile
 
-        version_URL = "https://www.boris.unito.it/static/ver4.dat"
+        releases_url = "https://github.com/elgorrion/boris-next/releases"
+        api_url = "https://api.github.com/repos/elgorrion/boris-next/releases/latest"
         try:
-            last_version = urllib.request.urlopen(version_URL).read().strip().decode("utf-8")
-        except Exception:
-            QMessageBox.warning(self, cfg.programName, "Can not check for updates. Check your connection.")
+            req = urllib.request.Request(api_url, headers={"Accept": "application/vnd.github+json", "User-Agent": "boris-next"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                config_file.save(self, lastCheckForNewVersion=int(time.mktime(time.localtime())))
+                if not flagMsgOnlyIfNew:
+                    QMessageBox.information(
+                        self,
+                        cfg.programName,
+                        f"You are running BORIS-next (base v. <b>{__version__}</b>).<br><br>"
+                        f'Check <a href="{releases_url}">{releases_url}</a> for releases.',
+                    )
+                return
+            if not flagMsgOnlyIfNew:
+                QMessageBox.warning(self, cfg.programName, "Can not check for updates. Check your connection.")
+            return
+        except (OSError, ValueError, urllib.error.URLError):
+            if not flagMsgOnlyIfNew:
+                QMessageBox.warning(self, cfg.programName, "Can not check for updates. Check your connection.")
             return
 
         # record check timestamp
         config_file.save(self, lastCheckForNewVersion=int(time.mktime(time.localtime())))
 
-        if util.versiontuple(last_version) > util.versiontuple(__version__):
-            if (
-                dialog.MessageDialog(
-                    cfg.programName,
-                    (
-                        f"A new version is available: v. {last_version}.<br><br>"
-                        'For updating manually go to <a href="https://www.boris.unito.it">https://www.boris.unito.it</a>.<br>'
-                    ),
-                    (cfg.CANCEL, "Update automatically"),
-                )
-                == cfg.CANCEL
-            ):
-                return
-
-        else:
-            msg = f"The version you are using is the last one: <b>{__version__}</b>"
-            QMessageBox.information(self, cfg.programName, msg)
-
-            # any news?
-            newsURL = "https://www.boris.unito.it/static/news.dat"
-            news = urllib.request.urlopen(newsURL).read().strip().decode("utf-8")
-            if news:
-                QMessageBox.information(self, cfg.programName, news)
-            return
-
-        # check if a .git is present
-        if (Path(__file__).parent.parent / Path(".git")).is_dir():
-            QMessageBox.critical(self, cfg.programName, "A .git directory is present, BORIS cannot be automatically updated.")
-            return
-
-        # download zip archive
-        try:
-            zip_content = urllib.request.urlopen(f"https://github.com/olivierfriard/BORIS/archive/refs/tags/v{last_version}.zip").read()
-        except Exception:
-            QMessageBox.critical(self, cfg.programName, "Cannot download the new version")
-            return
-
-        temp_zip = tempfile.NamedTemporaryFile(suffix=".zip")
-        try:
-            with open(temp_zip.name, "wb") as f_out:
-                f_out.write(zip_content)
-        except Exception as e:
-            QMessageBox.critical(self, cfg.programName, f"A problem occurred during saving the new version of BORIS.: {e}")
-            return
-
-        # extract to temp dir
-        try:
-            temp_dir = tempfile.TemporaryDirectory()
-            with zipfile.ZipFile(temp_zip.name, "r") as zip_ref:
-                zip_ref.extractall(temp_dir.name)
-        except Exception:
-            QMessageBox.critical(self, cfg.programName, "A problem occurred during the unzip of the new version.")
-            return
-
-        # copy from temp dir to current BORIS dir
-        try:
-            shutil.copytree(f"{temp_dir.name}/BORIS-{last_version}", Path(__file__).parent.parent, dirs_exist_ok=True)
-        except Exception:
-            QMessageBox.critical(self, cfg.programName, "A problem occurred during the copy the new version of BORIS.")
-            return
-
-        QMessageBox.information(self, cfg.programName, f"BORIS was updated to v. {last_version}. Restart the program to apply the changes.")
+        tag = str(payload.get("tag_name") or "").lstrip("vV")
+        html_url = str(payload.get("html_url") or releases_url)
+        if tag and util.versiontuple(tag) > util.versiontuple(__version__):
+            QMessageBox.information(
+                self,
+                cfg.programName,
+                f"A new BORIS-next release is available: <b>{tag}</b>.<br><br>"
+                f'Download it from <a href="{html_url}">{html_url}</a>.',
+            )
+        elif not flagMsgOnlyIfNew:
+            QMessageBox.information(
+                self,
+                cfg.programName,
+                f"You are running the latest version: <b>{__version__}</b>.",
+            )
 
     def _reset_playback_sync(self) -> None:
         self._observer_coalescer.reset()

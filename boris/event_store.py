@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ElGorrion
 """Authoritative observation event mutation boundary and O(log N) indices."""
 
 from __future__ import annotations

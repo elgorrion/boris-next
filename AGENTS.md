@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`boris-next` is a standalone GPL-3.0-only modernization of BORIS (Behavioral Observation Research Interactive Software), pinned to upstream `olivierfriard/BORIS` commit `9557ad384cce41269d5cfbdc3c08725181cdd17f` (`master`; `pyproject.toml` distribution version `10.0.4`, runtime `boris/version.py` version `10.0.5`).
+`boris-next` is a standalone GPL-3.0-or-later modernization fork of BORIS (Behavioral Observation Research Interactive Software), pinned to upstream `olivierfriard/BORIS` commit `9557ad384cce41269d5cfbdc3c08725181cdd17f` (`master`; `pyproject.toml` distribution version `10.0.4`, runtime `boris/version.py` version `10.0.5`).
 
 ## Stack & runtime
 
@@ -48,18 +48,19 @@ QT_QPA_PLATFORM=offscreen uv run --extra analysis python benchmarks/bench_boris.
 
 ## Layout
 
-- `boris/` — application package (`core.py`, `utilities.py`, `project_functions.py`, `observation_operations.py`, `event_operations.py`, `player_dock_widget.py`, `video_render_widget.py`, `boris_cli.py`, generated `*_ui.py` and `core_qrc.py`)
+- `boris/` — application package (`core.py`, `utilities.py`, `project_functions.py`, `observation_operations.py`, `event_operations.py`, `player_dock_widget.py`, `qt_media_player.py`, `boris_cli.py`, generated `*_ui.py` and `core_qrc.py`)
 - `tests/` — pytest suite and fixture files (`tests/files/`)
 - `benchmarks/` — reproducible startup, event-scale, I/O, and LOC benchmarks
-- `scripts/` — launch and packaging scripts
+- `scripts/` — launch and packaging scripts (including `scripts/deployment/build_windows_portable.ps1`)
+- `THIRD_PARTY_NOTICES.md` — bundled third-party licenses and corresponding source notices
 
 ## Project constraints & conventions
 
-- **GPL-3.0-or-later compliance:** Preserve upstream copyright notices (`Olivier Friard`) and cite modifications (`ElGorrion`).
+- **GPL-3.0-or-later compliance:** Preserve upstream copyright notices (`Olivier Friard`), cite modifications (`ElGorrion`), and keep `THIRD_PARTY_NOTICES.md` and `boris/icons/lucide/LICENSE` accurate when changing dependencies or bundled assets.
 - **Canonical `.boris` compatibility:** Preserve bidirectional interchange with pinned upstream BORIS (`pyproject.toml` `10.0.4` / runtime `boris/version.py` `10.0.5` at `9557ad384cce41269d5cfbdc3c08725181cdd17f`; MEDIA, LIVE, IMAGES v8.6+, `.boris.gz`, unknown fields, `Decimal` ms quantization, offsets, modifiers, `Decimal("NaN")`, missing frame indices).
 - **Handwritten LOC budget:** Keep recursive handwritten Python LOC in `boris/` (excluding `*_qrc.py`, `qrc_boris.py`, and `*_ui.py`) at or below the 51,478 LOC baseline (net negative preferred).
 - **Zero new mandatory runtime dependencies:** Keep all core modernization changes on stdlib + existing declared dependencies so upstream PR slices stay clean and cherry-pickable.
-- **Branching:** Keep `master` pinned to upstream `9557ad384cce41269d5cfbdc3c08725181cdd17f`; integrate waves into `modernization` via per-wave PRs (`wave-N` → `modernization`) with atomic commits per upstream PR slice.
+- **Branching:** Keep `master` pinned to upstream `9557ad384cce41269d5cfbdc3c08725181cdd17f`; integrate feature branches into `modernization` with atomic commits.
 
 ## Non-goals
 

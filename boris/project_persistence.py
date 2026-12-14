@@ -295,7 +295,7 @@ class ProjectJournalWriter:
                         self._acked_revision = max(self._acked_revision, item[4])
                 elif item[0] == self._project_id:
                     self._last_io_error = io_err or "Journal write failed"
-                    self._broken_at_revision = item[4] if self._broken_at_revision is None else min(self._broken_at_revision, item[4])
+                    self._broken_at_revision = item[4] if self._broken_at_revision is None else max(self._broken_at_revision, item[4])
                 self._in_flight = False
                 self._q_cond.notify_all()
 
@@ -375,7 +375,13 @@ class ProjectJournalWriter:
                 mpath = self.meta_path(pid)
                 prev_meta = mpath.read_text(encoding="utf-8") if mpath.is_file() else None
                 archived = self._archive_path_locked(pid, "replaced")
-                self._update_meta_locked(pid, path, add_hashes={digest: snap_rev}, saved_rev=snap_rev, reset=True, default_rev=snap_rev)
+                try:
+                    self._update_meta_locked(pid, path, add_hashes={digest: snap_rev}, saved_rev=snap_rev, reset=True, default_rev=snap_rev)
+                except Exception:
+                    if archived is not None and archived.is_file():
+                        with contextlib.suppress(OSError):
+                            os.replace(archived, self.journal_path(pid))
+                    raise
                 return (archived, prev_meta)
             add = {digest: snap_rev}
             if base_sha:
@@ -805,7 +811,10 @@ class ProjectSaveCoordinator(QObject):
             self.save_completed.emit(target_path, snap_rev, is_autosave)
         except Exception as exc:  # noqa: BLE001
             if not committed and precommit_rollback is not None:
-                self.journal.rollback_precommit_dest(pid, precommit_rollback)
+                try:
+                    self.journal.rollback_precommit_dest(pid, precommit_rollback)
+                except OSError as rb_exc:
+                    logger.warning("Pre-commit rollback failed for %s: %s", target_path, rb_exc)
             logger.error("Background project save failed for %s: %s", target_path, exc)
             self._finish_job(error=(target_path, snap_rev, str(exc), type(exc), job_gen))
             self.save_failed.emit(target_path, snap_rev, str(exc), is_autosave, job_gen)

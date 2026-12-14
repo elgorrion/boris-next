@@ -1264,6 +1264,23 @@ def test_r3_older_checkpoint_keeps_newer_error_timed_out_save_as_keeps_source_an
         st1.insert([dec("12.000"), "Alice", "Call", "", "r3_after_gap"], keep_sorted=True)
         assert win1.persistence.journal.wait_acknowledged(3, timeout_s=5.0) is False
         assert win1.persistence.journal.acknowledged_revision < 2
+
+        # Second write failure at rev 4: committing checkpoint rev 3 must NOT clear newer failure at rev 4
+        fail_rev4 = {"fail": True}
+
+        def _fail_rev4(fd: int) -> None:
+            if fail_rev4["fail"]:
+                fail_rev4["fail"] = False
+                raise OSError("rev4 disk fail")
+            orig_fsync(fd)
+
+        monkeypatch.setattr(project_persistence.os, "fsync", _fail_rev4)
+        st1.insert([dec("13.000"), "Alice", "Call", "", "r4_failed"], keep_sorted=True)
+        assert win1.persistence.journal.wait_acknowledged(4, timeout_s=5.0) is False
+        assert win1.persistence.journal._broken_at_revision == 4
+        win1.persistence.journal.finalize_commit(win1.persistence.project_id, str(proj1), "dummysha", 3)
+        assert win1.persistence.journal._broken_at_revision == 4
+        assert win1.persistence.journal.last_io_error is not None
     finally:
         monkeypatch.setattr(project_persistence.os, "fsync", os.fsync)
         win1.persistence.after_commit_hook = None
@@ -1341,6 +1358,26 @@ def test_r3_older_checkpoint_keeps_newer_error_timed_out_save_as_keeps_source_an
         _, _, fresh_y, _ = project_functions.open_project_json(str(proj_y))
         plan_y = project_persistence.inspect_recovery(str(proj_y), fresh_y)
         assert plan_y is not None and plan_y.has_pending and [r["revision"] for r in plan_y.records] == [1, 2, 3]
+
+        # (4) Failed precommit manifest replacement restores destination journal & rollback OSError keeps save worker alive
+        with (
+            patch.object(win_x.persistence.journal, "_update_meta_locked", side_effect=OSError("meta write denied")),
+            patch.object(win_x, "_resolve_save_path", return_value=str(proj_y)),
+            patch.object(project_persistence.QMessageBox, "critical"),
+        ):
+            assert win_x.save_project_as_activated() == "Not saved"
+            qapp.processEvents()
+        plan_y2 = project_persistence.inspect_recovery(str(proj_y), fresh_y)
+        assert plan_y2 is not None and plan_y2.has_pending and [r["revision"] for r in plan_y2.records] == [1, 2, 3]
+
+        with (
+            patch.object(win_x.persistence.journal, "rollback_precommit_dest", side_effect=OSError("rollback fail")),
+            patch.object(win_x, "_resolve_save_path", return_value=str(proj_y)),
+            patch.object(project_persistence.QMessageBox, "critical"),
+        ):
+            assert win_x.save_project_as_activated() == "Not saved"
+            qapp.processEvents()
+        assert win_x.persistence._worker_thread is not None and win_x.persistence._worker_thread.is_alive()
     finally:
         with patch.object(project_persistence.QMessageBox, "critical"):
             _teardown_window(qapp, win_x)

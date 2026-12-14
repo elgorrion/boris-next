@@ -186,6 +186,7 @@ def _run_sigkill_worker(scenario: str, proj_path_str: str, expected_out_str: str
 
     _apply_50_edits(win)
     assert win.persistence.current_revision == 50, f"expected rev 50, got {win.persistence.current_revision}"
+    assert win.persistence.journal.wait_acknowledged(50, timeout_s=15.0)
 
     if scenario == "before_save":
         expected_out.write_text(project_persistence.dumps_journal(win.pj), encoding="utf-8")
@@ -214,6 +215,7 @@ def _run_sigkill_worker(scenario: str, proj_path_str: str, expected_out_str: str
         if scenario == "during_write_concurrent":
             _apply_5_concurrent_edits(win)
             assert win.persistence.current_revision == 55
+            assert win.persistence.journal.wait_acknowledged(55, timeout_s=15.0)
 
         expected_out.write_text(project_persistence.dumps_journal(win.pj), encoding="utf-8")
         print("READY", flush=True)
@@ -234,6 +236,7 @@ def _run_sigkill_worker(scenario: str, proj_path_str: str, expected_out_str: str
 
         _apply_5_concurrent_edits(win)
         assert win.persistence.current_revision == 55
+        assert win.persistence.journal.wait_acknowledged(55, timeout_s=15.0)
         expected_out.write_text(project_persistence.dumps_journal(win.pj), encoding="utf-8")
         print("READY", flush=True)
         while True:
@@ -298,6 +301,7 @@ def test_monotonic_revision_and_journal_records_for_events_and_metadata(qapp, tm
         win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.TIME_OFFSET] = dec("1.250")
         win.project_changed()
         assert win.persistence.current_revision == 6
+        assert win.persistence.journal.wait_acknowledged(6, timeout_s=10.0)
 
         jpath = win.persistence.journal.journal_path()
         assert jpath.is_file()
@@ -598,10 +602,14 @@ def test_audit_gap_fixes_integrity_overlay_bcm_and_fsync_latency(qapp, tmp_path:
             win.behaviors_coding_map_creator_signal_addtoproject({"name": "map1", "areas": {"1": {"code": "Call"}}})
         assert win.persistence.current_revision == rev_before + 1
 
-        # 4. Measure 50 single-record fsync appends
+        # 4. Measure 50 single-record fsync appends (non-blocking on GUI thread, fsynced off-thread)
         store = win.get_event_store(OBS_ID)
+        t_gui = time.perf_counter()
         for i in range(50):
             store.insert([dec(f"{30 + i}.000"), "Alice", "Call", "", f"lat_{i}", 0], keep_sorted=True)
+        gui_ms = (time.perf_counter() - t_gui) * 1000.0
+        assert gui_ms < 200.0, f"50 GUI inserts should not block on fsync (took {gui_ms:.1f} ms)"
+        assert win.persistence.journal.wait_acknowledged(win.persistence.current_revision, timeout_s=15.0)
         stats = win.persistence.journal.fsync_stats()
         assert stats["count"] >= 50
         assert stats["median_ms"] > 0.0

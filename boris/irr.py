@@ -27,9 +27,8 @@ from decimal import Decimal as dec
 import numpy as np
 from PySide6.QtWidgets import QInputDialog, QMessageBox
 
-from . import async_workers
+from . import async_workers, db_functions, dialog, observation_operations, project_functions, select_observations, select_subj_behav
 from . import config as cfg
-from . import db_functions, dialog, observation_operations, project_functions, select_observations, select_subj_behav
 from . import utilities as util
 
 

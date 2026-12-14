@@ -45,9 +45,8 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
 )
 
-from . import async_workers
+from . import async_workers, dialog, event_undo, gui_utilities, menu_options, project_functions
 from . import config as cfg
-from . import dialog, event_undo, gui_utilities, menu_options, project_functions
 from . import utilities as util
 
 logger = logging.getLogger(__name__)

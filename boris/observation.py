@@ -46,9 +46,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from . import async_workers
+from . import async_workers, dialog, gui_utilities, plot_data_module, project_functions
 from . import config as cfg
-from . import dialog, gui_utilities, plot_data_module, project_functions
 from . import utilities as util
 from .observation_ui import Ui_Form
 

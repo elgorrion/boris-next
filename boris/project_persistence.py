@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import gzip
 import hashlib
@@ -52,14 +53,13 @@ def sha256_file(path: str | Path) -> str | None:
     return sha256_bytes(p.read_bytes()) if (p := Path(path)).is_file() else None
 
 
-def _journal_default(obj: Any) -> Any:
-    if isinstance(obj, dec):
-        return {_DEC_TAG: str(obj)}
-    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
-
-
 def dumps_journal(record: Any) -> str:
-    return json.dumps(record, default=_journal_default, separators=(",", ":"), allow_nan=True)
+    def _default(obj: Any) -> Any:
+        if isinstance(obj, dec):
+            return {_DEC_TAG: str(obj)}
+        raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+    return json.dumps(record, default=_default, separators=(",", ":"), allow_nan=True)
 
 
 def loads_journal(line: str) -> Any:
@@ -117,84 +117,69 @@ class RecoveryPlan:
         return int(self.records[-1]["revision"]) if self.records else self.loaded_revision
 
 
-@dataclass(slots=True)
-class _SaveJob:
-    target_path: str
-    payload_bytes: bytes
-    compress_gz: bool
-    snapshot_revision: int
-    is_autosave: bool
-    project_id: str
-    base_revision: int
-    base_file_sha256: str | None
-    rekey_from_id: str | None = None
-
-
 def _read_meta(path: Path) -> dict[str, Any] | None:
     try:
-        data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
-        return data if isinstance(data, dict) else None
+        return data if path.is_file() and isinstance(data := json.loads(path.read_text(encoding="utf-8")), dict) else None
     except (OSError, json.JSONDecodeError, ValueError):
         return None
 
 
-def _write_meta(
-    path: Path, project_id: str, project_path: str, saved_rev: int, by_sha: dict[str, int], keep: tuple[str | None, ...] = ()
-) -> None:
+def _write_meta(path: Path, pid: str, proj_path: str, saved_rev: int, by_sha: dict[str, int], keep: tuple[str | None, ...] = ()) -> None:
     if len(by_sha) > MAX_META_HASHES:
         pinned = {k for k in keep if k and k in by_sha}
         ranked = sorted((kv for kv in by_sha.items() if kv[0] not in pinned), key=lambda kv: kv[1], reverse=True)
         by_sha = {**dict(ranked[: max(0, MAX_META_HASHES - len(pinned))]), **{k: by_sha[k] for k in pinned}}
-    _atomic_write_text(
-        path, json.dumps({"project_id": project_id, "project_path": project_path, "saved_revision": saved_rev, "by_sha256": by_sha}, indent=2)
-    )
+    _atomic_write_text(path, json.dumps({"project_id": pid, "project_path": proj_path, "saved_revision": saved_rev, "by_sha256": by_sha}, indent=2))
 
 
 def _parse_journal_lines(path: Path) -> tuple[list[tuple[str, dict[str, Any]]], int]:
-    rows: list[tuple[str, dict[str, Any]]] = []
-    bad = 0
+    rows, bad = [], 0
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
         for raw in fh:
             if not (stripped := raw.strip()):
                 continue
             try:
                 rec = loads_journal(stripped)
-                if isinstance(rec, dict):
-                    rows.append((stripped, rec))
-                else:
-                    bad += 1
+                rows.append((stripped, rec)) if isinstance(rec, dict) else (bad := bad + 1)
             except (json.JSONDecodeError, ValueError, TypeError):
                 bad += 1
     return rows, bad
 
 
 class ProjectJournalWriter:
-    """Single serialized lock-protected JSONL journal writer with per-record fsync durability."""
+    """Single serialized background JSONL journal writer with per-record fsync acknowledgment."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock, self._io_lock = threading.Lock(), threading.Lock()
+        self._q_cond = threading.Condition(self._lock)
         self._project_id, self._project_path, self._base_revision = "", "", 0
         self._base_sha256: str | None = None
         self._fp: Any = None
-        self._meta_initialized = False
+        self._fp_pid, self._meta_initialized_pid = "", ""
+        self._pending: deque[tuple[str, str, int, str | None, int, str]] = deque()
+        self._in_flight, self._stopping = False, False
+        self._queued_revision = self._acked_revision = 0
+        self._writer_thread: threading.Thread | None = None
         self._fsync_ms: deque[float] = deque(maxlen=256)
         self._known_obs_list_ids: dict[str, int] = {}
 
     @property
     def last_fsync_ms(self) -> float | None:
-        return self._fsync_ms[-1] if self._fsync_ms else None
+        with self._lock:
+            return self._fsync_ms[-1] if self._fsync_ms else None
+
+    @property
+    def acknowledged_revision(self) -> int:
+        with self._lock:
+            return self._acked_revision
 
     def fsync_stats(self) -> dict[str, float | int]:
-        samples = sorted(self._fsync_ms)
+        with self._lock:
+            samples, last = sorted(self._fsync_ms), (self._fsync_ms[-1] if self._fsync_ms else 0.0)
         if not samples:
             return {"count": 0, "median_ms": 0.0, "p95_ms": 0.0, "max_ms": 0.0, "last_ms": 0.0}
-        return {
-            "count": len(samples),
-            "median_ms": round(statistics.median(samples), 3),
-            "p95_ms": round(samples[min(len(samples) - 1, int((len(samples) - 1) * 0.95))], 3),
-            "max_ms": round(samples[-1], 3),
-            "last_ms": round(self._fsync_ms[-1], 3),
-        }
+        p95 = samples[min(len(samples) - 1, int((len(samples) - 1) * 0.95))]
+        return {"count": len(samples), "median_ms": round(statistics.median(samples), 3), "p95_ms": round(p95, 3), "max_ms": round(samples[-1], 3), "last_ms": round(last, 3)}
 
     def journal_path(self, project_id: str | None = None) -> Path:
         return journal_dir() / f"{project_id or self._project_id}.jsonl"
@@ -202,25 +187,46 @@ class ProjectJournalWriter:
     def meta_path(self, project_id: str | None = None) -> Path:
         return journal_dir() / f"{project_id or self._project_id}.meta.json"
 
-    def _close_locked(self) -> None:
+    def _close_io_locked(self) -> None:
         if self._fp is not None:
-            try:
+            with contextlib.suppress(OSError):
                 self._fp.close()
-            except OSError:
-                pass
-            self._fp = None
+            self._fp, self._fp_pid = None, ""
+
+    def wait_acknowledged(self, revision: int | None = None, timeout_s: float = 30.0) -> bool:
+        """Wait until queued journal records up to revision (or all queued) are durably fsynced."""
+        deadline = time.monotonic() + timeout_s
+        with self._lock:
+            while (self._pending or self._in_flight) if revision is None else (
+                self._acked_revision < revision and (self._pending or self._in_flight)
+            ):
+                if (rem := deadline - time.monotonic()) <= 0:
+                    return False
+                self._q_cond.wait(timeout=rem)
+            return True if revision is None else self._acked_revision >= revision
 
     def close(self) -> None:
+        self.wait_acknowledged()
         with self._lock:
-            self._close_locked()
+            self._stopping = True
+            self._q_cond.notify_all()
+            thread = self._writer_thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=5.0)
+        with self._io_lock:
+            self._close_io_locked()
 
     def configure(
         self, project_id: str, project_path: str, *, base_revision: int = 0, base_sha256: str | None = None, pj: dict[str, Any] | None = None
     ) -> None:
+        self.wait_acknowledged()
+        with self._io_lock:
+            self._close_io_locked()
+            self._meta_initialized_pid = ""
         with self._lock:
-            self._close_locked()
             self._project_id, self._project_path, self._base_revision = project_id, project_path, base_revision
-            self._base_sha256, self._meta_initialized = base_sha256, False
+            self._base_sha256 = base_sha256
+            self._queued_revision = self._acked_revision = base_revision
             obs_map = pj.get(cfg.OBSERVATIONS, {}) if isinstance(pj, dict) else {}
             self._known_obs_list_ids = {oid: id(obs.get(cfg.EVENTS, [])) for oid, obs in obs_map.items()}
 
@@ -236,45 +242,65 @@ class ProjectJournalWriter:
         if saved_rev is not None:
             cur_saved = saved_rev if reset else max(cur_saved, saved_rev)
         _write_meta(mpath, pid, path, cur_saved, by_sha, tuple(add_hashes or ()))
-        if pid == self._project_id:
-            self._meta_initialized = True
+        self._meta_initialized_pid = pid
 
-    def append(self, revision: int, kind: str, delta: dict[str, Any], obs_id: str = "") -> float | None:
+    def _writer_loop(self) -> None:
+        while True:
+            with self._lock:
+                while not self._pending and not self._stopping:
+                    self._q_cond.wait()
+                if not self._pending and self._stopping:
+                    return
+                item = self._pending.popleft()
+                self._in_flight = True
+            ms = self._write_record(item)
+            with self._lock:
+                if ms is not None:
+                    self._fsync_ms.append(ms)
+                if item[0] == self._project_id:
+                    self._acked_revision = max(self._acked_revision, item[4])
+                self._in_flight = False
+                self._q_cond.notify_all()
+
+    def _write_record(self, item: tuple[str, str, int, str | None, int, str]) -> float | None:
+        pid, path, base_rev, base_sha, _revision, line = item
+        with self._io_lock:
+            try:
+                if self._meta_initialized_pid != pid:
+                    meta = _read_meta(self.meta_path(pid))
+                    reset = bool(meta and base_sha and base_sha not in meta.get("by_sha256", {}) and base_rev == 0)
+                    add = {base_sha: base_rev} if base_sha else None
+                    self._update_meta_locked(pid, path, add_hashes=add, saved_rev=base_rev if reset else None, reset=reset, default_rev=base_rev)
+                if self._fp is None or self._fp_pid != pid:
+                    self._close_io_locked()
+                    jpath = self.journal_path(pid)
+                    jpath.parent.mkdir(parents=True, exist_ok=True)
+                    self._fp, self._fp_pid = open(jpath, "a", encoding="utf-8"), pid  # noqa: SIM115
+                t0 = time.perf_counter()
+                self._fp.write(line)
+                self._fp.flush()
+                os.fsync(self._fp.fileno())
+                return (time.perf_counter() - t0) * 1000.0
+            except OSError as exc:
+                logger.warning("Crash-recovery journal write failed (%s): %s", pid, exc)
+                self._close_io_locked()
+                return None
+
+    def append(self, revision: int, kind: str, delta: dict[str, Any], obs_id: str = "") -> None:
+        """Enqueue one immutable JSONL delta record onto the single serialized writer thread (non-blocking)."""
         if not self._project_path or not self._project_id or sync_save_enabled():
-            return None
-        line = (
-            dumps_journal(
-                {
-                    "project_id": self._project_id,
-                    "project_path": self._project_path,
-                    "base_revision": self._base_revision,
-                    "revision": revision,
-                    "kind": kind,
-                    "obs_id": obs_id,
-                    "delta": delta,
-                }
-            )
-            + "\n"
-        )
+            return
+        pid, path, base_rev, base_sha = self._project_id, self._project_path, self._base_revision, self._base_sha256
+        rec = {"project_id": pid, "project_path": path, "base_revision": base_rev, "revision": revision, "kind": kind, "obs_id": obs_id, "delta": delta}
+        line = dumps_journal(rec) + "\n"
         with self._lock:
-            if not self._meta_initialized:
-                meta = _read_meta(self.meta_path(self._project_id))
-                reset = bool(meta and self._base_sha256 and self._base_sha256 not in meta.get("by_sha256", {}) and self._base_revision == 0)
-                add = {self._base_sha256: self._base_revision} if self._base_sha256 else None
-                self._update_meta_locked(
-                    self._project_id, self._project_path, add_hashes=add, saved_rev=self._base_revision if reset else None, reset=reset, default_rev=self._base_revision
-                )
-            if self._fp is None:
-                jpath = self.journal_path(self._project_id)
-                jpath.parent.mkdir(parents=True, exist_ok=True)
-                self._fp = open(jpath, "a", encoding="utf-8")  # noqa: SIM115
-            t0 = time.perf_counter()
-            self._fp.write(line)
-            self._fp.flush()
-            os.fsync(self._fp.fileno())
-            ms = (time.perf_counter() - t0) * 1000.0
-            self._fsync_ms.append(ms)
-            return ms
+            self._pending.append((pid, path, base_rev, base_sha, revision, line))
+            self._queued_revision = max(self._queued_revision, revision)
+            if self._writer_thread is None or not self._writer_thread.is_alive():
+                self._stopping = False
+                self._writer_thread = threading.Thread(target=self._writer_loop, name="boris-journal-writer", daemon=True)
+                self._writer_thread.start()
+            self._q_cond.notify()
 
     def build_metadata_delta(self, pj: dict[str, Any]) -> dict[str, Any]:
         """Build compact metadata delta omitting unchanged observation event lists."""
@@ -293,15 +319,11 @@ class ProjectJournalWriter:
                 new_ev[oid] = ev
         self._known_obs_list_ids = {oid: id(obs.get(cfg.EVENTS, [])) for oid, obs in obs_map.items()}
         delta: dict[str, Any] = {"top_level": {k: v for k, v in pj.items() if k != cfg.OBSERVATIONS}, "obs_order": list(obs_map), "observations_meta": obs_meta}
-        if new_ev:
-            delta["new_obs_events"] = new_ev
-        if renamed:
-            delta["renamed_obs"] = renamed
-        return delta
+        return {**delta, **({"new_obs_events": new_ev} if new_ev else {}), **({"renamed_obs": renamed} if renamed else {})}
 
     def record_precommit_hash(self, pid: str, path: str, digest: str, snap_rev: int, base_rev: int, base_sha: str | None) -> None:
         """Atomically record digest -> snap_rev in meta.json BEFORE QSaveFile.commit()."""
-        with self._lock:
+        with self._io_lock:
             add = {digest: snap_rev}
             if base_sha:
                 meta = _read_meta(self.meta_path(pid))
@@ -311,29 +333,31 @@ class ProjectJournalWriter:
 
     def finalize_commit(self, pid: str, path: str, digest: str, snap_rev: int, *, rekey_from_id: str | None = None) -> None:
         """Update saved_revision and retire ONLY journal records with revision <= snap_rev."""
-        with self._lock:
+        self.wait_acknowledged()
+        with self._io_lock:
             is_rekey = rekey_from_id is not None
             self._update_meta_locked(pid, path, add_hashes={digest: snap_rev}, saved_rev=snap_rev, reset=is_rekey)
-            if pid == self._project_id:
-                self._close_locked()
-                self._base_sha256 = digest
+            if pid == self._fp_pid:
+                self._close_io_locked()
             if is_rekey:
                 self.journal_path(pid).unlink(missing_ok=True)
                 if rekey_from_id != pid:
-                    if rekey_from_id == self._project_id:
-                        self._close_locked()
+                    if rekey_from_id == self._fp_pid:
+                        self._close_io_locked()
                     self.journal_path(rekey_from_id).unlink(missing_ok=True)
-                return
-            if not (jpath := self.journal_path(pid)).is_file():
-                return
-            rows, _ = _parse_journal_lines(jpath)
-            remaining = [line + "\n" for line, rec in rows if int(rec.get("revision", 0)) > snap_rev]
-            _atomic_write_text(jpath, "".join(remaining)) if remaining else jpath.unlink(missing_ok=True)
-
-    def discard_journal(self, pid: str, path: str, file_sha: str | None, revision: int = 0) -> None:
+            elif (jpath := self.journal_path(pid)).is_file():
+                rows, _ = _parse_journal_lines(jpath)
+                remaining = [line + "\n" for line, rec in rows if int(rec.get("revision", 0)) > snap_rev]
+                _atomic_write_text(jpath, "".join(remaining)) if remaining else jpath.unlink(missing_ok=True)
         with self._lock:
             if pid == self._project_id:
-                self._close_locked()
+                self._base_sha256 = digest
+
+    def discard_journal(self, pid: str, path: str, file_sha: str | None, revision: int = 0) -> None:
+        self.wait_acknowledged()
+        with self._io_lock:
+            if pid == self._fp_pid:
+                self._close_io_locked()
             self.journal_path(pid).unlink(missing_ok=True)
             if file_sha:
                 self._update_meta_locked(pid, path, add_hashes={file_sha: revision}, saved_rev=revision, reset=True)
@@ -375,13 +399,10 @@ def inspect_recovery(project_path: str, loaded_pj: dict[str, Any] | None = None)
     parts = [
         f"{len(shown)} unmerged change(s) (rev {shown[0]['revision']}..{shown[-1]['revision']}, base rev {loaded_rev})",
         "Operations: " + ", ".join(f"{k.replace('event_', '')}: {n}" for k, n in sorted(counts.items())),
+        *(f"Observations: {', '.join(obs_ids)}" for _ in (() if not obs_ids else (1,))),
+        *(f"Ignored {corrupted} incomplete trailing journal line(s)" for _ in (() if not corrupted else (1,))),
+        *("WARNING: project file on disk was modified outside BORIS" for _ in (() if not external_mod else (1,))),
     ]
-    if obs_ids:
-        parts.append(f"Observations: {', '.join(obs_ids)}")
-    if corrupted:
-        parts.append(f"Ignored {corrupted} incomplete trailing journal line(s)")
-    if external_mod:
-        parts.append("WARNING: project file on disk was modified outside BORIS")
     return RecoveryPlan(pid, project_path, loaded_rev, pending, external_mod, corrupted, "; ".join(parts))
 
 
@@ -398,18 +419,15 @@ def apply_recovery(pj: dict[str, Any], plan: RecoveryPlan) -> int:
             top_level = delta.get("top_level", {})
             for key in [k for k in pj if k != cfg.OBSERVATIONS and k not in top_level]:
                 del pj[key]
-            for key, val in top_level.items():
-                pj[key] = copy.deepcopy(val)
+            pj.update({k: copy.deepcopy(v) for k, v in top_level.items()})
             old_obs, obs_meta = pj.get(cfg.OBSERVATIONS, {}), delta.get("observations_meta", {})
             new_ev, renamed = delta.get("new_obs_events", {}), delta.get("renamed_obs", {})
             pj[cfg.OBSERVATIONS] = {
                 oid: {
                     **copy.deepcopy(obs_meta[oid]),
                     cfg.EVENTS: (
-                        copy.deepcopy(new_ev[oid])
-                        if oid in new_ev
-                        else old_obs[renamed[oid]].get(cfg.EVENTS, [])
-                        if oid in renamed and renamed[oid] in old_obs
+                        copy.deepcopy(new_ev[oid]) if oid in new_ev
+                        else old_obs[renamed[oid]].get(cfg.EVENTS, []) if oid in renamed and renamed[oid] in old_obs
                         else old_obs.get(oid, {}).get(cfg.EVENTS, [])
                     ),
                 }
@@ -440,12 +458,10 @@ def apply_recovery(pj: dict[str, Any], plan: RecoveryPlan) -> int:
 
 def _change_to_journal_record(store: event_store_mod.EventStore, change: event_store_mod.EventChange) -> tuple[str, dict[str, Any]]:
     k = change.kind
-    if k == "insert":
-        return "event_insert", {"indices": list(change.indices), "rows": [list(r) for r in change.new_rows]}
+    if k in ("insert", "replace"):
+        return f"event_{k}", {"indices": list(change.indices), "rows": [list(r) for r in change.new_rows]}
     if k == "delete":
         return "event_delete", {"indices": list(change.indices)}
-    if k == "replace":
-        return "event_replace", {"indices": list(change.indices), "rows": [list(r) for r in change.new_rows]}
     if k == "move":
         return "event_move", {"old_index": change.indices[0], "new_index": change.indices[1], "row": list(change.new_rows[0])}
     if k == "sort":
@@ -555,10 +571,8 @@ class ProjectSaveCoordinator(QObject):
 
     def _stop_autosave_timers(self) -> None:
         for timer in (self._idle_timer, self._max_timer):
-            try:
+            with contextlib.suppress(RuntimeError):
                 timer.stop()
-            except RuntimeError:
-                pass
 
     def _on_autosave_timeout(self) -> None:
         self._stop_autosave_timers()
@@ -586,14 +600,14 @@ class ProjectSaveCoordinator(QObject):
         if is_rekey:
             self.flush_and_wait()
         snap_rev = self.current_revision
-        job = _SaveJob(
+        job = (
             target_path, payload_bytes, compress_gz, snap_rev, is_autosave, new_pid,
             snap_rev if is_rekey else self.base_revision, None if is_rekey else self.base_file_sha256,
             self.project_id if (is_rekey and self.project_id != new_pid) else None,
         )
         with self._cond:
-            if job.is_autosave:
-                kept = deque(j for j in self._pending_jobs if not (j.is_autosave and j.target_path == job.target_path))
+            if is_autosave:
+                kept = deque(j for j in self._pending_jobs if not (j[4] and j[0] == target_path))
                 self._in_flight -= len(self._pending_jobs) - len(kept)
                 self._pending_jobs = kept
             self._pending_jobs.append(job)
@@ -632,21 +646,22 @@ class ProjectSaveCoordinator(QObject):
             self._in_flight = max(0, self._in_flight - 1)
             self._cond.notify_all()
 
-    def _execute_job(self, job: _SaveJob) -> None:
+    def _execute_job(self, job: tuple[Any, ...]) -> None:
+        target_path, payload_bytes, compress_gz, snap_rev, is_autosave, pid, base_rev, base_sha, rekey_from_id = job
         try:
-            file_bytes = gzip.compress(job.payload_bytes, compresslevel=9) if job.compress_gz else job.payload_bytes
+            file_bytes = gzip.compress(payload_bytes, compresslevel=9) if compress_gz else payload_bytes
             digest = sha256_bytes(file_bytes)
-            self.journal.record_precommit_hash(job.project_id, job.target_path, digest, job.snapshot_revision, job.base_revision, job.base_file_sha256)
-            atomic_write_qsavefile(job.target_path, file_bytes, save_file_cls=self.save_file_cls)
+            self.journal.record_precommit_hash(pid, target_path, digest, snap_rev, base_rev, base_sha)
+            atomic_write_qsavefile(target_path, file_bytes, save_file_cls=self.save_file_cls)
             if self.after_commit_hook is not None:
-                self.after_commit_hook(job.snapshot_revision)
-            self.journal.finalize_commit(job.project_id, job.target_path, digest, job.snapshot_revision, rekey_from_id=job.rekey_from_id)
-            self._finish_job(completed=(job.target_path, job.snapshot_revision, digest, job.is_autosave))
-            self.save_completed.emit(job.target_path, job.snapshot_revision, job.is_autosave)
+                self.after_commit_hook(snap_rev)
+            self.journal.finalize_commit(pid, target_path, digest, snap_rev, rekey_from_id=rekey_from_id)
+            self._finish_job(completed=(target_path, snap_rev, digest, is_autosave))
+            self.save_completed.emit(target_path, snap_rev, is_autosave)
         except Exception as exc:  # noqa: BLE001
-            logger.error("Background project save failed for %s: %s", job.target_path, exc)
-            self._finish_job(error=(job.target_path, job.snapshot_revision, str(exc), type(exc)))
-            self.save_failed.emit(job.target_path, job.snapshot_revision, str(exc), job.is_autosave)
+            logger.error("Background project save failed for %s: %s", target_path, exc)
+            self._finish_job(error=(target_path, snap_rev, str(exc), type(exc)))
+            self.save_failed.emit(target_path, snap_rev, str(exc), is_autosave)
 
     def _apply_completed_results(self, *_args: Any) -> None:
         with self._cond:
@@ -679,7 +694,7 @@ class ProjectSaveCoordinator(QObject):
         logger.warning("Project save failed (%s): %s", target_path, error_msg)
 
     def flush_and_wait(self, timeout_s: float = 30.0) -> tuple[bool, str]:
-        """Synchronously wait for all queued/in-flight saves to commit and deliver completion state."""
+        """Synchronously wait for all queued/in-flight saves and journal appends to commit."""
         deadline = time.monotonic() + timeout_s
         with self._cond:
             while self._in_flight > 0:
@@ -688,6 +703,8 @@ class ProjectSaveCoordinator(QObject):
                 self._cond.wait(timeout=remaining)
             err = self._last_error
         self._apply_completed_results()
+        if not self.journal.wait_acknowledged(timeout_s=max(0.1, deadline - time.monotonic())):
+            return False, "Timed out waiting for journal acknowledgment"
         return (False, err[2]) if err is not None else (True, "")
 
     def shutdown(self) -> None:

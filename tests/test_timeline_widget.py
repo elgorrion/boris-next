@@ -429,3 +429,223 @@ def test_core_show_plot_widget_and_update_realtime_plot_integration(qapp):
 
     win.plot_events.close()
     assert len(store._listeners) == 0
+
+
+def test_f1_drag_identity_after_mid_drag_insert_and_rebind(qapp):
+    """F1: mid-drag insertion keeps moving the selected row; rebind or deletion cancels drag."""
+    obs_id = "obs_f1"
+    events = [
+        [dec("110.000"), "A", "RUN", "fast", "start", 250],
+        [dec("120.000"), "A", "RUN", "fast", "stop", 500],
+    ]
+    store = EventStore(events, cfg.MEDIA)
+
+    class _Win(QObject):
+        def __init__(self, st: EventStore, ev: list) -> None:
+            super().__init__()
+            self.observationId, self.playerType = obs_id, cfg.MEDIA
+            self.projectChanged = self.project = False
+            self.pj = {
+                cfg.OBSERVATIONS: {
+                    obs_id: {
+                        cfg.EVENTS: ev,
+                        cfg.TYPE: cfg.MEDIA,
+                        cfg.TIME_OFFSET: dec("100.000"),
+                        cfg.FILE: {"1": ["clip.mp4"]},
+                        cfg.MEDIA_INFO: {cfg.FPS: {"clip.mp4": 25.0}, cfg.LENGTH: {"clip.mp4": 60.0}},
+                    }
+                }
+            }
+            self._st = st
+
+        def get_event_store(self, _oid=None):
+            return self._st
+
+        def project_changed(self):
+            self.projectChanged = True
+
+        def _timeline_seek(self, _t):
+            pass
+
+        def _timeline_commit_edit(self, idx, t):
+            core.MainWindow._timeline_commit_edit(self, idx, t)
+
+    win = _Win(store, events)
+    stack = event_undo.init_undo_stack(win)
+
+    w = TimelineWidget()
+    w.resize(800, 240)
+    w.state_events_list = ["RUN"]
+    core.MainWindow._bind_timeline_widget(win, w)
+    w.set_view_range(100.0, 140.0)
+
+    # 1) Insert intruder before A/RUN mid-drag -> A/RUN moves to ~115s, B/TAP untouched at 101s
+    y0 = _lane_center_y(w, 0)
+    w.mousePressEvent(_mouse_event(QEvent.Type.MouseButtonPress, w.time_to_x(110.0), y0, Qt.MouseButton.LeftButton))
+    w.mouseMoveEvent(_mouse_event(QEvent.Type.MouseMove, w.time_to_x(115.0), y0, Qt.MouseButton.LeftButton))
+    store.insert([dec("101.000"), "B", "TAP", "", "intruder", 25], keep_sorted=True)
+    w.mouseReleaseEvent(_mouse_event(QEvent.Type.MouseButtonRelease, w.time_to_x(115.0), y0, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton))
+
+    assert stack.count() == 1
+    assert store.events[0][:3] == [dec("101.000"), "B", "TAP"]
+    assert store.events[0][5] == 25
+    assert store.events[1][1:3] == ["A", "RUN"]
+    assert abs(store.events[1][0] - dec("115.000")) <= dec("0.100")
+    stack.undo()
+    assert store.events[0][:3] == [dec("101.000"), "B", "TAP"]
+    assert store.events[1][:3] == [dec("110.000"), "A", "RUN"]
+
+    # 2) Rebind store mid-drag -> drag cancelled cleanly, Z/JUMP never touched
+    events2 = [[dec("103.000"), "Z", "JUMP", "", "", cfg.NA]]
+    store2 = EventStore(events2, cfg.MEDIA)
+    w.set_view_range(100.0, 140.0)
+    run_lane = w._cached_lanes.index(("A", "RUN", "")) if ("A", "RUN", "") in w._cached_lanes else 0
+    w._ensure_visible_data(w._geometry_metrics()[2])
+    run_lane = w._cached_lanes.index(("A", "RUN", ""))
+    y_run = _lane_center_y(w, run_lane)
+    w.mousePressEvent(_mouse_event(QEvent.Type.MouseButtonPress, w.time_to_x(110.0), y_run, Qt.MouseButton.LeftButton))
+    w.mouseMoveEvent(_mouse_event(QEvent.Type.MouseMove, w.time_to_x(115.0), y_run, Qt.MouseButton.LeftButton))
+    assert w._drag_mode == "event"
+    win._st = store2
+    win.pj[cfg.OBSERVATIONS][obs_id][cfg.EVENTS] = events2
+    core.MainWindow._bind_timeline_widget(win, w)
+    assert w._drag_mode is None
+    w.mouseReleaseEvent(_mouse_event(QEvent.Type.MouseButtonRelease, w.time_to_x(115.0), y_run, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton))
+    assert store2.events[0][0] == dec("103.000")
+    assert stack.count() == 1
+
+    # 3) Deleting dragged row mid-drag cancels drag cleanly
+    w.set_view_range(100.0, 140.0)
+    y_z = _lane_center_y(w, 0)
+    w.mousePressEvent(_mouse_event(QEvent.Type.MouseButtonPress, w.time_to_x(103.0), y_z, Qt.MouseButton.LeftButton))
+    w.mouseMoveEvent(_mouse_event(QEvent.Type.MouseMove, w.time_to_x(108.0), y_z, Qt.MouseButton.LeftButton))
+    assert w._drag_mode == "event"
+    store2.delete_indices([0])
+    assert w._drag_mode is None
+    w.close()
+
+
+def test_f2_unsorted_dense_lanes_no_id_aliasing_crash(qapp):
+    """F2: dense reversed unsorted rows (with and without NaN) never raise IndexError or cross-alias lanes."""
+    for add_nan in (False, True):
+        rows = [[dec(i), "A", "RUN", "", ""] for i in reversed(range(10, 110))]
+        rows += [[dec(i), "B", "TAP", "", ""] for i in reversed(range(210, 510))]
+        if add_nan:
+            rows.append([dec("NaN"), "B", "TAP", "", ""])
+        store = EventStore(rows, cfg.MEDIA)
+        w = TimelineWidget()
+        w.resize(320, 140)
+        w.state_events_list = ["RUN"]
+        w.set_event_store(store)
+        for k in range(50):
+            w.set_view_range(k / 10, 620 + k / 10)
+            w._ensure_visible_data(w._geometry_metrics()[2])
+            for s, e, _ in w._cached_state_spans.get(("A", "RUN", ""), []):
+                assert 0.0 <= float(s) < 200.0 and 0.0 <= float(e) < 200.0
+            for t in w._cached_points.get(("B", "TAP", ""), []):
+                assert 210.0 <= float(t) <= 509.0
+        w.set_view_range(0.0, 30.0)
+        w._ensure_visible_data(w._geometry_metrics()[2])
+        for s, e, _ in w._cached_state_spans.get(("A", "RUN", ""), []):
+            assert 10.0 <= float(s) <= 30.0 and 10.0 <= float(e) <= 31.0
+        w.close()
+
+
+def test_f3_timeline_edit_rejects_duplicate_and_recomputes_media_frame(qapp):
+    """F3: timeline commit rejects duplicate (time, subject, code) and recomputes MEDIA frame index."""
+    obs_id = "obs_f3"
+    events = [
+        [dec("110.000"), "A", "RUN", "fast", "start", 250],
+        [dec("120.000"), "A", "RUN", "fast", "stop", 500],
+    ]
+    store = EventStore(events, cfg.MEDIA)
+
+    class _Win(QObject):
+        def __init__(self) -> None:
+            super().__init__()
+            self.observationId, self.playerType = obs_id, cfg.MEDIA
+            self.projectChanged = self.project = False
+            self.pj = {
+                cfg.OBSERVATIONS: {
+                    obs_id: {
+                        cfg.EVENTS: events,
+                        cfg.TYPE: cfg.MEDIA,
+                        cfg.TIME_OFFSET: dec("100.000"),
+                        cfg.FILE: {"1": ["clip_a.mp4", "clip_b.mp4"]},
+                        cfg.MEDIA_INFO: {
+                            cfg.FPS: {"clip_a.mp4": 25.0, "clip_b.mp4": 30.0},
+                            cfg.LENGTH: {"clip_a.mp4": 1200.0, "clip_b.mp4": 60.0},
+                        },
+                    }
+                }
+            }
+
+        def get_event_store(self, _oid=None):
+            return store
+
+        def project_changed(self):
+            self.projectChanged = True
+
+    win = _Win()
+    stack = event_undo.init_undo_stack(win)
+
+    # Dropping START onto STOP at 120s is rejected (0 duplicate rows, 0 undo commands)
+    core.MainWindow._timeline_commit_edit(win, 0, dec("120.000"))
+    assert stack.count() == 0
+    assert [r[0] for r in store.events] == [dec("110.000"), dec("120.000")]
+    assert [r[5] for r in store.events] == [250, 500]
+
+    # Moving START to 115s (+100s offset -> 15s local * 25 fps = frame 375)
+    core.MainWindow._timeline_commit_edit(win, 0, dec("115.000"))
+    assert stack.count() == 1
+    assert store.events[0][0] == dec("115.000")
+    assert store.events[0][5] == 375
+
+    # Undo restores original timestamp and frame 250
+    stack.undo()
+    assert store.events[0][0] == dec("110.000")
+    assert store.events[0][5] == 250
+
+    # Moving into second playlist clip (1302s -> 1202s local -> 2s into clip_b at 30 fps = frame 60)
+    core.MainWindow._timeline_commit_edit(win, 0, dec("1302.000"))
+    assert store.events[1][0] == dec("1302.000")
+    assert store.events[1][5] == 60
+
+
+def test_f9_dense_render_after_single_row_edit_p95_under_8ms(qapp):
+    """F9: alternating row 0 replace before each 100k zoomed-out 1920x300 render stays < 8ms p95 locally."""
+    import gc
+
+    events = [
+        [dec(f"{i * 0.05:.3f}"), f"S{(i % 10) % 2}", f"STATE_{i % 10}" if (i % 10) < 5 else f"POINT_{i % 10}", "m1" if (i % 4 == 0) else "", ""]
+        for i in range(100_000)
+    ]
+    store = EventStore(events, cfg.MEDIA)
+    w = TimelineWidget()
+    w.resize(1920, 300)
+    w.state_events_list = [f"STATE_{i}" for i in range(5)]
+    w.set_event_store(store)
+    w.show()
+    qapp.processEvents()
+
+    img = QImage(1920, 300, QImage.Format.Format_ARGB32)
+    w.set_view_range(0.0, 5000.0)
+    w.render(img)
+    gc.collect()
+
+    times_ms = []
+    for k in range(25):
+        row = store.events[0][:]
+        row[0] = dec("0.001") if (k & 1) else dec("0.000")
+        store.replace(0, row, keep_sorted=True)
+        w.set_view_range(0.0 + k * 0.5, 5000.0 + k * 0.5)
+        t0 = time.perf_counter()
+        w.render(img)
+        times_ms.append((time.perf_counter() - t0) * 1000.0)
+
+    times_ms.sort()
+    p95 = times_ms[int(0.95 * (len(times_ms) - 1))]
+    print(f"\n[F9 100k post-edit render] min={times_ms[0]:.2f}ms median={times_ms[12]:.2f}ms p95={p95:.2f}ms")
+    limit_ms = 20.0 if os.environ.get("CI") else 8.0
+    assert p95 < limit_ms, f"Post-edit 100k zoomed-out p95={p95:.2f}ms >= {limit_ms:.1f}ms (all={times_ms})"
+    w.close()

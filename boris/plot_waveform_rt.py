@@ -22,29 +22,27 @@ class Plot_waveform_RT(QWidget):
         self.setWindowTitle("Waveform")
         self.hidden, self.interval, self.time_mem, self.cursor_color = False, 60, -1, cfg.REALTIME_PLOT_CURSOR_COLOR
         pg.setConfigOptions(antialias=False)
-        self.plot_widget = pg.PlotWidget()
-        self.plot_widget.setBackground(None)
-        self.plot_widget.showGrid(x=True, y=False, alpha=0.25)
-        self.plot_widget.setLabel("bottom", "Time", units="s")
-        self.plot_widget.setClipToView(True)
-        self.plot_widget.setAutoVisible(y=True)
-        self.curve = self.plot_widget.plot([], [], pen=pg.mkPen(width=1))
+        self.plot_widget = pw = pg.PlotWidget()
+        pw.setBackground(None)
+        pw.showGrid(x=True, y=False, alpha=0.25)
+        pw.setLabel("bottom", "Time", units="s")
+        pw.setClipToView(True)
+        pw.setAutoVisible(y=True)
+        self.curve = pw.plot([], [], pen=pg.mkPen(width=1))
         self.cursor_line = pg.InfiniteLine(angle=90, movable=False, pen=pg.mkPen(self.cursor_color, width=1))
-        self.plot_widget.addItem(self.cursor_line)
+        pw.addItem(self.cursor_line)
         self.cursor_line.hide()
         layout, bar, nf = QVBoxLayout(self), QHBoxLayout(), Qt.FocusPolicy.NoFocus
-        layout.addWidget(self.plot_widget)
-        bar.addWidget(QLabel("Time interval"))
-        bar.addWidget(QPushButton("+", self, clicked=lambda: self.time_interval_changed(1), focusPolicy=nf))
-        bar.addWidget(QPushButton("-", self, clicked=lambda: self.time_interval_changed(-1), focusPolicy=nf))
+        layout.addWidget(pw)
+        for w in (QLabel("Time interval"), QPushButton("+", self, clicked=lambda: self.time_interval_changed(1), focusPolicy=nf), QPushButton("-", self, clicked=lambda: self.time_interval_changed(-1), focusPolicy=nf)):
+            bar.addWidget(w)
         bar.addStretch()
         layout.addLayout(bar)
         self.installEventFilter(self)
-        self._x_axis = self.plot_widget.getAxis("bottom")
-        self.frame_rate, self.media_length, self.waveform_max = 0, 0.0, 1.0
-        self.media_path = self.wav_file_path = ""
-        self.pyramid: audio_stream.AudioPeakPyramid | None = None
+        self._x_axis, self.frame_rate, self.media_length, self.waveform_max = pw.getAxis("bottom"), 0, 0.0, 1.0
+        self.media_path, self.wav_file_path, self.pyramid = "", "", None
         self.loader = audio_stream.AudioPeakLoader(self)
+        self.loader.metadata_ready.connect(self._on_metadata_ready)
         self.loader.peaks_updated.connect(self._on_peaks_updated)
 
     def cancel(self) -> None:
@@ -62,18 +60,25 @@ class Plot_waveform_RT(QWidget):
             return True
         return False
 
+    def _on_metadata_ready(self, info: audio_stream.AudioStreamInfo) -> None:
+        self.frame_rate = info.sample_rate
+        self.media_length = max(self.media_length, info.timeline_end_s)
+
     def load_media(self, media_path: str, ffmpeg_bin: str = "ffmpeg", *, cache_dir: str | None = None, stream_idx: int = 0) -> dict:
         self.cancel()
-        self.pyramid = None
+        self.pyramid, self.frame_rate, self.media_length = None, 0, 0.0
         if not media_path or not Path(media_path).is_file():
             return {"error": f"File not found: {media_path}"}
         info = self.loader.start(media_path, ffmpeg_bin or "ffmpeg", cache_dir=cache_dir, stream_idx=stream_idx)
-        if not info.has_audio or info.sample_rate <= 0:
+        if not info.has_audio:
             return {"error": f"unknown format for file {media_path}"}
-        self.frame_rate = info.sample_rate
-        self.media_length = self.pyramid.duration_s if (self.pyramid and self.pyramid.complete) else max(info.duration_s, self.pyramid.duration_s if self.pyramid else 0.0)
         self.media_path = self.wav_file_path = str(media_path)
-        return {"media_length": self.media_length, "frame_rate": self.frame_rate}
+        if info.sample_rate > 0:
+            self._on_metadata_ready(info)
+            if self.pyramid and self.pyramid.complete:
+                self.media_length = self.pyramid.duration_s
+            return {"media_length": self.media_length, "frame_rate": self.frame_rate}
+        return {"media_length": 0.0, "frame_rate": 0, "pending": True}
 
     def load_wav(self, wav_file_path: str, ffmpeg_bin: str = "ffmpeg", cache_dir: str | None = None) -> dict:
         return self.load_media(wav_file_path, ffmpeg_bin=ffmpeg_bin, cache_dir=cache_dir)
@@ -110,8 +115,7 @@ class Plot_waveform_RT(QWidget):
         self.time_mem = current_time
         if current_time is None or self.pyramid is None or self.frame_rate <= 0:
             self.curve.setData([], [])
-            self.cursor_line.hide()
-            return
+            return self.cursor_line.hide()
         half = self.interval / 2.0
         start_time = max(0.0, float(current_time) - half)
         max_end = self.media_length if self.media_length > start_time else start_time + self.interval
@@ -120,8 +124,7 @@ class Plot_waveform_RT(QWidget):
         times, mins, maxs = self.pyramid.slice_window(start_time, end_time, width_px=max(200, int(self.plot_widget.width())))
         if times.size == 0:
             self.curve.setData([], [])
-            self.cursor_line.hide()
-            return
+            return self.cursor_line.hide()
         y = np.empty(times.size * 2, dtype=np.float32)
         y[0::2], y[1::2] = mins, maxs
         self.curve.setData(np.repeat(times, 2), y)

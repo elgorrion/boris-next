@@ -223,25 +223,36 @@ def test_ultrasonic_96khz_and_zero_scipy_subprocess(tmp_path):
     ])
 
     probe = f"""
-import sys
+import sys, time
 import numpy as np
+from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtWidgets import QApplication
 from boris import audio_stream
 from boris.plot_spectrogram_rt import Plot_spectrogram_RT
 from boris.plot_waveform_rt import Plot_waveform_RT
+
+def _spin(pred, timeout_s=10.0):
+    deadline = time.perf_counter() + timeout_s
+    loop = QEventLoop()
+    while time.perf_counter() < deadline:
+        if pred():
+            return True
+        QTimer.singleShot(10, loop.quit)
+        loop.exec()
+    return bool(pred())
 
 assert "scipy" not in sys.modules, "scipy must not be imported by audio_stream or RT plots"
 app = QApplication([])
 sp = Plot_spectrogram_RT()
 res = sp.load_media({str(clip)!r}, {FFMPEG!r})
 assert "error" not in res, res
-assert sp.frame_rate == 96000
+assert _spin(lambda: sp.frame_rate == 96000)
 assert sp.sb_freq_max.maximum() == 48000
 assert sp.sb_freq_max.value() == 48000
 
 sp.interval = 2
 sp.plot_spectro(1.0, force_plot=True)
-assert sp._last_freqs is not None and sp._last_sxx is not None
+assert _spin(lambda: sp._last_freqs is not None and sp._last_sxx is not None)
 assert sp._last_freqs[-1] == 48000.0
 peak_hz = float(sp._last_freqs[int(np.argmax(sp._last_sxx.mean(axis=1)))])
 assert abs(peak_hz - 32000.0) < 400.0, f"Expected 32kHz peak, got {{peak_hz}}"
@@ -409,3 +420,324 @@ def test_cache_key_invalidation_and_corrupt_cache_recovery(qapp, tmp_path):
     loader.start(clip, FFMPEG, cache_dir=cache_dir)
     assert _spin_until(lambda: bool(done), timeout_s=10.0)
     assert audio_stream.AudioPeakPyramid.load_cache(cache_path) is not None
+
+
+def test_f4_timeline_audio_strip_aligns_to_playlist_clip_start(qapp, tmp_path):
+    """F4: timeline audio strip places playlist clip B at offset + sum(prior_durations), not at observation origin."""
+    from decimal import Decimal as dec
+
+    from boris.core import MainWindow
+
+    clip_a = tmp_path / "clip_a.flac"
+    clip_b = tmp_path / "clip_b.flac"
+    _run_ffmpeg(["-f", "lavfi", "-i", "sine=frequency=500:sample_rate=48000:duration=2", "-c:a", "flac", str(clip_a)])
+    _run_ffmpeg(["-f", "lavfi", "-i", "sine=frequency=1200:sample_rate=48000:duration=2", "-c:a", "flac", str(clip_b)])
+
+    tl = TimelineWidget()
+    tl.resize(800, 240)
+    tl._time_offset = dec("100.000")
+    wf_a, wf_b = Plot_waveform_RT(), Plot_waveform_RT()
+    playlist = [{"filename": str(clip_a)}, {"filename": str(clip_b)}]
+    dw0 = SimpleNamespace(player=SimpleNamespace(playlist=playlist, playlist_pos=1, time_pos=1.0), media_durations=[1200000, 2000])
+
+    stub = SimpleNamespace(
+        ffmpeg_bin=FFMPEG,
+        ffmpeg_cache_dir=str(tmp_path / "f4_cache"),
+        playerType=cfg.MEDIA,
+        observationId="obs1",
+        pj={
+            cfg.OBSERVATIONS: {
+                "obs1": {
+                    cfg.TYPE: cfg.MEDIA,
+                    cfg.TIME_OFFSET: dec("100.000"),
+                    cfg.FILE: {"1": [str(clip_a), str(clip_b)]},
+                    cfg.MEDIA_INFO: {cfg.PLAYER_PLOT_DISPLAY: {str(clip_a): cfg.WAVEFORM_PLOT, str(clip_b): cfg.WAVEFORM_PLOT}},
+                }
+            }
+        },
+        dw_player=[dw0],
+        waveform={str(clip_a): wf_a, str(clip_b): wf_b},
+        spectro={},
+        plot_events=tl,
+        actionShow_the_sound_waveform=SimpleNamespace(isChecked=lambda: True),
+        actionShow_spectrogram=SimpleNamespace(isChecked=lambda: False),
+        update_realtime_plot=lambda: None,
+    )
+    stub.current_media_path = lambda p=0: MainWindow.current_media_path(stub, p)
+    stub.getLaps = lambda p=0: MainWindow.getLaps(stub, p)
+    stub._audio_cache_dir = lambda: MainWindow._audio_cache_dir(stub)
+    stub._on_waveform_peaks_ready = lambda mp, pyr: MainWindow._on_waveform_peaks_ready(stub, mp, pyr)
+    stub._sync_timeline_audio_peaks = lambda: MainWindow._sync_timeline_audio_peaks(stub)
+    wf_b.peaks_ready.connect(lambda pyr: stub._on_waveform_peaks_ready(str(clip_b), pyr))
+
+    assert stub.getLaps() == dec("1201.000")
+    MainWindow.plot_timer_out(stub)
+    assert _spin_until(lambda: wf_b.pyramid is not None and wf_b.pyramid.complete, timeout_s=10.0)
+    assert tl._audio_start_s == pytest.approx(1300.0, abs=1e-6)
+
+    def _count_blue(v0: float, v1: float) -> int:
+        tl.set_view_range(v0, v1)
+        img = tl.grab().toImage()
+        cnt = 0
+        for x in range(150, 792):
+            for y in range(25, 55):
+                if img.pixelColor(x, y).name().lower() == "#3b82f6":
+                    cnt += 1
+        return cnt
+
+    assert _count_blue(1300.0, 1302.0) > 100
+    assert _count_blue(100.0, 102.0) == 0
+
+    wf_a.close()
+    wf_b.close()
+    tl.close()
+
+
+def test_f5_hiding_waveform_and_spectro_cancels_active_loaders(qapp, tmp_path):
+    """F5: unchecking waveform/spectrogram action cancels active QProcess loaders immediately."""
+    from boris.core import MainWindow
+    from boris.plot_spectrogram_rt import Plot_spectrogram_RT
+
+    long_a = tmp_path / "long_a.flac"
+    short_b = tmp_path / "short_b.flac"
+    _run_ffmpeg(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1200", "-c:a", "flac", "-compression_level", "0", str(long_a)])
+    _run_ffmpeg(["-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=2", "-c:a", "flac", str(short_b)])
+
+    wf_a, wf_b = Plot_waveform_RT(), Plot_waveform_RT()
+    sp_a = Plot_spectrogram_RT()
+    active_path = [str(long_a)]
+    wf_checked, sp_checked = [True], [True]
+    stub = SimpleNamespace(
+        ffmpeg_bin=FFMPEG,
+        ffmpeg_cache_dir=str(tmp_path / "f5_cache"),
+        playerType=cfg.MEDIA,
+        observationId="obs1",
+        pj={
+            cfg.OBSERVATIONS: {
+                "obs1": {
+                    cfg.FILE: {"1": [str(long_a), str(short_b)]},
+                    cfg.MEDIA_INFO: {cfg.PLAYER_PLOT_DISPLAY: {str(long_a): cfg.WAVEFORM_PLOT, str(short_b): cfg.WAVEFORM_PLOT}},
+                }
+            }
+        },
+        dw_player=[SimpleNamespace(player=SimpleNamespace(time_pos=1.0))],
+        waveform={str(long_a): wf_a, str(short_b): wf_b},
+        spectro={str(long_a): sp_a},
+        actionShow_the_sound_waveform=SimpleNamespace(isChecked=lambda: wf_checked[0]),
+        actionShow_spectrogram=SimpleNamespace(isChecked=lambda: sp_checked[0]),
+        current_media_path=lambda _idx=0: (0, active_path[0]),
+        update_realtime_plot=lambda: None,
+    )
+    stub._audio_cache_dir = lambda: MainWindow._audio_cache_dir(stub)
+
+    MainWindow.plot_timer_out(stub)
+    old_wf_proc = wf_a.loader._process
+    old_sp_proc = sp_a._probe_proc or sp_a._decode_proc
+    assert old_wf_proc is not None
+
+    # Switch to B while hiding both waveform and spectrogram
+    active_path[0] = str(short_b)
+    wf_checked[0] = sp_checked[0] = False
+    MainWindow.plot_timer_out(stub)
+
+    assert wf_a.loader._process is None
+    assert wf_a.media_path == ""
+    assert old_wf_proc.state() == old_wf_proc.ProcessState.NotRunning
+    assert sp_a._probe_proc is None and sp_a._decode_proc is None
+    if old_sp_proc is not None:
+        assert old_sp_proc.state() == old_sp_proc.ProcessState.NotRunning
+    _spin_until(lambda: False, timeout_s=0.2)
+    assert wf_a.pyramid is None or not wf_a.pyramid.complete
+
+    wf_a.close()
+    wf_b.close()
+    sp_a.close()
+
+
+def test_f6_delayed_audio_full_tail_and_out_of_range_clearing(qapp, tmp_path):
+    """F6: delayed audio (-itsoffset 1, duration 3) shows full tail [2.5, 4.0] and clears stale image out of range."""
+    from boris.plot_spectrogram_rt import Plot_spectrogram_RT
+
+    delay_mov = tmp_path / "delay.mov"
+    _run_ffmpeg([
+        "-f", "lavfi", "-i", "color=c=black:s=64x64:d=4:r=25",
+        "-itsoffset", "1", "-f", "lavfi", "-i", "sine=frequency=2000:sample_rate=48000:duration=3",
+        "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "pcm_s16le", str(delay_mov),
+    ])
+
+    sp = Plot_spectrogram_RT()
+    sp.interval = 2
+    sp.load_media(str(delay_mov), FFMPEG)
+    sp.plot_spectro(3.5, force_plot=True)
+    assert _spin_until(lambda: sp._last_sxx is not None and sp._last_times is not None, timeout_s=10.0)
+
+    assert sp.media_end_s == pytest.approx(4.0, abs=0.05)
+    xr = sp.plot.viewRange()[0]
+    assert xr[0] == pytest.approx(2.5, abs=0.05)
+    assert xr[1] == pytest.approx(4.0, abs=0.05)
+    assert float(sp._last_times[-1]) > 3.5
+    assert xr[0] <= sp.playhead.value() <= xr[1]
+    tail_cols = sp._last_times > 3.1
+    assert tail_cols.any()
+    peak_hz = float(sp._last_freqs[int(np.argmax(sp._last_sxx[:, tail_cols].mean(axis=1)))])
+    assert abs(peak_hz - 2000.0) < 300.0
+
+    # Out-of-range requests (12.0 and -2.0) clear stale image and move playhead
+    updates: list[bool] = []
+    sp.spectrogram_updated.connect(lambda: updates.append(True))
+    sp.plot_spectro(12.0, force_plot=True)
+    assert _spin_until(lambda: len(updates) >= 1, timeout_s=5.0)
+    assert sp.img.image is None and sp._last_sxx is None
+    assert sp.playhead.value() == pytest.approx(12.0, abs=1e-6)
+
+    sp.plot_spectro(-2.0, force_plot=True)
+    assert sp.img.image is None and sp._last_sxx is None
+    assert sp.playhead.value() == pytest.approx(-2.0, abs=1e-6)
+    sp.close()
+
+
+def test_f7_zero_gui_thread_subprocess_and_low_heartbeat_jitter(qapp, tmp_path, monkeypatch):
+    """F7: combined 2h FLAC waveform + spectrogram makes 0 subprocess.run calls on GUI thread and keeps max gap < 40ms."""
+    from PySide6.QtCore import QThread
+
+    from boris.core import MainWindow
+    from boris.plot_spectrogram_rt import Plot_spectrogram_RT
+
+    media = tmp_path / "f7_two_hour.flac"
+    _run_ffmpeg([
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=7200",
+        "-c:a", "flac", "-compression_level", "0", str(media),
+    ])
+    # Ensure cold probe cache
+    audio_stream._PROBE_CACHE.clear()
+    audio_stream.clear_window_cache()
+
+    gui_thread = qapp.thread()
+    gui_subproc_calls: list[object] = []
+    real_run = subprocess.run
+
+    def _guarded_run(*args, **kwargs):
+        if QThread.currentThread() == gui_thread:
+            gui_subproc_calls.append(args[0] if args else None)
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _guarded_run)
+
+    wf = Plot_waveform_RT()
+    sp = Plot_spectrogram_RT()
+    pos = [3600.0]
+    player = SimpleNamespace(time_pos=pos[0])
+    stub = SimpleNamespace(
+        ffmpeg_bin=FFMPEG,
+        ffmpeg_cache_dir=str(tmp_path / "f7_cache"),
+        playerType=cfg.MEDIA,
+        observationId="obs1",
+        pj={
+            cfg.OBSERVATIONS: {
+                "obs1": {
+                    cfg.FILE: {"1": [str(media)]},
+                    cfg.MEDIA_INFO: {cfg.PLAYER_PLOT_DISPLAY: {str(media): cfg.WAVEFORM_PLOT}},
+                }
+            }
+        },
+        dw_player=[SimpleNamespace(player=player)],
+        waveform={str(media): wf},
+        spectro={str(media): sp},
+        actionShow_the_sound_waveform=SimpleNamespace(isChecked=lambda: True),
+        actionShow_spectrogram=SimpleNamespace(isChecked=lambda: True),
+        current_media_path=lambda _idx=0: (0, str(media)),
+        update_realtime_plot=lambda: None,
+    )
+    stub._audio_cache_dir = lambda: MainWindow._audio_cache_dir(stub)
+
+    beats: list[float] = []
+    sp_updates: list[bool] = []
+    sp.spectrogram_updated.connect(lambda: sp_updates.append(True))
+    hb = QTimer()
+    hb.setInterval(16)
+    hb.timeout.connect(lambda: beats.append(time.perf_counter()))
+    plot_tick = QTimer()
+    plot_tick.setInterval(500)
+
+    def _step():
+        player.time_pos = pos[0]
+        pos[0] += 0.5
+        MainWindow.plot_timer_out(stub)
+
+    plot_tick.timeout.connect(_step)
+    try:
+        hb.start()
+        beats.append(time.perf_counter())
+        _step()
+        plot_tick.start()
+        assert _spin_until(
+            lambda: wf.pyramid is not None and wf.pyramid.complete and len(sp_updates) >= 2,
+            timeout_s=25.0,
+        )
+    finally:
+        hb.stop()
+        plot_tick.stop()
+        wf.close()
+        sp.close()
+
+    gaps_ms = [(beats[i + 1] - beats[i]) * 1000.0 for i in range(len(beats) - 1)]
+    max_gap_ms = max(gaps_ms) if gaps_ms else 0.0
+    print(f"\n[F7 2h combined] gui_subproc_calls={len(gui_subproc_calls)} beats={len(beats)} max_gap={max_gap_ms:.2f}ms sp_updates={len(sp_updates)}")
+    assert gui_subproc_calls == [], f"Unexpected GUI-thread subprocess.run calls: {gui_subproc_calls}"
+    gap_limit = 100.0 if os.environ.get("CI") else 40.0
+    assert max_gap_ms < gap_limit, f"Max heartbeat gap {max_gap_ms:.2f}ms >= {gap_limit:.1f}ms"
+
+
+def test_f8_corrupt_cache_null_sr_truncated_zlib_and_zstd_error(tmp_path, monkeypatch):
+    """F8: null sr, invalid bins/n, truncated zlib, and ZstdError all return None cleanly."""
+    import json
+    import struct
+    import zlib
+
+    arr = np.zeros(10, dtype=np.int16)
+    pyr = audio_stream.AudioPeakPyramid(48000, (512,), ((arr, arr),), 5120, 0.0, "a.flac", True)
+    valid_path = tmp_path / "valid.bapk"
+    pyr.save_cache(valid_path)
+    raw_valid = valid_path.read_bytes()
+    assert audio_stream.AudioPeakPyramid.load_cache(valid_path) is not None
+
+    # 1) "sr":null replacement of equal length
+    null_sr = tmp_path / "null_sr.bapk"
+    null_sr.write_bytes(raw_valid.replace(b'"sr":48000', b'"sr":null '))
+    assert audio_stream.AudioPeakPyramid.load_cache(null_sr) is None
+
+    # 2) Truncated zlib payload
+    trunc = tmp_path / "trunc_zlib.bapk"
+    meta = json.dumps({"sr": 48000, "bins": [512], "n": 5120, "off": 0.0, "cnt": [10]}, separators=(",", ":")).encode()
+    comp = zlib.compress(b"\x00" * 40, level=1)[:-1]
+    trunc.write_bytes(b"BAPK" + struct.pack("<BBH", 1, audio_stream._ZLIB, len(meta)) + meta + comp)
+    assert audio_stream.AudioPeakPyramid.load_cache(trunc) is None
+
+    # 3) Invalid metadata bounds (sr<=0, empty bins, negative n, mismatched counts)
+    for bad_meta in (
+        {"sr": 0, "bins": [512], "n": 5120, "cnt": [10]},
+        {"sr": 48000, "bins": [], "n": 0, "cnt": []},
+        {"sr": 48000, "bins": [512], "n": -1, "cnt": [10]},
+        {"sr": 48000, "bins": [512, 4096], "n": 5120, "cnt": [10]},
+        {"sr": True, "bins": [512], "n": 5120, "cnt": [10]},
+    ):
+        p = tmp_path / "bad_meta.bapk"
+        mb = json.dumps(bad_meta, separators=(",", ":")).encode()
+        p.write_bytes(b"BAPK" + struct.pack("<BBH", 1, audio_stream._ZLIB, len(mb)) + mb + zlib.compress(b"\x00" * 40))
+        assert audio_stream.AudioPeakPyramid.load_cache(p) is None
+
+    # 4) Simulated ZstdError (matches Python 3.14 compression.zstd.ZstdError)
+    class _FakeZstdError(Exception):
+        pass
+
+    class _FakeZstd:
+        ZstdError = _FakeZstdError
+
+        @staticmethod
+        def decompress(_data: bytes) -> bytes:
+            raise _FakeZstdError("truncated zstd frame")
+
+    monkeypatch.setattr(audio_stream, "_zstd", _FakeZstd)
+    zstd_bad = tmp_path / "bad_zstd.bapk"
+    zstd_bad.write_bytes(b"BAPK" + struct.pack("<BBH", 1, audio_stream._ZSTD, len(meta)) + meta + b"truncated")
+    assert audio_stream.AudioPeakPyramid.load_cache(zstd_bad) is None

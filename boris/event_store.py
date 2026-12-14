@@ -488,10 +488,12 @@ class EventStore:
             self._subj_code_times.setdefault(subj, {}).setdefault(code, []),
             self._subj_code_mod_times.setdefault(subj, {}).setdefault(code, {}).setdefault(mod, []),
         ):
-            if not bucket or bucket[-1] <= key_val:
-                bucket.append(key_val)
-            else:
-                insort(bucket, key_val)
+            bucket.append(key_val) if (not bucket or bucket[-1] <= key_val) else insort(bucket, key_val)
+        if self._lane_float_cache and self._state_key_col == _TIME_COL:
+            kf = float(key_val)
+            for ck in ((False, (subj, code, "")), (True, (subj, code, mod))):
+                if (fc := self._lane_float_cache.get(ck)) is not None:
+                    fc.append(kf) if (not fc or fc[-1] <= kf) else insort(fc, kf)
         first_row = self._first_row
         if shift:
             for k, v in first_row.items():
@@ -523,6 +525,11 @@ class EventStore:
             del mod_map[mod]
             if not mod_map:
                 del mod_code_map[code]
+        if self._lane_float_cache and self._state_key_col == _TIME_COL:
+            kf = float(key_val)
+            for ck, backing in (((False, (subj, code, "")), ts_list), ((True, (subj, code, mod)), mts)):
+                if (fc := self._lane_float_cache.get(ck)) is not None and (not backing or not _pop_sorted(fc, kf)):
+                    del self._lane_float_cache[ck]
         first_row, triple = self._first_row, (subj, code, mod)
         was_first = first_row.get(triple) == idx
         if shift:
@@ -1070,13 +1077,13 @@ class EventStore:
             ts.sort()
         return list(grouped.items())
 
-    def _lane_floats(self, ts: list[Any]) -> list[float]:
-        if self._float_cache_rev != self._revision:
+    def _lane_floats(self, include_modifiers: bool, lane: tuple[str, str, str], ts: list[Any]) -> list[float]:
+        if not (self._index_valid and self._state_sorted and self._state_key_col == _TIME_COL) and self._float_cache_rev != self._revision:
             self._lane_float_cache.clear()
             self._float_cache_rev = self._revision
-        tid = id(ts)
-        if (ts_f := self._lane_float_cache.get(tid)) is None:
-            ts_f = self._lane_float_cache[tid] = [float(x) for x in ts]
+        ckey = (include_modifiers, lane)
+        if (ts_f := self._lane_float_cache.get(ckey)) is None or len(ts_f) != len(ts):
+            ts_f = self._lane_float_cache[ckey] = [float(x) for x in ts]
         return ts_f
 
     def visible_state_spans(
@@ -1096,7 +1103,7 @@ class EventStore:
             lo_c = bisect_left(ts, s_key, 0, k_closed)
             hi_c = bisect_right(ts, e_key, lo_c, k_closed)
             if max_bins > 0 and (hi_c - lo_c) > 2 * max_bins:
-                spans = _bin_closed_spans(self._lane_floats(ts), lo_c, hi_c, v0, v1, max_bins)
+                spans = _bin_closed_spans(self._lane_floats(include_modifiers, lane, ts), lo_c, hi_c, v0, v1, max_bins)
             else:
                 spans = [(ts[i], ts[i + 1], False) for i in range(lo_c - 1 if (lo_c & 1) else lo_c, hi_c, 2)]
             if k & 1:
@@ -1122,7 +1129,11 @@ class EventStore:
             sample = ts[0]
             lo = bisect_left(ts, _match_key(view_start, sample))
             hi = bisect_right(ts, _match_key(view_end, sample), lo)
-            out[lane] = _bin_point_timestamps(self._lane_floats(ts), ts, lo, hi, v0, v1, max_bins) if (max_bins > 0 and (hi - lo) > 2 * max_bins) else ts[lo:hi]
+            out[lane] = (
+                _bin_point_timestamps(self._lane_floats(include_modifiers, lane, ts), ts, lo, hi, v0, v1, max_bins)
+                if (max_bins > 0 and (hi - lo) > 2 * max_bins)
+                else ts[lo:hi]
+            )
         return out
 
 

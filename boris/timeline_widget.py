@@ -25,7 +25,8 @@ _LaneKey = tuple[str, str, str]
 
 @dataclass(slots=True)
 class _DragState:
-    row_idx: int
+    orig_store: event_store_mod.EventStore
+    orig_row: list[Any]
     lane: _LaneKey
     kind: str  # "point" | "state_start" | "state_stop"
     orig_time: dec
@@ -38,23 +39,16 @@ def _fmt_tick(seconds: float, step: float) -> str:
     if step < 1.0:
         return f"{sign}{s:.2f}s" if step < 0.1 else f"{sign}{s:.1f}s"
     h, rem = divmod(round(s), 3600)
-    m, sec = divmod(rem, 60)
-    return f"{sign}{h}:{m:02d}:{sec:02d}" if h else f"{sign}{m:02d}:{sec:02d}"
+    return f"{sign}{h}:{rem // 60:02d}:{rem % 60:02d}" if h else f"{sign}{rem // 60:02d}:{rem % 60:02d}"
 
 
 def _nice_step(span: float, width_px: float) -> float:
-    if span <= 0.0 or width_px <= 0.0:
-        return 1.0
-    target = span / max(1.0, width_px / 96.0)
-    return next((s for s in _NICE_STEPS if s >= target), math.ceil(target / 3600.0) * 3600.0)
+    t = 0.0 if (span <= 0.0 or width_px <= 0.0) else span / max(1.0, width_px / 96.0)
+    return 1.0 if t <= 0.0 else next((s for s in _NICE_STEPS if s >= t), math.ceil(t / 3600.0) * 3600.0)
 
 
 def _rgba(col: QColor, alpha: int) -> QColor:
     return QColor(col.red(), col.green(), col.blue(), alpha)
-
-
-def _contrast_text(bg: QColor) -> QColor:
-    return QColor("#111111") if (0.299 * bg.red() + 0.587 * bg.green() + 0.114 * bg.blue()) > 155 else QColor("#ffffff")
 
 
 def _diamond(cx: float, cy: float, r: float) -> QPolygonF:
@@ -72,83 +66,58 @@ class TimelineWidget(QWidget):
         self.setMinimumSize(320, 140)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
-        self.interval, self.time_mem = 60.0, -1.0
-        self.cursor_color, self.observation_type, self.groupby = cfg.REALTIME_PLOT_CURSOR_COLOR, cfg.MEDIA, "behaviors"
-        self.point_event_plot_duration, self.point_event_plot_color = cfg.POINT_EVENT_PLOT_DURATION, cfg.POINT_EVENT_PLOT_COLOR
-        self.behav_color: dict[str, str] = {}
-
-        self._state_events_list: list[str] = []
-        self._state_codes_set: frozenset[str] = frozenset()
-        self._events_list: list[list[Any]] = []
-        self._store: event_store_mod.EventStore | None = None
-        self._owned_store: event_store_mod.EventStore | None = None
-        self._store_listener: event_store_mod.EventListener | None = None
-        self._time_offset: dec = dec(0)
-        self._seek_cb: Callable[[dec], None] | None = None
-        self._commit_edit_cb: Callable[[int, dec], None] | None = None
-        self._current_time, self._view_start, self._view_end, self._follow_cursor = 0.0, -30.0, 30.0, True
-        self._audio_min: Sequence[float] | None = None
-        self._audio_max: Sequence[float] | None = None
+        self.interval, self.time_mem, self.cursor_color, self.observation_type, self.groupby = 60.0, -1.0, cfg.REALTIME_PLOT_CURSOR_COLOR, cfg.MEDIA, "behaviors"
+        self.point_event_plot_duration, self.point_event_plot_color, self.behav_color = cfg.POINT_EVENT_PLOT_DURATION, cfg.POINT_EVENT_PLOT_COLOR, {}
+        self._state_events_list, self._state_codes_set, self._events_list = [], frozenset(), []
+        self._store = self._owned_store = self._store_listener = self._seek_cb = self._commit_edit_cb = None
+        self._time_offset, self._current_time, self._view_start, self._view_end, self._follow_cursor = dec(0), 0.0, -30.0, 30.0, True
+        self._audio_min = self._audio_max = self._audio_start_s = self._cache_key = self._drag_mode = self._drag_state = None
         self._audio_duration_s, self._audio_media_path = 0.0, ""
-        self._cache_key: tuple[Any, ...] | None = None
-        self._cached_lanes: list[_LaneKey] = []
-        self._cached_state_spans: dict[_LaneKey, list[tuple[Any, Any, bool]]] = {}
-        self._cached_points: dict[_LaneKey, list[Any]] = {}
-        self._color_cache: dict[str, QColor] = {}
-        self._drag_mode: str | None = None
-        self._drag_state: _DragState | None = None
+        self._cached_lanes, self._cached_state_spans, self._cached_points, self._color_cache = [], {}, {}, {}
         self._pan_start_x = self._pan_orig_start = self._pan_orig_end = 0.0
-
-        layout = QVBoxLayout(self)
+        layout, bar, nf = QVBoxLayout(self), QHBoxLayout(), Qt.FocusPolicy.NoFocus
         layout.setContentsMargins(4, 2, 4, 2)
         layout.setSpacing(2)
         layout.addStretch(1)
-        bar = QHBoxLayout()
         bar.setContentsMargins(0, 0, 0, 0)
         bar.setSpacing(4)
-        nf = Qt.FocusPolicy.NoFocus
-        bar.addWidget(QLabel("Time interval", self))
-        bar.addWidget(QPushButton("+", self, clicked=lambda: self.time_interval_changed(1), focusPolicy=nf))
-        bar.addWidget(QPushButton("-", self, clicked=lambda: self.time_interval_changed(-1), focusPolicy=nf))
         self.pb_mode = QPushButton("Include modifiers", self, clicked=self.change_mode, focusPolicy=nf)
-        bar.addWidget(self.pb_mode)
+        for w in (QLabel("Time interval", self), QPushButton("+", self, clicked=lambda: self.time_interval_changed(1), focusPolicy=nf), QPushButton("-", self, clicked=lambda: self.time_interval_changed(-1), focusPolicy=nf), self.pb_mode):
+            bar.addWidget(w)
         bar.addStretch(1)
         layout.addLayout(bar)
         self.installEventFilter(self)
 
-    @property
-    def state_events_list(self) -> list[str]:
-        return self._state_events_list
-
-    @state_events_list.setter
-    def state_events_list(self, value: Sequence[str]) -> None:
+    def _set_state_events(self, value: Sequence[str]) -> None:
         self._state_events_list = list(value)
         self._state_codes_set, self._cache_key = frozenset(self._state_events_list), None
 
-    @property
-    def events_list(self) -> list[list[Any]]:
-        return self._store.events if self._store is not None else self._events_list
-
-    @events_list.setter
-    def events_list(self, value: list[list[Any]]) -> None:
+    def _set_events_list(self, value: list[list[Any]]) -> None:
         if value is None:
             self._events_list = []
             return
         if self._store is not None and self._store.events is value:
             return
         if (existing := event_store_mod.lookup_store(value)) is not None:
-            self.set_event_store(existing, time_offset=self._time_offset, seek_cb=self._seek_cb, commit_edit_cb=self._commit_edit_cb)
-            return
+            return self.set_event_store(existing, time_offset=self._time_offset, seek_cb=self._seek_cb, commit_edit_cb=self._commit_edit_cb)
         self._detach_store()
         self._events_list, self._cache_key = value, None
 
+    state_events_list = property(lambda self: self._state_events_list, _set_state_events)
+    events_list = property(lambda self: self._store.events if self._store is not None else self._events_list, _set_events_list)
     event_store = property(lambda self: self._store)
     time_offset = property(lambda self: self._time_offset)
     view_start = property(lambda self: self._view_start)
     view_end = property(lambda self: self._view_end)
     current_time = property(lambda self: self._current_time)
 
+    def _cancel_drag(self) -> None:
+        if self._drag_mode is not None:
+            self._drag_mode = self._drag_state = None
+            self.unsetCursor()
+
     def _detach_store(self) -> None:
+        self._cancel_drag()
         if self._store is not None and self._store_listener is not None:
             self._store.remove_listener(self._store_listener)
         self._store = self._store_listener = None
@@ -157,26 +126,23 @@ class TimelineWidget(QWidget):
             self._owned_store = None
 
     def set_event_store(
-        self,
-        store: event_store_mod.EventStore | None,
-        *,
-        time_offset: dec | float = dec(0),
-        seek_cb: Callable[[dec], None] | None = None,
-        commit_edit_cb: Callable[[int, dec], None] | None = None,
+        self, store: event_store_mod.EventStore | None, *, time_offset: dec | float = dec(0),
+        seek_cb: Callable[[dec], None] | None = None, commit_edit_cb: Callable[[int, dec], None] | None = None,
     ) -> None:
         """Bind widget to an EventStore with scrubbing and edit-commit callbacks."""
         self._detach_store()
-        self._store = store
+        self._store, self._seek_cb, self._commit_edit_cb = store, seek_cb, commit_edit_cb
         self._time_offset = time_offset if isinstance(time_offset, dec) else dec(str(time_offset))
-        self._seek_cb, self._commit_edit_cb = seek_cb, commit_edit_cb
         self._events_list = [] if store is None else store.events
         if store is not None:
             self_ref = weakref.ref(self)
 
             def _on_store_change(_change: event_store_mod.EventChange) -> None:
-                if (widget := self_ref()) is not None:
-                    widget._cache_key = None
-                    widget.update()
+                if (w := self_ref()) is not None:
+                    w._cache_key = None
+                    if w._drag_mode == "event" and (ds := w._drag_state) is not None and (w._store is not ds.orig_store or not any(r is ds.orig_row for r in ds.orig_store.events)):
+                        w._cancel_drag()
+                    w.update()
 
             self._store_listener = _on_store_change
             store.add_listener(_on_store_change)
@@ -184,12 +150,13 @@ class TimelineWidget(QWidget):
         self.update()
 
     def set_audio_peaks(
-        self, peaks_min: Sequence[float] | None, peaks_max: Sequence[float] | None, duration_s: float, media_path: str = ""
+        self, peaks_min: Sequence[float] | None, peaks_max: Sequence[float] | None, duration_s: float, media_path: str = "", *, start_time_s: float | None = None
     ) -> None:
         """Supply optional min/max audio peak arrays for the compact waveform strip."""
         valid = peaks_min is not None and peaks_max is not None and len(peaks_min) > 0 and len(peaks_max) > 0 and duration_s > 0.0
         self._audio_min, self._audio_max = (peaks_min, peaks_max) if valid else (None, None)
         self._audio_duration_s, self._audio_media_path = (float(duration_s), media_path) if valid else (0.0, "")
+        self._audio_start_s = float(start_time_s) if (valid and start_time_s is not None) else None
         self.update()
 
     def set_view_range(self, start: float, end: float) -> None:
@@ -235,14 +202,12 @@ class TimelineWidget(QWidget):
 
     def _geometry_metrics(self) -> tuple[float, float, float, float, float, float]:
         w, plot_h = float(max(1, self.width())), float(max(_RULER_H + 16, self.height() - _BAR_H))
-        label_w = min(150.0, max(64.0, w * 0.2))
-        ty0 = float(_RULER_H + (_AUDIO_H if self._audio_min is not None else 0))
-        return label_w, label_w, max(1.0, w - _RIGHT_PAD - label_w), ty0, max(1.0, plot_h - ty0), plot_h
+        lw, ty0 = min(150.0, max(64.0, w * 0.2)), float(_RULER_H + (_AUDIO_H if self._audio_min is not None else 0))
+        return lw, lw, max(1.0, w - _RIGHT_PAD - lw), ty0, max(1.0, plot_h - ty0), plot_h
 
     def time_to_x(self, t: float) -> float:
         _, x0, tw, _, _, _ = self._geometry_metrics()
-        span = self._view_end - self._view_start
-        return x0 if span <= 0.0 else x0 + (t - self._view_start) * (tw / span)
+        return x0 if (span := self._view_end - self._view_start) <= 0.0 else x0 + (t - self._view_start) * (tw / span)
 
     def x_to_time(self, x: float) -> float:
         _, x0, tw, _, _, _ = self._geometry_metrics()
@@ -264,25 +229,19 @@ class TimelineWidget(QWidget):
     def _color_for_code(self, code: str, lane_idx: int) -> QColor:
         raw = self.behav_color.get(code) or cfg.BEHAVIORS_PLOT_COLORS[lane_idx % len(cfg.BEHAVIORS_PLOT_COLORS)]
         if (color := self._color_cache.get(raw)) is None:
-            c = QColor(raw)
-            color = self._color_cache[raw] = c if c.isValid() else QColor("#3b82f6")
+            color = self._color_cache[raw] = c if (c := QColor(raw)).isValid() else QColor("#3b82f6")
         return color
 
     def _ensure_visible_data(self, tracks_w: float) -> None:
-        store = self._resolve_store()
-        if store is None or not store.events:
+        if (store := self._resolve_store()) is None or not store.events:
             self._cache_key, self._cached_lanes, self._cached_state_spans, self._cached_points = None, [], {}, {}
             return
-        include_mods = self.groupby == "modifiers"
-        open_end = self._current_time if self.observation_type == cfg.LIVE else self._view_end
-        max_bins = min(200, max(1, int(tracks_w // 8)))
-        key = (id(store), store.revision, self._view_start, self._view_end, include_mods, self._state_codes_set, open_end, max_bins)
+        inc, open_end, mb = self.groupby == "modifiers", (self._current_time if self.observation_type == cfg.LIVE else self._view_end), min(200, max(1, int(tracks_w // 8)))
+        key = (id(store), store.revision, self._view_start, self._view_end, inc, self._state_codes_set, open_end, mb)
         if key == self._cache_key:
             return
-        spans = store.visible_state_spans(
-            self._state_codes_set, self._view_start, self._view_end, include_modifiers=include_mods, open_end_time=open_end, max_bins=max_bins
-        )
-        points = store.visible_point_events(self._state_codes_set, self._view_start, self._view_end, include_modifiers=include_mods, max_bins=max_bins)
+        spans = store.visible_state_spans(self._state_codes_set, self._view_start, self._view_end, include_modifiers=inc, open_end_time=open_end, max_bins=mb)
+        points = store.visible_point_events(self._state_codes_set, self._view_start, self._view_end, include_modifiers=inc, max_bins=mb)
         self._cached_state_spans, self._cached_points, self._cached_lanes, self._cache_key = spans, points, sorted(spans.keys() | points.keys()), key
 
     def _quantize_drag_time(self, t_float: float) -> dec:
@@ -318,19 +277,18 @@ class TimelineWidget(QWidget):
                     best_dist, best_hit = dp, (t, "point", None)
         if best_hit is None or (row_idx := store.find_row_index(best_hit[0], subj, code, mod if self.groupby == "modifiers" else None)) is None:
             return None
-        orig = store.events[row_idx][cfg.EVENT_TIME_FIELD_IDX]
+        orig_row = store.events[row_idx]
+        orig = orig_row[cfg.EVENT_TIME_FIELD_IDX]
         orig_dec = orig if isinstance(orig, dec) else dec(str(orig)).quantize(dec("0.001"))
-        return _DragState(row_idx, lane, best_hit[1], orig_dec, orig_dec, best_hit[2])
+        return _DragState(store, orig_row, lane, best_hit[1], orig_dec, orig_dec, best_hit[2])
 
     def mousePressEvent(self, event: Any) -> None:
         x, y = float(event.position().x()), float(event.position().y())
         _, x0, _, _, _, plot_h = self._geometry_metrics()
         if y > plot_h:
-            super().mousePressEvent(event)
-            return
+            return super().mousePressEvent(event)
         if event.button() == Qt.MouseButton.MiddleButton:
-            self._drag_mode, self._pan_start_x, self._pan_orig_start, self._pan_orig_end = "pan", x, self._view_start, self._view_end
-            self._follow_cursor = False
+            self._drag_mode, self._pan_start_x, self._pan_orig_start, self._pan_orig_end, self._follow_cursor = "pan", x, self._view_start, self._view_end, False
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
         elif event.button() == Qt.MouseButton.LeftButton and x >= x0:
@@ -347,12 +305,10 @@ class TimelineWidget(QWidget):
 
     def mouseMoveEvent(self, event: Any) -> None:
         if self._drag_mode is None:
-            super().mouseMoveEvent(event)
-            return
+            return super().mouseMoveEvent(event)
         x = float(event.position().x())
         if self._drag_mode == "pan":
-            _, _, tw, _, _, _ = self._geometry_metrics()
-            dt = -(x - self._pan_start_x) * ((self._pan_orig_end - self._pan_orig_start) / tw)
+            dt = -(x - self._pan_start_x) * ((self._pan_orig_end - self._pan_orig_start) / self._geometry_metrics()[2])
             self._view_start, self._view_end = self._pan_orig_start + dt, self._pan_orig_end + dt
             self.update()
         elif self._drag_mode == "scrub":
@@ -364,13 +320,11 @@ class TimelineWidget(QWidget):
 
     def mouseReleaseEvent(self, event: Any) -> None:
         if self._drag_mode is None:
-            super().mouseReleaseEvent(event)
-            return
+            return super().mouseReleaseEvent(event)
         mode, state = self._drag_mode, self._drag_state
-        self._drag_mode = self._drag_state = None
-        self.unsetCursor()
-        if mode == "event" and state is not None and state.preview_time != state.orig_time and self._commit_edit_cb is not None:
-            self._commit_edit_cb(state.row_idx, state.preview_time)
+        self._cancel_drag()
+        if mode == "event" and state is not None and state.preview_time != state.orig_time and self._commit_edit_cb is not None and (store := self._resolve_store()) is state.orig_store and (live_idx := next((i for i, r in enumerate(store.events) if r is state.orig_row), None)) is not None:
+            self._commit_edit_cb(live_idx, state.preview_time)
         self.update()
         event.accept()
 
@@ -398,7 +352,8 @@ class TimelineWidget(QWidget):
         p_min, p_max, dur = self._audio_min, self._audio_max, self._audio_duration_s
         if p_min is None or p_max is None or dur <= 0.0 or (n_peaks := min(len(p_min), len(p_max))) == 0:
             return
-        y1, cy, half_h, off = float(_RULER_H + _AUDIO_H), float(_RULER_H) + 0.5 * _AUDIO_H, 0.44 * _AUDIO_H, float(self._time_offset)
+        off = float(self._time_offset) if self._audio_start_s is None else self._audio_start_s
+        y1, cy, half_h = float(_RULER_H + _AUDIO_H), float(_RULER_H) + 0.5 * _AUDIO_H, 0.44 * _AUDIO_H
         span, w_int, lines = self._view_end - self._view_start, max(1, int(tw)), []
         for col in range(w_int):
             if 0.0 <= (t_local := self._view_start + (col + 0.5) * (span / w_int) - off) <= dur:
@@ -414,24 +369,20 @@ class TimelineWidget(QWidget):
         painter, pal = QPainter(self), self.palette()
         label_w, x0, tw, ty0, th, plot_h = self._geometry_metrics()
         width_f, v0, v1 = float(self.width()), self._view_start, self._view_end
-        span = v1 - v0
-        scale, x_right = (tw / span if span > 0.0 else 1.0), x0 + tw
+        scale, x_right = (tw / span if (span := v1 - v0) > 0.0 else 1.0), x0 + tw
         mid_col, text_col = pal.color(QPalette.ColorRole.Mid), pal.color(QPalette.ColorRole.Text)
-        grid_pen, tick_pen = QPen(_rgba(mid_col, 60), 1.0), QPen(text_col, 1.0)
-
+        grid_pen = QPen(_rgba(mid_col, 60), 1.0)
         painter.fillRect(QRectF(0.0, 0.0, width_f, plot_h), pal.color(QPalette.ColorRole.Base))
         painter.fillRect(QRectF(0.0, 0.0, width_f, float(_RULER_H)), pal.color(QPalette.ColorRole.Window))
-
         step = _nice_step(span, tw)
         tick, guard, grid_lines, tick_lines = math.ceil(v0 / step) * step, 0, [], []
-        painter.setPen(tick_pen)
+        painter.setPen(QPen(text_col, 1.0))
         while tick <= v1 + step * 0.001 and guard < 64:
             if x0 - 1.0 <= (tx := x0 + (tick - v0) * scale) <= x_right + 1.0:
                 grid_lines.append(QLineF(tx, float(_RULER_H), tx, plot_h))
                 tick_lines.append(QLineF(tx, float(_RULER_H - 5), tx, float(_RULER_H)))
                 painter.drawText(QRectF(tx + 3.0, 2.0, 76.0, float(_RULER_H - 4)), _ALIGN_L, _fmt_tick(tick, step))
-            tick += step
-            guard += 1
+            tick, guard = tick + step, guard + 1
         if tick_lines:
             painter.drawLines(tick_lines)
         if grid_lines:
@@ -441,13 +392,10 @@ class TimelineWidget(QWidget):
         painter.drawLine(QLineF(0.0, float(_RULER_H), width_f, float(_RULER_H)))
         if self._audio_min is not None:
             self._paint_audio_strip(painter, x0, tw)
-
         self._ensure_visible_data(tw)
-        lanes = self._cached_lanes
-        if lanes:
+        if lanes := self._cached_lanes:
             lane_h, fm, store, include_mods = th / len(lanes), QFontMetrics(painter.font()), self._resolve_store(), self.groupby == "modifiers"
-            bar_h, alt_col = max(4.0, min(26.0, lane_h * 0.65)), pal.color(QPalette.ColorRole.AlternateBase)
-            lane_lines = []
+            bar_h, alt_col, lane_lines = max(4.0, min(26.0, lane_h * 0.65)), pal.color(QPalette.ColorRole.AlternateBase), []
             for idx, (subj, code, mod) in enumerate(lanes):
                 ly = ty0 + idx * lane_h
                 if idx & 1:
@@ -457,10 +405,8 @@ class TimelineWidget(QWidget):
                 raw_label = f"{subj or 'No focal'} - {code} ({mod})" if include_mods else f"{subj or 'No focal'} - {code}"
                 painter.setPen(text_col)
                 painter.drawText(QRectF(16.0, ly, label_w - 18.0, lane_h), _ALIGN_L, fm.elidedText(raw_label, Qt.TextElideMode.ElideRight, int(label_w - 18.0)))
-            if lane_lines:
-                painter.setPen(grid_pen)
-                painter.drawLines(lane_lines)
-
+            painter.setPen(grid_pen)
+            painter.drawLines(lane_lines)
             painter.save()
             painter.setClipRect(QRectF(x0, ty0, tw, th))
             for idx, lane in enumerate(lanes):
@@ -487,7 +433,7 @@ class TimelineWidget(QWidget):
                                     if not mod_txt and store is not None and isinstance(s, dec) and len(spans) <= 40 and (r_idx := store.find_row_index(s, lane[0], lane[1])) is not None:
                                         mod_txt = str(store.events[r_idx][cfg.EVENT_MODIFIER_FIELD_IDX])
                                     if mod_txt:
-                                        painter.setPen(_contrast_text(fill_col))
+                                        painter.setPen(QColor("#111111") if (0.299 * fill_col.red() + 0.587 * fill_col.green() + 0.114 * fill_col.blue()) > 155 else QColor("#ffffff"))
                                         painter.drawText(rect.adjusted(3.0, 0.0, -3.0, 0.0), _ALIGN_L, fm.elidedText(mod_txt, Qt.TextElideMode.ElideRight, int(rw - 6.0)))
                     if closed_rects:
                         painter.setPen(Qt.PenStyle.NoPen)
@@ -503,7 +449,6 @@ class TimelineWidget(QWidget):
                             painter.setPen(Qt.PenStyle.NoPen)
                             painter.setBrush(QColor("#f59e0b"))
                             painter.drawPolygon(_diamond(sx, cy, 5.0))
-
                 if pts := self._cached_points.get(lane):
                     if len(pts) > 60:
                         rects, rx0, rx1 = [], -1.0, -1.0
@@ -534,15 +479,12 @@ class TimelineWidget(QWidget):
         else:
             painter.setPen(mid_col)
             painter.drawText(QRectF(x0, ty0, tw, th), Qt.AlignmentFlag.AlignCenter, "No events")
-
         painter.setPen(QPen(mid_col, 1.0))
         painter.drawLine(QLineF(label_w, 0.0, label_w, plot_h))
-
         if self._drag_mode == "event" and (ds := self._drag_state) is not None:
             px, accent = x0 + (float(ds.preview_time) - v0) * scale, QColor("#f97316")
             if ds.lane in lanes and ds.other_time is not None:
-                lane_h = th / len(lanes)
-                bar_h = max(4.0, min(26.0, lane_h * 0.65))
+                lane_h, bar_h = th / len(lanes), max(4.0, min(26.0, (th / len(lanes)) * 0.65))
                 by, ox = ty0 + lanes.index(ds.lane) * lane_h + 0.5 * (lane_h - bar_h), x0 + (ds.other_time - v0) * scale
                 painter.fillRect(QRectF(max(x0, min(px, ox)), by, max(2.0, min(x_right, max(px, ox)) - max(x0, min(px, ox))), bar_h), _rgba(accent, 90))
             painter.setPen(QPen(accent, 2.0, Qt.PenStyle.DashLine))
@@ -551,7 +493,6 @@ class TimelineWidget(QWidget):
             painter.fillRect(QRectF(bx, 2.0, 72.0, float(_RULER_H - 4)), accent)
             painter.setPen(QColor("#ffffff"))
             painter.drawText(QRectF(bx, 2.0, 72.0, float(_RULER_H - 4)), Qt.AlignmentFlag.AlignCenter, f"{ds.preview_time:.3f}s")
-
         if x0 <= (cx := x0 + (self._current_time - v0) * scale) <= x_right:
             cur_col = c if (c := QColor(self.cursor_color)).isValid() else QColor("red")
             painter.setPen(QPen(cur_col, 2.0))

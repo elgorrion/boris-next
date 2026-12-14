@@ -843,68 +843,61 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     def _audio_cache_dir(self) -> str | None:
         return self.ffmpeg_cache_dir if self.ffmpeg_cache_dir and os.path.isdir(self.ffmpeg_cache_dir) else None
 
+    def _active_audio_start_s(self) -> float:
+        obs = self.pj.get(cfg.OBSERVATIONS, {}).get(getattr(self, "observationId", ""), {})
+        start_s = float(dec(obs.get(cfg.TIME_OFFSET, 0)))
+        if getattr(self, "dw_player", None):
+            p_idx = self.current_media_path(0)[0]
+            if p_idx is None:
+                p_idx = getattr(getattr(self.dw_player[0], "player", None), "playlist_pos", None)
+            durs = getattr(self.dw_player[0], "media_durations", None) or ()
+            if p_idx and p_idx > 0 and durs:
+                start_s += sum(durs[:p_idx]) / 1000.0
+        return start_s
+
     def _on_waveform_peaks_ready(self, media_path: str, pyramid) -> None:
-        if not hasattr(self, "plot_events") or self.plot_events is None:
-            return
-        if self.dw_player and self.current_media_path(0)[1] != media_path:
+        if getattr(self, "plot_events", None) is None or (self.dw_player and self.current_media_path(0)[1] != media_path):
             return
         mins, maxs, dur = pyramid.normalized_overview()
-        self.plot_events.set_audio_peaks(mins, maxs, dur, media_path=media_path)
+        self.plot_events.set_audio_peaks(mins, maxs, dur, media_path=media_path, start_time_s=MainWindow._active_audio_start_s(self))
 
     def _sync_timeline_audio_peaks(self) -> None:
-        if not hasattr(self, "plot_events") or self.plot_events is None:
+        if getattr(self, "plot_events", None) is None:
             return
         cur_path = self.current_media_path(0)[1] if self.dw_player else ""
         wf = self.waveform.get(cur_path)
         if wf is not None and getattr(wf, "pyramid", None) is not None:
             mins, maxs, dur = wf.pyramid.normalized_overview()
-            self.plot_events.set_audio_peaks(mins, maxs, dur, media_path=cur_path)
+            self.plot_events.set_audio_peaks(mins, maxs, dur, media_path=cur_path, start_time_s=MainWindow._active_audio_start_s(self))
         else:
             self.plot_events.set_audio_peaks(None, None, 0.0)
 
     def show_plot_widget_action_triggered(self, plot_type: str, warning: bool = False) -> None:
         if plot_type == cfg.SPECTROGRAM_PLOT:
-            for media in self.spectro:
-                self.spectro[media].hidden = not self.actionShow_spectrogram.isChecked()
-
+            for w in self.spectro.values():
+                w.hidden = not self.actionShow_spectrogram.isChecked()
         if plot_type == cfg.WAVEFORM_PLOT:
-            for media in self.waveform:
-                self.waveform[media].hidden = not self.actionShow_the_sound_waveform.isChecked()
-
+            for w in self.waveform.values():
+                w.hidden = not self.actionShow_the_sound_waveform.isChecked()
         self.plot_timer_out()
 
     def show_plot_widget(self, plot_type: str, warning: bool = False) -> None:
-        """
-        show plot widgets (spectrogram, waveform, plot events)
-        if plot does not exist it is created
-
-        Args:
-            plot_type (str): type of plot (cfg.SPECTROGRAM_PLOT, cfg.WAVEFORM_PLOT, cfg.EVENTS_PLOT)
-            warning (bool): Display message if True
-        """
+        """Show plot widgets (spectrogram, waveform, plot events), creating plot_events if needed."""
         logger.debug("function: show_plot_widget")
-
         if plot_type not in (cfg.WAVEFORM_PLOT, cfg.SPECTROGRAM_PLOT, cfg.EVENTS_PLOT):
             logger.critical(f"Error on plot type: {plot_type}")
             return
-
-        if ((self.playerType == cfg.LIVE) or (self.playerType in cfg.VIEWERS)) and plot_type in (
-            cfg.WAVEFORM_PLOT,
-            cfg.SPECTROGRAM_PLOT,
-        ):
-            QMessageBox.warning(
-                self,
-                cfg.programName,
-                f"The sound signal visualization is not available in <b>{self.playerType}</b> mode",
-            )
+        if (self.playerType == cfg.LIVE or self.playerType in cfg.VIEWERS) and plot_type in (cfg.WAVEFORM_PLOT, cfg.SPECTROGRAM_PLOT):
+            QMessageBox.warning(self, cfg.programName, f"The sound signal visualization is not available in <b>{self.playerType}</b> mode")
             return
-
         if plot_type in (cfg.SPECTROGRAM_PLOT, cfg.WAVEFORM_PLOT):
             widgets = self.spectro if plot_type == cfg.SPECTROGRAM_PLOT else self.waveform
             if plot_type == cfg.WAVEFORM_PLOT:
                 visible = self.actionShow_the_sound_waveform.isChecked()
                 for w in widgets.values():
                     w.hidden = not visible
+                    if not visible and hasattr(w, "cancel"):
+                        w.cancel()
                 if not visible:
                     return
             for player, media_list in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE].items():
@@ -915,69 +908,76 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                     media_full_path = project_functions.full_path(media, self.projectFileName)
                     if (w := widgets.get(media_full_path)) is not None:
                         w.show() if (media_full_path == current_media_path_ and not w.hidden) else w.hide()
-
         if plot_type == cfg.EVENTS_PLOT:
-            if hasattr(self, "plot_events"):
-                self._bind_timeline_widget(self.plot_events)
-                if hasattr(self, "_sync_timeline_audio_peaks"):
-                    self._sync_timeline_audio_peaks()
-                self.plot_events.show()
-                self.update_realtime_plot(force_plot=True)
-            else:
+            if not hasattr(self, "plot_events"):
                 logger.debug("create real-time events timeline widget")
-
-                self.plot_events = timeline_widget.TimelineWidget()
-
-                self.plot_events.setWindowFlags(Qt.WindowType.WindowStaysOnTopHint)
-                self.plot_events.setWindowFlags(self.plot_events.windowFlags() & ~Qt.WindowMinimizeButtonHint)
-
-                self.plot_events.groupby = "behaviors"
-                self.plot_events.interval = 60  # time interval for x axe
-                self.plot_events.cursor_color = cfg.REALTIME_PLOT_CURSOR_COLOR
-                self.plot_events.observation_type = self.playerType
-
-                self.plot_events.point_event_plot_duration = cfg.POINT_EVENT_PLOT_DURATION
-                self.plot_events.point_event_plot_color = cfg.POINT_EVENT_PLOT_COLOR
-
-                self.plot_events.state_events_list = util.state_behavior_codes(self.pj[cfg.ETHOGRAM])
-                self.plot_events.behav_color = {
-                    behavior: (
-                        col
-                        if (col := util.behavior_user_color(self.pj[cfg.ETHOGRAM], behavior)) is not None
-                        else cfg.BEHAVIORS_PLOT_COLORS[idx % len(cfg.BEHAVIORS_PLOT_COLORS)]
+                pe = self.plot_events = timeline_widget.TimelineWidget()
+                pe.setWindowFlags((pe.windowFlags() | Qt.WindowType.WindowStaysOnTopHint) & ~Qt.WindowMinimizeButtonHint)
+                pe.groupby, pe.interval, pe.cursor_color, pe.observation_type = "behaviors", 60, cfg.REALTIME_PLOT_CURSOR_COLOR, self.playerType
+                pe.point_event_plot_duration, pe.point_event_plot_color = cfg.POINT_EVENT_PLOT_DURATION, cfg.POINT_EVENT_PLOT_COLOR
+                pe.state_events_list = util.state_behavior_codes(self.pj[cfg.ETHOGRAM])
+                pe.behav_color = {
+                    b: (
+                        c if (c := util.behavior_user_color(self.pj[cfg.ETHOGRAM], b)) is not None
+                        else cfg.BEHAVIORS_PLOT_COLORS[i % len(cfg.BEHAVIORS_PLOT_COLORS)]
                     )
-                    for idx, behavior in enumerate(util.all_behaviors(self.pj[cfg.ETHOGRAM]))
+                    for i, b in enumerate(util.all_behaviors(self.pj[cfg.ETHOGRAM]))
                 }
-                self._bind_timeline_widget(self.plot_events)
-                if hasattr(self, "_sync_timeline_audio_peaks"):
-                    self._sync_timeline_audio_peaks()
-
-                self.plot_events.sendEvent.connect(self.signal_from_widget)
-
-                self.plot_events.show()
-
-                self.update_realtime_plot(force_plot=True)
-
-                if self.playerType == cfg.MEDIA and self.dw_player and not self.dw_player[0].player.pause:
-                    self.plot_timer.start()
+                pe.sendEvent.connect(self.signal_from_widget)
+            self._bind_timeline_widget(self.plot_events)
+            if hasattr(self, "_sync_timeline_audio_peaks"):
+                self._sync_timeline_audio_peaks()
+            self.plot_events.show()
+            self.update_realtime_plot(force_plot=True)
+            if self.playerType == cfg.MEDIA and self.dw_player and not self.dw_player[0].player.pause:
+                self.plot_timer.start()
 
     def _timeline_seek(self, obs_local_time: dec) -> None:
         if self.playerType == cfg.MEDIA and self.observationId:
             self.seek_mediaplayer(obs_local_time)
             self.update_visualizations()
 
+    def _estimate_frame_index(self, obs: dict, obs_local_time: dec) -> int | None:
+        files = list((obs.get(cfg.FILE) or {}).get("1") or ())
+        mi = obs.get(cfg.MEDIA_INFO) or {}
+        mi_len, mi_fps, dw0 = mi.get(cfg.LENGTH) or {}, mi.get(cfg.FPS) or {}, (getattr(self, "dw_player", None) or (None,))[0]
+        durs = getattr(dw0, "media_durations", None) or (
+            [float(mi_len[f]) * 1000.0 for f in files] if (files and all(f in mi_len for f in files))
+            else [float(v) * 1000.0 for v in mi_len.values()]
+        )
+        clip_idx, local_s = playback_sync.resolve_playlist_position(obs_local_time, durs)
+        clip_key = files[clip_idx] if clip_idx < len(files) else None
+        for src in (getattr(dw0, "fps", None), mi_fps):
+            cand = src if isinstance(src, (int, float)) else (
+                src[clip_key] if (isinstance(src, dict) and clip_key in src)
+                else (list(src.values())[clip_idx if clip_idx < len(src) else 0] if (isinstance(src, dict) and src) else None)
+            )
+            if isinstance(cand, (int, float)) and not isinstance(cand, bool) and cand > 0:
+                return round(local_s * dec(str(cand)))
+        return None
+
     def _timeline_commit_edit(self, row_idx: int, new_time: dec) -> None:
         if not self.observationId or self.observationId not in self.pj.get(cfg.OBSERVATIONS, {}):
             return
         store = event_store_mod.for_window(self)
-        if row_idx < 0 or row_idx >= len(store.events):
+        if not (0 <= row_idx < len(store.events)):
             return
-        quantized = new_time.quantize(dec("0.001"))
-        old_row = store.events[row_idx]
-        if old_row[cfg.EVENT_TIME_FIELD_IDX] == quantized:
+        quantized, old_row = new_time.quantize(dec("0.001")), store.events[row_idx]
+        if old_row[cfg.EVENT_TIME_FIELD_IDX] == quantized or store.has_duplicate(
+            quantized, old_row[cfg.EVENT_SUBJECT_FIELD_IDX], old_row[cfg.EVENT_BEHAVIOR_FIELD_IDX]
+        ):
             return
         updated_row = old_row[:]
         updated_row[cfg.EVENT_TIME_FIELD_IDX] = quantized
+        obs, fcol = self.pj[cfg.OBSERVATIONS][self.observationId], cfg.PJ_OBS_FIELDS[cfg.MEDIA][cfg.FRAME_INDEX]
+        if (
+            obs.get(cfg.TYPE, getattr(self, "playerType", None)) == cfg.MEDIA
+            and len(updated_row) > fcol
+            and isinstance(updated_row[fcol], (int, float))
+            and not isinstance(updated_row[fcol], bool)
+        ):
+            est = MainWindow._estimate_frame_index(self, obs, max(dec(0), quantized - dec(obs.get(cfg.TIME_OFFSET, 0))))
+            updated_row[fcol] = cfg.NA if est is None else est
         with event_undo.capture_deltas(self, store, "Move event"):
             store.replace(row_idx, updated_row, keep_sorted=True)
         event_undo.mark_undoable_change(self)
@@ -988,65 +988,54 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         obs = self.pj[cfg.OBSERVATIONS][self.observationId]
         widget.observation_type = self.playerType
         widget.set_event_store(
-            event_store_mod.for_window(self),
-            time_offset=dec(obs.get(cfg.TIME_OFFSET, 0)),
-            seek_cb=self._timeline_seek,
-            commit_edit_cb=self._timeline_commit_edit,
+            event_store_mod.for_window(self), time_offset=dec(obs.get(cfg.TIME_OFFSET, 0)),
+            seek_cb=self._timeline_seek, commit_edit_cb=self._timeline_commit_edit,
         )
 
     def update_realtime_plot(self, force_plot: bool = False):
-        """
-        update real-time events plot (if any)
-        """
+        """Update real-time events plot (if any)."""
         if hasattr(self, "plot_events") and self.observationId and self.plot_events.isVisible():
-            obs = self.pj[cfg.OBSERVATIONS][self.observationId]
-            store = event_store_mod.for_window(self)
+            obs, store = self.pj[cfg.OBSERVATIONS][self.observationId], event_store_mod.for_window(self)
             if getattr(self.plot_events, "event_store", None) is not store:
                 self._bind_timeline_widget(self.plot_events)
-            ct = self.getLaps()
-            if not ct.is_nan():
+            if not (ct := self.getLaps()).is_nan():
                 self.plot_events.plot_events(float(ct + dec(obs.get(cfg.TIME_OFFSET, 0))), force_plot)
 
     def plot_timer_out(self):
-        """
-        timer for plotting visualizations: spectrogram, waveform, plot events
-        """
-
-        # logger.debug("plot_timer _out function")
-
+        """Timer for plotting visualizations: spectrogram, waveform, plot events."""
         self.update_realtime_plot()
-
-        if self.playerType != cfg.MEDIA:
+        if self.playerType != cfg.MEDIA or not self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO].get(cfg.PLAYER_PLOT_DISPLAY, {}):
             return
-
-        if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO].get(cfg.PLAYER_PLOT_DISPLAY, {}):
-            active = {
-                self.current_media_path(int(p) - 1)[1]: p
-                for p, ml in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE].items()
-                if ml
-            }
-            cache_dir = self._audio_cache_dir()
-            for checked, widgets, plot_fn, label, use_cache in (
-                (self.actionShow_the_sound_waveform.isChecked(), self.waveform, "plot_waveform", "Waveform", True),
-                (self.actionShow_spectrogram.isChecked(), self.spectro, "plot_spectro", "Spectrogram", False),
+        active = {self.current_media_path(int(p) - 1)[1]: p for p, ml in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE].items() if ml}
+        cache_dir = self._audio_cache_dir()
+        for checked, widgets, plot_fn, label, use_cache in (
+            (self.actionShow_the_sound_waveform.isChecked(), self.waveform, "plot_waveform", "Waveform", True),
+            (self.actionShow_spectrogram.isChecked(), self.spectro, "plot_spectro", "Spectrogram", False),
+        ):
+            if not checked:
+                for w in widgets.values():
+                    if hasattr(w, "cancel"):
+                        w.cancel()
+                    w.hidden = True
+                    w.hide()
+                continue
+            for media, w in widgets.items():
+                if media in active:
+                    if getattr(w, "media_path", "") != media:
+                        w.load_media(media, self.ffmpeg_bin, cache_dir=cache_dir) if use_cache else w.load_media(media, self.ffmpeg_bin)
+                    getattr(w, plot_fn)(self.dw_player[int(active[media]) - 1].player.time_pos, window_title=f"{label} of {Path(media).name}")
+                    if not w.hidden:
+                        w.show()
+                else:
+                    if hasattr(w, "cancel"):
+                        w.cancel()
+                    w.hide()
+        if hasattr(self, "plot_events") and self.dw_player:
+            cur0 = self.current_media_path(0)[1]
+            if getattr(self.plot_events, "_audio_media_path", "") != cur0 or (
+                getattr(self.plot_events, "_audio_min", None) is not None
+                and getattr(self.plot_events, "_audio_start_s", None) != MainWindow._active_audio_start_s(self)
             ):
-                if not checked:
-                    for w in widgets.values():
-                        w.hidden = True
-                        w.hide()
-                    continue
-                for media, w in widgets.items():
-                    if media in active:
-                        if getattr(w, "media_path", "") != media:
-                            w.load_media(media, self.ffmpeg_bin, cache_dir=cache_dir) if use_cache else w.load_media(media, self.ffmpeg_bin)
-                        getattr(w, plot_fn)(self.dw_player[int(active[media]) - 1].player.time_pos, window_title=f"{label} of {Path(media).name}")
-                        if not w.hidden:
-                            w.show()
-                    else:
-                        if hasattr(w, "cancel"):
-                            w.cancel()
-                        w.hide()
-            if hasattr(self, "plot_events") and self.dw_player and getattr(self.plot_events, "_audio_media_path", "") != self.current_media_path(0)[1]:
                 self._sync_timeline_audio_peaks()
 
     def show_data_files(self):
@@ -2220,21 +2209,14 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
         logger.debug("function: close_observation_tools")
 
-        for widget in self.spectro.values():
-            if hasattr(widget, "cancel"):
-                widget.cancel()
-            widget.setParent(None)
-            widget.close()
-            widget.deleteLater()
-        self.spectro.clear()
-
-        for widget in self.waveform.values():
-            if hasattr(widget, "cancel"):
-                widget.cancel()
-            widget.setParent(None)
-            widget.close()
-            widget.deleteLater()
-        self.waveform.clear()
+        for widgets in (self.spectro, self.waveform):
+            for widget in widgets.values():
+                if hasattr(widget, "cancel"):
+                    widget.cancel()
+                widget.setParent(None)
+                widget.close()
+                widget.deleteLater()
+            widgets.clear()
 
         try:
             for x in self.ext_data_timer_list:

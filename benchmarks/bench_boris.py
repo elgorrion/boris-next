@@ -15,7 +15,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal as dec
@@ -362,7 +361,7 @@ def measure_event_scale(scales: tuple[int, ...], cold_n: int, warm_n: int) -> di
     from PySide6.QtWidgets import QApplication
 
     from boris import config as cfg
-    from boris import core, event_operations, observation_operations, write_event
+    from boris import core, event_operations, event_undo, observation_operations, write_event
     from boris import utilities as util
 
     qInstallMessageHandler(lambda *_args: None)
@@ -433,6 +432,9 @@ def measure_event_scale(scales: tuple[int, ...], cold_n: int, warm_n: int) -> di
                     backup_timer = getattr(win, "automaticBackupTimer", None)
                     if backup_timer is not None:
                         backup_timer.stop()
+                    event_undo.reset_undo_stack(win)
+                    if hasattr(win, "detach_event_store"):
+                        win.detach_event_store()
                     tv = getattr(win, "tv_events", None)
                     if tv is not None:
                         model = tv.model()
@@ -440,8 +442,6 @@ def measure_event_scale(scales: tuple[int, ...], cold_n: int, warm_n: int) -> di
                         if model is not None:
                             model.deleteLater()
                     win.pj = {}
-                    win.undo_queue.clear()
-                    win.undo_description.clear()
                     win.results_objects.clear()
                     win.event_state = []
                     win.tv_idx2events_idx = []
@@ -463,12 +463,9 @@ def measure_event_scale(scales: tuple[int, ...], cold_n: int, warm_n: int) -> di
                         staticmethod(lambda: _AppSignalTracker(orig_instance() or app, screen_conns)),
                     ):
                         win = core.MainWindow("", no_first_launch_dialog=True)
-                    win.undo_queue = deque()
-                    win.undo_description = deque()
                     win.results_objects = []
                     win.processes = []
                     win.overlays = {}
-                    win.actionUndo.setEnabled(False)
                     win.MPV_IPC_MODE = False
                     try:
                         pj = build_synthetic_project(_scale)
@@ -504,9 +501,7 @@ def measure_event_scale(scales: tuple[int, ...], cold_n: int, warm_n: int) -> di
                 def reset_events(ctx: dict[str, Any]) -> None:
                     win = ctx["win"]
                     win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS] = [row[:] for row in ctx["base_events"]]
-                    win.undo_queue.clear()
-                    win.undo_description.clear()
-                    win.actionUndo.setEnabled(False)
+                    event_undo.reset_undo_stack(win)
                     win.load_tw_events(OBS_ID)
 
                 def select_mid(ctx: dict[str, Any], _idx: int = mid_idx) -> None:
@@ -518,14 +513,26 @@ def measure_event_scale(scales: tuple[int, ...], cold_n: int, warm_n: int) -> di
                     reset_events(ctx)
                     select_mid(ctx, _idx)
 
-                def prepare_undo_only(ctx: dict[str, Any]) -> None:
+                def prepare_undo_only(ctx: dict[str, Any], _ev: dict[str, Any] = ev_insert, _t: dec = insert_t, _n: int = scale) -> None:
                     win = ctx["win"]
-                    event_operations.fill_events_undo_list(win, "Undo benchmark")
-                    win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS].pop()
+                    rc = write_event.write_event(win, _ev, _t)
+                    if rc != 0 or len(win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]) != _n + 1 or not win.undo_stack.canUndo():
+                        raise RuntimeError(f"prepare_undo_only failed (rc={rc})")
 
                 def reset_and_prepare_undo(ctx: dict[str, Any]) -> None:
                     reset_events(ctx)
                     prepare_undo_only(ctx)
+
+                def prepare_redo_only(ctx: dict[str, Any], _n: int = scale) -> None:
+                    win = ctx["win"]
+                    prepare_undo_only(ctx)
+                    event_operations.undo_event_operation(win)
+                    if len(win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]) != _n or not win.undo_stack.canRedo():
+                        raise RuntimeError("prepare_redo_only failed")
+
+                def reset_and_prepare_redo(ctx: dict[str, Any]) -> None:
+                    reset_events(ctx)
+                    prepare_redo_only(ctx)
 
                 def op_state_query(ctx: dict[str, Any], _t: dec = mid_t) -> None:
                     events = ctx["win"].pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]
@@ -573,8 +580,14 @@ def measure_event_scale(scales: tuple[int, ...], cold_n: int, warm_n: int) -> di
                 def op_undo(ctx: dict[str, Any], _n: int = scale) -> None:
                     win = ctx["win"]
                     event_operations.undo_event_operation(win)
-                    if len(win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]) != _n:
+                    if len(win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]) != _n or not win.undo_stack.canRedo():
                         raise RuntimeError("undo_event_operation did not restore events")
+
+                def op_redo(ctx: dict[str, Any], _n: int = scale) -> None:
+                    win = ctx["win"]
+                    event_operations.redo_event_operation(win)
+                    if len(win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]) != _n + 1 or not win.undo_stack.canUndo():
+                        raise RuntimeError("redo_event_operation did not reapply events")
 
                 scale_entry: dict[str, Any] = {
                     "state_query": _time_cold_warm_isolated(build_context, teardown_context, op_state_query, cold_n, warm_n),
@@ -614,7 +627,15 @@ def measure_event_scale(scales: tuple[int, ...], cold_n: int, warm_n: int) -> di
                         setup_fn=prepare_undo_only,
                         warm_setup_fn=reset_and_prepare_undo,
                     ),
-                    "redo": "N/A",
+                    "redo": _time_cold_warm_isolated(
+                        build_context,
+                        teardown_context,
+                        op_redo,
+                        cold_n,
+                        warm_n,
+                        setup_fn=prepare_redo_only,
+                        warm_setup_fn=reset_and_prepare_redo,
+                    ),
                 }
                 with patch.object(event_operations.dialog, "MessageDialog", return_value=cfg.YES):
                     scale_entry["delete_all"] = _time_cold_warm_isolated(
@@ -869,13 +890,13 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 "event_scale": (
                     "Real BORIS paths (write_event, delete_selected_events, delete_all_events, "
-                    "undo_event_operation, get_current_states_modifiers_by_subject, "
+                    "undo_event_operation, redo_event_operation, get_current_states_modifiers_by_subject, "
                     "get_events_current_row, checkSameEvent) on deterministic sorted LIVE observations; "
-                    "undo prepares the preceding edit's fill_events_undo_list snapshot and mutation in untimed setup "
-                    "and times only undo_event_operation; each cold sample builds a fresh isolated MainWindow, "
+                    "undo prepares a real write_event delta in untimed setup and times only undo_event_operation; "
+                    "redo prepares write_event + undo_event_operation in untimed setup and times only "
+                    "redo_event_operation; each cold sample builds a fresh isolated MainWindow, "
                     "synthetic project, and loaded observation with gc.collect() before timing; warm samples run "
-                    "after 2 untimed warm-up iterations on a dedicated steady-state MainWindow; redo is 'N/A' "
-                    "until Wave 2 adds QUndoStack."
+                    "after 2 untimed warm-up iterations on a dedicated steady-state MainWindow."
                 ),
                 "project_io_50k": (
                     "Real project_functions.write_project_json (default indentation) and open_project_json on a "

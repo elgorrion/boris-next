@@ -1,0 +1,531 @@
+"""Tests for Wave 2 Step 10 compact delta-based QUndoStack (Undo + Redo + Macros)."""
+
+from __future__ import annotations
+
+import copy
+import gc
+import tracemalloc
+from decimal import Decimal as dec
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from PySide6.QtCore import QCoreApplication, QEvent, Qt
+from PySide6.QtGui import QKeyEvent, QKeySequence
+
+from boris import config as cfg
+from boris import (
+    core,
+    event_operations,
+    event_store,
+    event_undo,
+    events_table_model,
+    observation_operations,
+    project_functions,
+    state_events,
+    write_event,
+)
+
+OBS_ID = "obs_undo"
+OBS_ID_2 = "obs_undo_2"
+
+
+def _make_project(events: list[list], events_2: list[list] | None = None) -> dict:
+    pj = copy.deepcopy(cfg.EMPTY_PROJECT)
+    pj[cfg.TIME_FORMAT] = cfg.S
+    pj[cfg.PROJECT_NAME] = "undo_test"
+    pj[cfg.PROJECT_DATE] = "2026-12-14T00:00:00"
+    pj[cfg.SUBJECTS] = {
+        "0": {cfg.SUBJECT_KEY: "1", cfg.SUBJECT_NAME: "Alice", cfg.DESCRIPTION: ""},
+        "1": {cfg.SUBJECT_KEY: "2", cfg.SUBJECT_NAME: "Bob", cfg.DESCRIPTION: ""},
+    }
+    pj[cfg.ETHOGRAM] = {
+        "0": {
+            cfg.TYPE: cfg.STATE_EVENT,
+            cfg.BEHAVIOR_KEY: "r",
+            cfg.BEHAVIOR_CODE: "Rest",
+            cfg.DESCRIPTION: "",
+            cfg.BEHAVIOR_CATEGORY: "",
+            cfg.MODIFIERS: {},
+            cfg.EXCLUDED: "Move",
+            cfg.CODING_MAP: "",
+            cfg.COLOR: "",
+        },
+        "1": {
+            cfg.TYPE: cfg.STATE_EVENT,
+            cfg.BEHAVIOR_KEY: "m",
+            cfg.BEHAVIOR_CODE: "Move",
+            cfg.DESCRIPTION: "",
+            cfg.BEHAVIOR_CATEGORY: "",
+            cfg.MODIFIERS: {},
+            cfg.EXCLUDED: "Rest",
+            cfg.CODING_MAP: "",
+            cfg.COLOR: "",
+        },
+        "2": {
+            cfg.TYPE: cfg.POINT_EVENT,
+            cfg.BEHAVIOR_KEY: "c",
+            cfg.BEHAVIOR_CODE: "Call",
+            cfg.DESCRIPTION: "",
+            cfg.BEHAVIOR_CATEGORY: "",
+            cfg.MODIFIERS: {},
+            cfg.EXCLUDED: "",
+            cfg.CODING_MAP: "",
+            cfg.COLOR: "",
+        },
+    }
+    pj[cfg.OBSERVATIONS] = {
+        OBS_ID: {
+            cfg.TYPE: cfg.LIVE,
+            "date": "2026-12-14T00:00:00",
+            cfg.DESCRIPTION: "",
+            cfg.TIME_OFFSET: dec("0.000"),
+            cfg.EVENTS: events,
+            cfg.OBSERVATION_TIME_INTERVAL: [0, 0],
+            cfg.INDEPENDENT_VARIABLES: {},
+        },
+        OBS_ID_2: {
+            cfg.TYPE: cfg.LIVE,
+            "date": "2026-12-14T00:00:00",
+            cfg.DESCRIPTION: "",
+            cfg.TIME_OFFSET: dec("0.000"),
+            cfg.EVENTS: [] if events_2 is None else events_2,
+            cfg.OBSERVATION_TIME_INTERVAL: [0, 0],
+            cfg.INDEPENDENT_VARIABLES: {},
+        },
+    }
+    return pj
+
+
+def _build_window(qapp, events: list[list], project_path: str = "undo_test.boris") -> core.MainWindow:
+    win = core.MainWindow("", no_first_launch_dialog=True)
+    win.results_objects = []
+    win.processes = []
+    win.overlays = {}
+    win.MPV_IPC_MODE = False
+    pj = _make_project(events)
+    win.load_project(project_path, False, pj)
+    assert observation_operations.load_observation(win, OBS_ID, mode=cfg.OBS_START) == ""
+    win.liveObservationStarted = True
+    win.currentSubject = "Alice"
+    win.getLaps = lambda _n=0: dec("10.000")
+    return win
+
+
+def _teardown_window(qapp, win: core.MainWindow) -> None:
+    if getattr(win, "automaticBackupTimer", None) is not None:
+        win.automaticBackupTimer.stop()
+    event_undo.reset_undo_stack(win)
+    win.detach_event_store()
+    tv = getattr(win, "tv_events", None)
+    if tv is not None:
+        model = tv.model()
+        tv.setModel(None)
+        if model is not None:
+            model.deleteLater()
+    win.pj = {}
+    win.results_objects.clear()
+    win.event_state = []
+    win.tv_idx2events_idx = []
+    if "getLaps" in getattr(win, "__dict__", {}):
+        del win.__dict__["getLaps"]
+    win.hide()
+    win.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    qapp.processEvents()
+
+
+def _snapshot(win: core.MainWindow) -> list[list]:
+    return [row[:] for row in win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]]
+
+
+def _assert_undo_redo_roundtrip(win: core.MainWindow, before: list[list], after: list[list]) -> None:
+    assert _snapshot(win) == after
+    assert win.undo_stack.canUndo()
+    event_operations.undo_event_operation(win)
+    assert _snapshot(win) == before
+    assert win.tv_events.model().rowCount() == len(before)
+    assert win.undo_stack.canRedo()
+    event_operations.redo_event_operation(win)
+    assert _snapshot(win) == after
+    assert win.tv_events.model().rowCount() == len(after)
+
+
+def test_undo_redo_roundtrip_all_operations_and_boris_interchange(monkeypatch, qapp, tmp_path: Path):
+    base = [
+        [dec("1.000"), "Alice", "Rest", "", "alpha"],
+        [dec("3.000"), "Alice", "Call", "", "beta"],
+        [dec("5.000"), "Bob", "Call", "", "gamma"],
+    ]
+    project_file = tmp_path / "roundtrip.boris"
+    win = _build_window(qapp, [r[:] for r in base], project_path=str(project_file))
+    try:
+        # Baseline .boris serialization
+        before_file = tmp_path / "before.boris"
+        project_functions.write_project_json(str(before_file), win.pj, cfg.PROJECT_FILE_INDENTATION_DEFAULT_VALUE)
+        before_json = before_file.read_text(encoding="utf-8")
+
+        # 1. Single insert
+        b = _snapshot(win)
+        ev_ins = {cfg.TYPE: cfg.POINT_EVENT, cfg.BEHAVIOR_CODE: "Call", cfg.SUBJECT: "Alice", cfg.MODIFIERS: {}, cfg.EXCLUDED: "", cfg.COMMENT: "ins"}
+        assert write_event.write_event(win, ev_ins, dec("2.000")) == 0
+        after_insert = _snapshot(win)
+        _assert_undo_redo_roundtrip(win, b, after_insert)
+
+        # Verify .boris interchange parity after Undo vs before, and Redo vs after
+        event_operations.undo_event_operation(win)
+        undone_file = tmp_path / "undone.boris"
+        project_functions.write_project_json(str(undone_file), win.pj, cfg.PROJECT_FILE_INDENTATION_DEFAULT_VALUE)
+        assert undone_file.read_text(encoding="utf-8") == before_json
+        event_operations.redo_event_operation(win)
+        after_file = tmp_path / "after.boris"
+        project_functions.write_project_json(str(after_file), win.pj, cfg.PROJECT_FILE_INDENTATION_DEFAULT_VALUE)
+        _, _, loaded_pj, _ = project_functions.open_project_json(str(after_file))
+        assert loaded_pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS] == after_insert
+
+        # 2. Single edit in-place + single edit with timestamp move
+        b = _snapshot(win)
+        ev_edit = dict(ev_ins, **{cfg.COMMENT: "edited", "row": 1})
+        assert write_event.write_event(win, ev_edit, dec("2.000")) == 0
+        _assert_undo_redo_roundtrip(win, b, _snapshot(win))
+
+        b = _snapshot(win)
+        ev_move = dict(ev_ins, **{cfg.COMMENT: "moved", "row": 1})
+        assert write_event.write_event(win, ev_move, dec("6.000")) == 0
+        assert _snapshot(win)[-1][0] == dec("6.000")
+        _assert_undo_redo_roundtrip(win, b, _snapshot(win))
+
+        # 3. Compound macro: Move excludes active Rest -> auto-stops Rest at 7.999 AND starts Move at 8.000
+        b = _snapshot(win)
+        ev_move_state = {
+            cfg.TYPE: cfg.STATE_EVENT,
+            cfg.BEHAVIOR_CODE: "Move",
+            cfg.SUBJECT: "Alice",
+            cfg.MODIFIERS: {},
+            cfg.EXCLUDED: "Rest",
+            cfg.COMMENT: "",
+        }
+        assert write_event.write_event(win, ev_move_state, dec("8.000")) == 0
+        after_macro = _snapshot(win)
+        assert len(after_macro) == len(b) + 2
+        assert after_macro[-2][:3] == [dec("7.999"), "Alice", "Rest"]
+        assert after_macro[-1][:3] == [dec("8.000"), "Alice", "Move"]
+        _assert_undo_redo_roundtrip(win, b, after_macro)
+
+        # 4. Single delete + multi-row non-contiguous delete
+        b = _snapshot(win)
+        win.tv_events.clearSelection()
+        win.tv_events.selectRow(1)
+        event_operations.delete_selected_events(win)
+        assert len(_snapshot(win)) == len(b) - 1
+        _assert_undo_redo_roundtrip(win, b, _snapshot(win))
+
+        b = _snapshot(win)
+        win.tv_events.clearSelection()
+        win.tv_events.setSelectionMode(win.tv_events.SelectionMode.MultiSelection)
+        win.tv_events.selectRow(0)
+        win.tv_events.selectRow(2)
+        event_operations.delete_selected_events(win)
+        win.tv_events.setSelectionMode(win.tv_events.SelectionMode.ExtendedSelection)
+        assert len(_snapshot(win)) == len(b) - 2
+        _assert_undo_redo_roundtrip(win, b, _snapshot(win))
+
+        # 5. Paste clipboard
+        b = _snapshot(win)
+        qapp.clipboard().setText("2.500\tBob\tCall\t\tpasted1\n9.500\tAlice\tCall\t\tpasted2")
+        event_operations.paste_clipboard_to_events(win)
+        assert len(_snapshot(win)) == len(b) + 2
+        _assert_undo_redo_roundtrip(win, b, _snapshot(win))
+
+        # 6. Add comment + edit_time_selected_events (reordering timestamps)
+        b = _snapshot(win)
+        win.tv_events.clearSelection()
+        win.tv_events.selectRow(0)
+        monkeypatch.setattr(event_operations.QInputDialog, "getText", lambda *_a, **_k: ("commented", True))
+        event_operations.add_comment(win)
+        assert _snapshot(win)[0][4] == "commented"
+        _assert_undo_redo_roundtrip(win, b, _snapshot(win))
+
+        b = _snapshot(win)
+        win.tv_events.clearSelection()
+        win.tv_events.selectRow(0)
+        class _TimeDlg:
+            def __init__(self, *_):
+                self.label = SimpleNamespace(setText=lambda *_: None)
+                self.time_widget = SimpleNamespace(get_time=lambda: dec("50.000"))
+            def setWindowTitle(self, *_): pass
+            def exec_(self): return True
+        monkeypatch.setattr(event_operations.dialog, "Ask_time", _TimeDlg)
+        monkeypatch.setattr(event_operations.dialog, "MessageDialog", lambda *_: cfg.YES)
+        event_operations.edit_time_selected_events(win)
+        assert _snapshot(win)[-1][0] > dec("50.000")
+        _assert_undo_redo_roundtrip(win, b, _snapshot(win))
+
+        # 6b. Multi-row edit_selected_events
+        b = _snapshot(win)
+        win.tv_events.clearSelection()
+        win.tv_events.setSelectionMode(win.tv_events.SelectionMode.MultiSelection)
+        win.tv_events.selectRow(0)
+        win.tv_events.selectRow(1)
+        win.tv_events.setSelectionMode(win.tv_events.SelectionMode.ExtendedSelection)
+
+        class _EditSelectedDlg:
+            def __init__(self):
+                self.all_subjects = []
+                self.all_behaviors = []
+                self.rbSubject = SimpleNamespace(isChecked=lambda: True)
+                self.rbBehavior = SimpleNamespace(isChecked=lambda: False)
+                self.rbComment = SimpleNamespace(isChecked=lambda: True)
+                self.newText = SimpleNamespace(selectedItems=lambda: [SimpleNamespace(text=lambda: "Bob")])
+                self.commentText = SimpleNamespace(text=lambda: "batch_edit")
+
+            def exec_(self):
+                return True
+
+        monkeypatch.setattr(event_operations, "EditSelectedEvents", _EditSelectedDlg)
+        event_operations.edit_selected_events(win)
+        assert _snapshot(win)[0][4] == "batch_edit" and _snapshot(win)[1][4] == "batch_edit"
+        _assert_undo_redo_roundtrip(win, b, _snapshot(win))
+
+        # 7. Find/Replace (single & replace-all)
+        b = _snapshot(win)
+        win.find_replace_dialog = SimpleNamespace(
+            combo_fields=SimpleNamespace(currentIndex=lambda: 4, currentText=lambda: "Comment"),
+            findText=SimpleNamespace(text=lambda: "pasted"),
+            replaceText=SimpleNamespace(text=lambda: "replaced"),
+            cbFindInSelectedEvents=SimpleNamespace(isChecked=lambda: False),
+            cb_case_sensitive=SimpleNamespace(isChecked=lambda: True),
+            rowsToFind=set(),
+            currentIdx=-1,
+            currentIdx_idx=-1,
+            close=lambda: None,
+        )
+        monkeypatch.setattr(core.dialog, "MessageDialog", lambda *_: cfg.OK)
+        win.click_signal_find_replace_in_events("FIND_REPLACE_ALL")
+        assert any("replaced" in r[4] for r in _snapshot(win))
+        _assert_undo_redo_roundtrip(win, b, _snapshot(win))
+
+        # 8. fix_unpaired_events
+        b = _snapshot(win)
+        class _FixDlg:
+            def __init__(self, *_):
+                self.label = SimpleNamespace(setText=lambda *_: None)
+                self.time_widget = SimpleNamespace(
+                    rb_seconds=SimpleNamespace(setChecked=lambda *_: None),
+                    le_seconds=SimpleNamespace(setFocus=lambda *_: None),
+                    rb_time=SimpleNamespace(setChecked=lambda *_: None),
+                    get_time=lambda: dec("100.000"),
+                )
+            def setWindowTitle(self, *_): pass
+            def exec_(self): return True
+        monkeypatch.setattr(state_events.dialog, "Ask_time", _FixDlg)
+        state_events.fix_unpaired_events(win, silent_mode=True)
+        if _snapshot(win) != b:
+            _assert_undo_redo_roundtrip(win, b, _snapshot(win))
+
+        # 9. delete_all_events
+        b = _snapshot(win)
+        monkeypatch.setattr(event_operations.dialog, "MessageDialog", lambda *_: cfg.YES)
+        event_operations.delete_all_events(win)
+        assert _snapshot(win) == []
+        _assert_undo_redo_roundtrip(win, b, [])
+
+        # Undo ALL steps back to the exact initial baseline and verify .boris serialization parity!
+        while win.undo_stack.canUndo():
+            event_operations.undo_event_operation(win)
+        assert _snapshot(win) == base
+        full_undo_file = tmp_path / "full_undo.boris"
+        project_functions.write_project_json(str(full_undo_file), win.pj, cfg.PROJECT_FILE_INDENTATION_DEFAULT_VALUE)
+        assert full_undo_file.read_text(encoding="utf-8") == before_json
+    finally:
+        _teardown_window(qapp, win)
+
+
+def test_1000_edits_at_50k_events_memory_under_2mb(qapp):
+    n_events = 50_000
+    events = [
+        [dec(f"{i * 0.1:.3f}"), "Alice" if i % 2 == 0 else "Bob", "Call", "", f"e{i}"]
+        for i in range(n_events)
+    ]
+    win = _build_window(qapp, events)
+    try:
+        win.undo_stack.setUndoLimit(1000)
+        store = win.event_store
+        assert store is not None and len(store.events) == n_events
+        baseline_first = store.events[0][:]
+        baseline_mid = store.events[25_000][:]
+
+        gc.collect()
+        tracemalloc.start()
+        try:
+            for step in range(1000):
+                mod = step % 3
+                if mod == 0:
+                    t = dec(f"{5000.0 + step * 0.01:.3f}")
+                    with event_undo.capture_deltas(win, store, "insert"):
+                        store.insert([t, "Alice", "Call", "", f"ins{step}"], keep_sorted=True)
+                elif mod == 1:
+                    idx = 10_000 + step
+                    row = store.events[idx][:]
+                    row[4] = f"ed{step}"
+                    with event_undo.capture_deltas(win, store, "edit"):
+                        store.replace(idx, row)
+                else:
+                    idx = 20_000 + (step // 3)
+                    with event_undo.capture_deltas(win, store, "delete"):
+                        store.delete_indices([idx])
+            current_bytes, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert win.undo_stack.count() == 1000
+        assert current_bytes < 2 * 1024 * 1024, f"1,000-edit undo memory {current_bytes} >= 2 MB (peak={peak_bytes})"
+        assert peak_bytes < 2 * 1024 * 1024, f"1,000-edit peak undo memory {peak_bytes} >= 2 MB"
+
+        # Verify full 1,000-step undo and 1,000-step redo integrity
+        after_len = len(store.events)
+        for _ in range(1000):
+            win.undo_stack.undo()
+        assert len(store.events) == n_events
+        assert store.events[0] == baseline_first
+        assert store.events[25_000] == baseline_mid
+        assert not win.undo_stack.canUndo()
+
+        for _ in range(1000):
+            win.undo_stack.redo()
+        assert len(store.events) == after_len
+        assert not win.undo_stack.canRedo()
+    finally:
+        _teardown_window(qapp, win)
+
+
+def test_clean_state_ui_actions_shortcuts_and_stack_clearing(qapp, tmp_path: Path):
+    base = [[dec("1.000"), "Alice", "Call", "", "one"]]
+    save_path = tmp_path / "clean_state.boris"
+    win = _build_window(qapp, base, project_path=str(save_path))
+    try:
+        # UI actions & menu ordering & shortcuts
+        assert hasattr(win, "actionRedo")
+        menu_actions = win.menuObservations.actions()
+        assert menu_actions.index(win.actionRedo) == menu_actions.index(win.actionUndo) + 1
+        assert win.actionUndo.shortcut() == QKeySequence("Ctrl+Z")
+        redo_shortcuts = win.actionRedo.shortcuts()
+        assert QKeySequence("Ctrl+Shift+Z") in redo_shortcuts
+        assert QKeySequence("Ctrl+Y") in redo_shortcuts
+        assert not win.actionUndo.isEnabled()
+        assert not win.actionRedo.isEnabled()
+        assert win.undo_stack.isClean()
+        assert win.projectChanged is False
+
+        # Empty buffers report clean statusbar messages
+        event_operations.undo_event_operation(win)
+        assert "Undo buffer is empty" in win.statusbar.currentMessage()
+        event_operations.redo_event_operation(win)
+        assert "Redo buffer is empty" in win.statusbar.currentMessage()
+
+        # Insert -> dirty, Undo enabled, Redo disabled
+        ev_ins = {cfg.TYPE: cfg.POINT_EVENT, cfg.BEHAVIOR_CODE: "Call", cfg.SUBJECT: "Alice", cfg.MODIFIERS: {}, cfg.EXCLUDED: "", cfg.COMMENT: "two"}
+        assert write_event.write_event(win, ev_ins, dec("2.000")) == 0
+        assert win.actionUndo.isEnabled()
+        assert "last event insertion" in win.actionUndo.text()
+        assert not win.actionRedo.isEnabled()
+        assert not win.undo_stack.isClean()
+        assert win.projectChanged is True
+
+        # Ctrl+Z via keyPressEvent -> back to clean
+        ev_ctrl_z = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+        win.keyPressEvent(ev_ctrl_z)
+        assert len(_snapshot(win)) == 1
+        assert not win.actionUndo.isEnabled()
+        assert win.actionRedo.isEnabled()
+        assert win.undo_stack.isClean()
+        assert win.projectChanged is False
+
+        # Ctrl+Shift+Z via keyPressEvent -> redo -> dirty
+        ev_ctrl_shift_z = QKeyEvent(
+            QEvent.Type.KeyPress,
+            Qt.Key.Key_Z,
+            Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+        )
+        win.keyPressEvent(ev_ctrl_shift_z)
+        assert len(_snapshot(win)) == 2
+        assert not win.undo_stack.isClean()
+        assert win.projectChanged is True
+
+        # Save marks clean; undo past save marks dirty; Ctrl+Y returns to clean
+        assert win.save_project_json(str(save_path)) == 0
+        assert win.undo_stack.isClean()
+        assert win.projectChanged is False
+
+        event_operations.undo_event_operation(win)
+        assert not win.undo_stack.isClean()
+        assert win.projectChanged is True
+
+        ev_ctrl_y = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Y, Qt.KeyboardModifier.ControlModifier)
+        win.keyPressEvent(ev_ctrl_y)
+        assert win.undo_stack.isClean()
+        assert win.projectChanged is False
+
+        # Switching observation clears stack
+        assert observation_operations.load_observation(win, OBS_ID_2, mode=cfg.OBS_START) == ""
+        assert win.undo_stack.count() == 0
+        assert not win.actionUndo.isEnabled()
+        assert not win.actionRedo.isEnabled()
+
+        # Closing observation clears stack
+        assert write_event.write_event(win, ev_ins, dec("3.000")) == 0
+        assert win.undo_stack.count() == 1
+        observation_operations.close_observation(win)
+        assert win.undo_stack.count() == 0
+        assert not win.actionUndo.isEnabled()
+        assert not win.actionRedo.isEnabled()
+    finally:
+        _teardown_window(qapp, win)
+
+
+def test_undo_redo_zero_leaks_on_teardown(qapp):
+    gc.collect()
+    base_stores = event_store.active_store_count()
+    base_wins = sum(isinstance(o, core.MainWindow) for o in gc.get_objects())
+    base_models = sum(isinstance(o, events_table_model.EventsTableModel) for o in gc.get_objects())
+    base_proxies = sum(isinstance(o, events_table_model.EventsFilterProxyModel) for o in gc.get_objects())
+
+    screen_conns: list[object] = []
+
+    class _SigProxy:
+        def __init__(self, sig):
+            self._sig = sig
+
+        def connect(self, *args, **kwargs):
+            conn = self._sig.connect(*args, **kwargs)
+            screen_conns.append(conn)
+            return conn
+
+        def __getattr__(self, name):
+            return getattr(self._sig, name)
+
+    class _AppProxy:
+        def __init__(self, real_app):
+            self._real_app = real_app
+            self.screenRemoved = _SigProxy(real_app.screenRemoved)
+
+        def __getattr__(self, name):
+            return getattr(self._real_app, name)
+
+    with patch.object(core.QApplication, "instance", staticmethod(lambda: _AppProxy(qapp))):
+        win = _build_window(qapp, [[dec("1.000"), "Alice", "Call", "", "a"]])
+    ev_ins = {cfg.TYPE: cfg.POINT_EVENT, cfg.BEHAVIOR_CODE: "Call", cfg.SUBJECT: "Alice", cfg.MODIFIERS: {}, cfg.EXCLUDED: "", cfg.COMMENT: "b"}
+    assert write_event.write_event(win, ev_ins, dec("2.000")) == 0
+    event_operations.undo_event_operation(win)
+    event_operations.redo_event_operation(win)
+    for conn in screen_conns:
+        qapp.screenRemoved.disconnect(conn)
+    screen_conns.clear()
+    _teardown_window(qapp, win)
+    del win
+    gc.collect()
+
+    assert event_store.active_store_count() == base_stores
+    assert sum(isinstance(o, core.MainWindow) for o in gc.get_objects()) == base_wins
+    assert sum(isinstance(o, events_table_model.EventsTableModel) for o in gc.get_objects()) == base_models
+    assert sum(isinstance(o, events_table_model.EventsFilterProxyModel) for o in gc.get_objects()) == base_proxies

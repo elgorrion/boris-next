@@ -26,7 +26,7 @@ from decimal import Decimal as dec
 from PySide6.QtWidgets import QAbstractItemView, QMessageBox
 
 from . import config as cfg
-from . import dialog, event_store, project_functions, select_observations
+from . import dialog, event_store, event_undo, project_functions, select_observations
 
 
 def check_state_events(self, mode: str = "all") -> None:
@@ -137,7 +137,13 @@ def fix_unpaired_events(self, silent_mode: bool = False):
                         event[cfg.PJ_OBS_FIELDS[cfg.MEDIA][cfg.FRAME_INDEX]] = frame_idx
                 self.seek_mediaplayer(mem_time)
 
-            event_store.for_window(self).insert_many(events_to_add, keep_sorted=True)
+            store = event_store.for_window(self)
+            inserted_indices = store.insert_many(events_to_add, keep_sorted=True)
+            event_undo.push_delta(
+                self,
+                "'Fix unpaired state events'",
+                inserted=sorted((idx, store.events[idx][:]) for idx in inserted_indices),
+            )
             self.project_changed()
             self.load_tw_events(self.observationId)
 

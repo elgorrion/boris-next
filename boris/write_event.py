@@ -24,10 +24,11 @@ Copyright 2012-2026 Olivier Friard
 import logging
 import pathlib as pl
 import re
+from bisect import bisect_right
 from decimal import Decimal as dec
 
 from . import config as cfg
-from . import dialog, event_operations, event_store, select_modifiers
+from . import dialog, event_operations, event_store, event_undo, select_modifiers
 from . import utilities as util
 
 logger = logging.getLogger(__name__)
@@ -305,60 +306,58 @@ def write_event(self, event: dict, mem_time: dec) -> int:
     else:  # do not ask modifier
         modifier_str = ""
 
-    # update current state
-    # TODO: verify event["subject"] / self.currentSubject
-
-    # print(f"{current_states=}")
-
-    # logger.debug(f"self.currentSubject {self.currentSubject}")
-    # logger.debug(f"current_states {current_states}")
-
-    # fill the undo list
-    event_operations.fill_events_undo_list(self, "Undo last event edition" if editing_event else "Undo last event insertion")
-
-    logger.debug("save list of events for undo operation")
+    undo_desc = "last event edition" if editing_event else "last event insertion"
+    if not event_undo.has_undo_stack(self):
+        event_operations.fill_events_undo_list(self, f"Undo {undo_desc}")
 
     store = event_store.for_window(self)
 
-    if not editing_event:
-        if self.currentSubject:
-            csj: list = []  # list of current state for the current subject
-            for idx in current_states:
-                if idx in self.pj[cfg.SUBJECTS] and self.pj[cfg.SUBJECTS][idx][cfg.SUBJECT_NAME] == self.currentSubject:
-                    csj = current_states[idx]
-                    break
+    with event_undo.capture_deltas(self, store, undo_desc):
+        if not editing_event:
+            if self.currentSubject:
+                csj: list = []  # list of current state for the current subject
+                for idx, subj_states in current_states.items():
+                    if idx in self.pj[cfg.SUBJECTS] and self.pj[cfg.SUBJECTS][idx][cfg.SUBJECT_NAME] == self.currentSubject:
+                        csj = subj_states
+                        break
+            else:  # no focal subject
+                csj = current_states.get("", [])
 
-        else:  # no focal subject
-            try:
-                csj = current_states[""]
-            except Exception:
-                csj = []
+            logger.debug(f"{csj=}")
 
-        logger.debug(f"{csj=}")
+            if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] in (cfg.LIVE, cfg.MEDIA):
+                check_index = cfg.PJ_OBS_FIELDS[self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE]][cfg.TIME]
+            if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.IMAGES:
+                check_index = cfg.PJ_OBS_FIELDS[cfg.IMAGES][cfg.IMAGE_INDEX]
 
-        # print(f"{csj=}")
+            excluded_set = set(event[cfg.EXCLUDED].split(",")) if event[cfg.EXCLUDED] else set()
+            need_cm = {cs for cs in csj if cs == event[cfg.BEHAVIOR_CODE] or cs in excluded_set}
+            cm: dict = {}  # modifiers for current behaviors
+            if need_cm:
+                events_seq = store.events
+                if store._index_valid and store._state_sorted and store._state_key_col == check_index:
+                    hi = bisect_right(store._state_keys, position)
+                    pending = set(need_cm)
+                    for i in range(hi - 1, -1, -1):
+                        ev = events_seq[i]
+                        if ev[cfg.EVENT_SUBJECT_FIELD_IDX] == self.currentSubject and ev[cfg.EVENT_BEHAVIOR_FIELD_IDX] in pending:
+                            code = ev[cfg.EVENT_BEHAVIOR_FIELD_IDX]
+                            cm[code] = ev[cfg.EVENT_MODIFIER_FIELD_IDX]
+                            pending.remove(code)
+                            if not pending:
+                                break
+                else:
+                    for cs in need_cm:
+                        for ev in events_seq:
+                            if ev[check_index] > position:
+                                break
+                            if ev[cfg.EVENT_SUBJECT_FIELD_IDX] == self.currentSubject and ev[cfg.EVENT_BEHAVIOR_FIELD_IDX] == cs:
+                                cm[cs] = ev[cfg.EVENT_MODIFIER_FIELD_IDX]
 
-        if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] in (cfg.LIVE, cfg.MEDIA):
-            check_index = cfg.PJ_OBS_FIELDS[self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE]][cfg.TIME]
-        if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.IMAGES:
-            check_index = cfg.PJ_OBS_FIELDS[cfg.IMAGES][cfg.IMAGE_INDEX]
-
-        cm: dict = {}  # modifiers for current behaviors
-        for cs in csj:
-            for ev in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]:
-                if ev[check_index] > position:
-                    break
-
-                if ev[cfg.EVENT_SUBJECT_FIELD_IDX] == self.currentSubject:
-                    if ev[cfg.EVENT_BEHAVIOR_FIELD_IDX] == cs:
-                        cm[cs] = ev[cfg.EVENT_MODIFIER_FIELD_IDX]
-
-        if flag_ask_at_stop:
-            # set modifier to START behavior
-            if event[cfg.BEHAVIOR_CODE] in csj:
+            if flag_ask_at_stop and event[cfg.BEHAVIOR_CODE] in csj:
+                # set modifier to START behavior
                 mem_idx = -1
                 for idx, e in enumerate(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]):
-                    # print(f"{e=}")
                     if e[0] >= mem_time:
                         break
                     # same behavior, same subject and modifier(s) not set
@@ -370,45 +369,44 @@ def write_event(self, event: dict, mem_time: dec) -> int:
                     store.replace(mem_idx, updated_start)
                     csj.remove(event[cfg.BEHAVIOR_CODE])
 
-        for cs in csj:
-            # close state if same state without modifier
-            if (
-                self.config_param["close_the_same_current_event"]
-                and (event[cfg.BEHAVIOR_CODE] == cs)
-                and modifier_str.replace("None", "").replace("|", "") == ""
-            ):
-                modifier_str = cm[cs]
-                continue
+            for cs in csj:
+                # close state if same state without modifier
+                if (
+                    self.config_param["close_the_same_current_event"]
+                    and (event[cfg.BEHAVIOR_CODE] == cs)
+                    and modifier_str.replace("None", "").replace("|", "") == ""
+                ):
+                    modifier_str = cm[cs]
+                    continue
 
-            if (event[cfg.EXCLUDED] and cs in event[cfg.EXCLUDED].split(",")) or (
-                event[cfg.BEHAVIOR_CODE] == cs and cm[cs] != modifier_str
-            ):
-                # check if behavior to stop is a 'ask modifier at stop'
-                behavior_to_stop = [
-                    self.pj[cfg.ETHOGRAM][x]
-                    for x in self.pj[cfg.ETHOGRAM]
-                    if self.pj[cfg.ETHOGRAM][x][cfg.BEHAVIOR_CODE] == cs
-                    and self.pj[cfg.ETHOGRAM][x]["type"] in (cfg.STATE_EVENT, cfg.STATE_EVENT_WITH_CODING_MAP)
-                ]
-                if behavior_to_stop:
-                    behavior_to_stop = behavior_to_stop[0]
+                if (event[cfg.EXCLUDED] and cs in excluded_set) or (
+                    event[cfg.BEHAVIOR_CODE] == cs and cm[cs] != modifier_str
+                ):
+                    # check if behavior to stop is a 'ask modifier at stop'
+                    behavior_to_stop = [
+                        self.pj[cfg.ETHOGRAM][x]
+                        for x in self.pj[cfg.ETHOGRAM]
+                        if self.pj[cfg.ETHOGRAM][x][cfg.BEHAVIOR_CODE] == cs
+                        and self.pj[cfg.ETHOGRAM][x]["type"] in (cfg.STATE_EVENT, cfg.STATE_EVENT_WITH_CODING_MAP)
+                    ]
+                    if behavior_to_stop:
+                        behavior_to_stop = behavior_to_stop[0]
 
-                    flag_behavior_ask_at_stop = False
-                    for idx in behavior_to_stop[cfg.MODIFIERS]:
-                        if behavior_to_stop[cfg.MODIFIERS][idx].get("ask at stop", False):
-                            flag_behavior_ask_at_stop = True
-                            break
-                    if flag_behavior_ask_at_stop:
-                        modifiers_selector = select_modifiers.ModifiersList(
-                            behavior_to_stop[cfg.BEHAVIOR_CODE],
-                            eval(str(behavior_to_stop[cfg.MODIFIERS])),
-                            currentModifier="",
-                        )
+                        flag_behavior_ask_at_stop = False
+                        for idx in behavior_to_stop[cfg.MODIFIERS]:
+                            if behavior_to_stop[cfg.MODIFIERS][idx].get("ask at stop", False):
+                                flag_behavior_ask_at_stop = True
+                                break
+                        if flag_behavior_ask_at_stop:
+                            modifiers_selector = select_modifiers.ModifiersList(
+                                behavior_to_stop[cfg.BEHAVIOR_CODE],
+                                eval(str(behavior_to_stop[cfg.MODIFIERS])),
+                                currentModifier="",
+                            )
 
-                        r = modifiers_selector.exec_()
-                        if not r:
-                            return
-                        if r:
+                            r = modifiers_selector.exec_()
+                            if not r:
+                                return
                             selected_modifiers = modifiers_selector.get_modifiers()
 
                             behavior_to_stop_modifier_str: str = ""
@@ -425,97 +423,40 @@ def write_event(self, event: dict, mem_time: dec) -> int:
                             for idx, e in enumerate(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]):
                                 if e[0] >= mem_time - dec("0.001"):
                                     break
-                                # same behavior, same subject and modifier(s) not set
                                 if e[2] == behavior_to_stop[cfg.BEHAVIOR_CODE] and e[1] == self.currentSubject and e[3] == "":
                                     mem_idx = idx
                             if mem_idx != -1:
                                 updated_start = list(store.events[mem_idx])
                                 updated_start[3] = behavior_to_stop_modifier_str
                                 store.replace(mem_idx, updated_start)
+                        else:
+                            behavior_to_stop_modifier_str = cm[cs]
 
-                    else:
-                        behavior_to_stop_modifier_str = cm[cs]
+                    # add excluded state event to observations (= STOP them)
+                    obs_type = self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE]
+                    if obs_type == cfg.IMAGES:
+                        store.insert(
+                            [mem_time, self.currentSubject, cs, behavior_to_stop_modifier_str, "", image_idx, image_path],
+                            keep_sorted=True,
+                        )
+                    elif obs_type in (cfg.LIVE, cfg.MEDIA):
+                        stop_row = [mem_time - dec("0.001"), self.currentSubject, cs, behavior_to_stop_modifier_str, ""]
+                        if obs_type == cfg.MEDIA:
+                            stop_row.append(cfg.NA)
+                        store.insert(stop_row, keep_sorted=True)
 
-                # add excluded state event to observations (= STOP them)
-                if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] in (cfg.LIVE):
-                    store.insert(
-                        [mem_time - dec("0.001"), self.currentSubject, cs, behavior_to_stop_modifier_str, ""],
-                        keep_sorted=True,
-                    )
-
-                if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] in (cfg.MEDIA):
-                    store.insert(
-                        [mem_time - dec("0.001"), self.currentSubject, cs, behavior_to_stop_modifier_str, "", cfg.NA],
-                        keep_sorted=True,
-                    )
-
-                if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] in (cfg.IMAGES):
-                    store.insert(
-                        [mem_time, self.currentSubject, cs, behavior_to_stop_modifier_str, "", image_idx, image_path],
-                        keep_sorted=True,
-                    )
-
-    # add event to pj
-    if editing_event:  # modifying event
-        if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.MEDIA:
-            store.replace(
-                event["row"],
-                [
-                    mem_time,
-                    subject,
-                    event[cfg.BEHAVIOR_CODE],
-                    modifier_str,
-                    comment,
-                    frame_idx,
-                ],
-                keep_sorted=True,
-            )
-
-        elif self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.LIVE:
-            store.replace(
-                event["row"],
-                [
-                    mem_time,
-                    subject,
-                    event[cfg.BEHAVIOR_CODE],
-                    modifier_str,
-                    comment,
-                ],
-                keep_sorted=True,
-            )
-
-        elif self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.IMAGES:
-            store.replace(
-                event["row"],
-                [
-                    mem_time,
-                    subject,
-                    event[cfg.BEHAVIOR_CODE],
-                    modifier_str,
-                    comment,
-                    image_idx,
-                    image_path,
-                ],
-                keep_sorted=True,
-            )
-
-    else:  # add event
-        if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.MEDIA:
-            store.insert(
-                [mem_time, subject, event[cfg.BEHAVIOR_CODE], modifier_str, comment, frame_idx],
-                keep_sorted=True,
-            )
-        elif self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.LIVE:
-            store.insert(
-                [mem_time, subject, event[cfg.BEHAVIOR_CODE], modifier_str, comment],
-                keep_sorted=True,
-            )
-
-        elif self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.IMAGES:
-            store.insert(
-                [mem_time, subject, event[cfg.BEHAVIOR_CODE], modifier_str, comment, image_idx, image_path],
-                keep_sorted=True,
-            )
+        # add event to pj
+        obs_type = self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE]
+        new_row = [mem_time, subject, event[cfg.BEHAVIOR_CODE], modifier_str, comment]
+        if obs_type == cfg.MEDIA:
+            new_row.append(frame_idx)
+        elif obs_type == cfg.IMAGES:
+            new_row.extend((image_idx, image_path))
+        if obs_type in (cfg.MEDIA, cfg.LIVE, cfg.IMAGES):
+            if editing_event:
+                store.replace(event["row"], new_row, keep_sorted=True)
+            else:
+                store.insert(new_row, keep_sorted=True)
 
     # reload all events in tw
     self.load_tw_events(self.observationId)

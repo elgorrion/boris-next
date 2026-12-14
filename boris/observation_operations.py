@@ -28,7 +28,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import deque
 from decimal import Decimal as dec
 from math import floor, log2
 from pathlib import Path
@@ -47,7 +46,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import config as cfg
-from . import dialog, gui_utilities, menu_options, project_functions
+from . import dialog, event_undo, gui_utilities, menu_options, project_functions
 from . import utilities as util
 
 logger = logging.getLogger(__name__)
@@ -218,9 +217,8 @@ def close_observation(self):
         self.detach_event_store()
     self.observationId = ""
 
-    # delete undo queue
-    self.undo_queue = deque()
-    self.undo_description = deque()
+    # clear undo/redo history
+    event_undo.reset_undo_stack(self)
 
     if self.playerType in (cfg.MEDIA, cfg.IMAGES):
         for dw in self.dw_player:
@@ -424,6 +422,7 @@ def load_observation(self, obs_id: str, mode: str = cfg.OBS_START) -> str:
         return f"Error: Observation type {self.pj[cfg.OBSERVATIONS][obs_id][cfg.TYPE]} not found"
 
     self.observationId = obs_id
+    event_undo.reset_undo_stack(self)
     if hasattr(self, "get_event_store"):
         self.get_event_store(obs_id)
 

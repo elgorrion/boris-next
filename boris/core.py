@@ -34,7 +34,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import deque
 from decimal import ROUND_DOWN
 from decimal import Decimal as dec
 from pathlib import Path
@@ -65,6 +64,7 @@ from . import (
     core_qrc,  # noqa: F401
     dialog,
     event_store as event_store_mod,
+    event_undo,
     events_cursor,
     events_table_model,
     gui_utilities,
@@ -207,9 +207,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
     processes: list = []  # list of QProcess processes
     overlays: dict = {}  # dict for storing video overlays
-
-    undo_queue = deque()  # queue for undoing event operations
-    undo_description = deque()  # queue for description of event operations
 
     current_player: int = 0  # id of the selected (left click) video player
 
@@ -414,6 +411,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         self.event_store = None
         self._event_store_obs_id = ""
+        event_undo.init_undo_stack(self)
 
         self.automaticBackupTimer = QTimer(self)
         self.automaticBackupTimer.timeout.connect(self.automatic_backup)
@@ -2837,6 +2835,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.pj = dict(pj)
         self.clear_interface()
         self.projectChanged = project_changed
+        event_undo.reset_undo_stack(self)
         self.load_behaviors_in_twEthogram([self.pj[cfg.ETHOGRAM][x][cfg.BEHAVIOR_CODE] for x in self.pj[cfg.ETHOGRAM]])
         self.load_subjects_in_twSubjects([self.pj[cfg.SUBJECTS][x][cfg.SUBJECT_NAME] for x in self.pj[cfg.SUBJECTS]])
         self.projectFileName = str(Path(project_path).absolute())
@@ -3037,6 +3036,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         logger.debug("initialize new project...")
 
         self.detach_event_store()
+        event_undo.reset_undo_stack(self)
         self.w_logo.setVisible(not flag_new)
         self.dwEthogram.setVisible(flag_new)
         self.dwSubjects.setVisible(flag_new)
@@ -3358,6 +3358,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             project_functions.write_project_json(project_file_name, self.pj, file_indentation)
 
             self.projectChanged = False
+            event_undo.mark_undo_clean(self)
             menu_options.update_windows_title(self)
 
             logger.debug("end save_project_json function")
@@ -4888,9 +4889,12 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         )
         text_shortcut = event_text if event_text and len(event_text) == 1 and not has_non_shift_modifier else ""
 
-        # manage Undo
+        # manage Undo / Redo
         if seq == QKeySequence("Ctrl+Z"):
             event_operations.undo_event_operation(self)
+            return
+        if seq in (QKeySequence("Ctrl+Shift+Z"), QKeySequence("Ctrl+Y")):
+            event_operations.redo_event_operation(self)
             return
 
         logger.debug(f"key: {key}    event text: #{ek_text=}#    event key: {ek}   Modifier: {event.modifiers()}")
@@ -5449,79 +5453,70 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if self.find_replace_dialog.combo_fields.currentText() == "Comment":
             fields_list.append(cfg.PJ_OBS_FIELDS[self.playerType][cfg.COMMENT])
 
-        # if self.find_replace_dialog.cbSubject.isChecked():
-        #    fields_list.append(cfg.PJ_OBS_FIELDS[self.playerType][cfg.SUBJECT])
-        # if self.find_replace_dialog.cbBehavior.isChecked():
-        #    fields_list.append(cfg.PJ_OBS_FIELDS[self.playerType][cfg.BEHAVIOR_CODE])
-        # if self.find_replace_dialog.cbModifier.isChecked():
-        #    fields_list.append(cfg.PJ_OBS_FIELDS[self.playerType][cfg.MODIFIER])
-        # if self.find_replace_dialog.cbComment.isChecked():
-        #    fields_list.append(cfg.PJ_OBS_FIELDS[self.playerType][cfg.COMMENT])
-
         store = event_store_mod.for_window(self)
         number_replacement: int = 0
         insensitive_re = re.compile(re.escape(self.find_replace_dialog.findText.text()), re.IGNORECASE)
-        for event_idx, event in enumerate(list(store.events)):
-            # apply modif only to filtered subjects
-            if self.filtered_subjects:
-                if event[cfg.EVENT_SUBJECT_FIELD_IDX] not in self.filtered_subjects:
+        with event_undo.capture_deltas(self, store, "Find/Replace operations"):
+            for event_idx, event in enumerate(list(store.events)):
+                # apply modif only to filtered subjects
+                if self.filtered_subjects and event[cfg.EVENT_SUBJECT_FIELD_IDX] not in self.filtered_subjects:
                     continue
-            # apply modif only to filtered behaviors
-            if self.filtered_behaviors:
-                if event[cfg.EVENT_BEHAVIOR_FIELD_IDX] not in self.filtered_behaviors:
-                    continue
-
-            if event_idx < self.find_replace_dialog.currentIdx:
-                continue
-
-            if (not self.find_replace_dialog.cbFindInSelectedEvents.isChecked()) or (
-                self.find_replace_dialog.cbFindInSelectedEvents.isChecked() and event_idx in self.find_replace_dialog.rowsToFind
-            ):
-                # search only on selected events
-                if event_idx not in self.tv_idx2events_idx:
+                # apply modif only to filtered behaviors
+                if self.filtered_behaviors and event[cfg.EVENT_BEHAVIOR_FIELD_IDX] not in self.filtered_behaviors:
                     continue
 
-                for idx1 in fields_list:
-                    if idx1 <= self.find_replace_dialog.currentIdx_idx:
+                if event_idx < self.find_replace_dialog.currentIdx:
+                    continue
+
+                if (not self.find_replace_dialog.cbFindInSelectedEvents.isChecked()) or (
+                    self.find_replace_dialog.cbFindInSelectedEvents.isChecked() and event_idx in self.find_replace_dialog.rowsToFind
+                ):
+                    # search only on selected events
+                    if event_idx not in self.tv_idx2events_idx:
                         continue
 
-                    if (
-                        self.find_replace_dialog.cb_case_sensitive.isChecked() and self.find_replace_dialog.findText.text() in event[idx1]
-                    ) or (
-                        not self.find_replace_dialog.cb_case_sensitive.isChecked()
-                        and self.find_replace_dialog.findText.text().upper() in event[idx1].upper()
-                    ):
-                        number_replacement += 1
-                        self.find_replace_dialog.currentIdx = event_idx
-                        self.find_replace_dialog.currentIdx_idx = idx1
-                        updated_event = list(event)
-                        if self.find_replace_dialog.cb_case_sensitive.isChecked():
-                            updated_event[idx1] = updated_event[idx1].replace(
-                                self.find_replace_dialog.findText.text(),
-                                self.find_replace_dialog.replaceText.text(),
-                            )
-                        if not self.find_replace_dialog.cb_case_sensitive.isChecked():
-                            updated_event[idx1] = insensitive_re.sub(self.find_replace_dialog.replaceText.text(), updated_event[idx1])
+                    for idx1 in fields_list:
+                        if idx1 <= self.find_replace_dialog.currentIdx_idx:
+                            continue
 
-                        store.replace(event_idx, updated_event)
-                        event = updated_event
+                        if (
+                            self.find_replace_dialog.cb_case_sensitive.isChecked()
+                            and self.find_replace_dialog.findText.text() in event[idx1]
+                        ) or (
+                            not self.find_replace_dialog.cb_case_sensitive.isChecked()
+                            and self.find_replace_dialog.findText.text().upper() in event[idx1].upper()
+                        ):
+                            number_replacement += 1
+                            self.find_replace_dialog.currentIdx = event_idx
+                            self.find_replace_dialog.currentIdx_idx = idx1
+                            updated_event = list(event)
+                            if self.find_replace_dialog.cb_case_sensitive.isChecked():
+                                updated_event[idx1] = updated_event[idx1].replace(
+                                    self.find_replace_dialog.findText.text(),
+                                    self.find_replace_dialog.replaceText.text(),
+                                )
+                            if not self.find_replace_dialog.cb_case_sensitive.isChecked():
+                                updated_event[idx1] = insensitive_re.sub(
+                                    self.find_replace_dialog.replaceText.text(), updated_event[idx1]
+                                )
 
-                        self.load_tw_events(self.observationId)
-                        # self.twEvents.scrollToItem(self.twEvents.item(event_idx, 0))
-                        # self.twEvents.selectRow(event_idx)
+                            store.replace(event_idx, updated_event)
+                            event = updated_event
 
-                        tv_row = self.map_event_idx_to_tv_row(event_idx)
-                        if tv_row >= 0:
-                            index = self.tv_events.model().index(tv_row, 0)
-                            self.tv_events.scrollTo(index, QAbstractItemView.EnsureVisible)
-                            self.tv_events.selectRow(tv_row)
+                            self.load_tw_events(self.observationId)
 
-                        self.project_changed()
+                            tv_row = self.map_event_idx_to_tv_row(event_idx)
+                            if tv_row >= 0:
+                                index = self.tv_events.model().index(tv_row, 0)
+                                self.tv_events.scrollTo(index, QAbstractItemView.EnsureVisible)
+                                self.tv_events.selectRow(tv_row)
 
-                        if msg == "FIND_REPLACE":
-                            return
+                            self.project_changed()
 
-                self.find_replace_dialog.currentIdx_idx = -1
+                            if msg == "FIND_REPLACE":
+                                return
+
+                    self.find_replace_dialog.currentIdx_idx = -1
 
         if msg == "FIND_REPLACE":
             if (
@@ -5605,6 +5600,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if "refresh_preferences" not in self.config_param:
             config_file.save(self)
 
+        event_undo.reset_undo_stack(self)
         self.detach_event_store()
         self.close_tool_windows()
 

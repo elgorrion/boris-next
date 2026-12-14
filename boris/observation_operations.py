@@ -69,25 +69,38 @@ _PLAYER_KEY_BINDINGS: tuple[str, ...] = (
 )
 
 
+_VM_GPU_MARKERS = ("virtio", "qemu", "vmware", "virtualbox", "vbox", "hyper-v", "microsoft basic display", "parallels", "qxl")
+_WIN_VM_PS_CMD = [
+    "powershell.exe",
+    "-NoProfile",
+    "-Command",
+    "(Get-CimInstance Win32_BIOS).SerialNumber; (Get-CimInstance Win32_VideoController).Name",
+]
+
+
 @functools.lru_cache(maxsize=1)
 def _is_windows_vm() -> bool:
     """Return True if running on a Windows VM where mpv hardware decoding can crash."""
     if not sys.platform.startswith("win"):
         return False
     try:
-        result = subprocess.run(
-            ["wmic", "bios", "get", "serialnumber"],
-            capture_output=True,
-            shell=False,
-            check=False,
-            timeout=5,
-        )
+        res = subprocess.run(["wmic", "bios", "get", "serialnumber"], capture_output=True, shell=False, check=False, timeout=5)
+        if getattr(res, "returncode", 0) == 0:
+            lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+            flag_vm = len(lines) >= 2 and lines[0].lower() == b"serialnumber" and lines[1] == b"0"
+            logger.debug(f"Running on Windows VM: {flag_vm}")
+            return flag_vm
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug(f"Unable to probe Windows VM status via wmic: {exc}")
+    try:
+        ps = subprocess.run(_WIN_VM_PS_CMD, capture_output=True, shell=False, check=False, timeout=5)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug(f"Unable to probe Windows VM status via PowerShell: {exc}")
         return False
-    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    flag_vm = len(lines) >= 2 and lines[0].lower() == b"serialnumber" and lines[1] == b"0"
-    logger.debug(f"Running on Windows VM: {flag_vm}")
+    text = ps.stdout.decode("utf-8", errors="ignore") if isinstance(ps.stdout, bytes) else (ps.stdout or "")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    flag_vm = any(line == "0" or any(m in line.lower() for m in _VM_GPU_MARKERS) for line in lines)
+    logger.debug(f"Running on Windows VM (PowerShell fallback): {flag_vm}")
     return flag_vm
 
 
@@ -108,6 +121,7 @@ def _disconnect_media_signals(self) -> None:
         ("time_observer_signal", "mpv_timer_out"),
         ("mpv_eof_reached_signal", "mpv_eof_reached"),
         ("video_click_signal", "player_clicked"),
+        ("secondary_playlist_seek_signal", "_apply_pending_playlist_seek"),
     ):
         sig = getattr(self, sig_name, None)
         slot = getattr(self, slot_name, None)
@@ -135,6 +149,15 @@ def _create_and_register_player(self, player_idx: int):
             def _eof_reached(_name, value):
                 if value is not None:
                     self.mpv_eof_reached_signal.emit(value)
+        else:
+            for prop_name in ("playlist-pos", "time-pos"):
+
+                @dw.player.property_observer(prop_name)
+                def _secondary_seek_ready(_name, value, idx=player_idx):
+                    if value is not None and idx in getattr(self, "_pending_playlist_seek", ()):
+                        sig = getattr(self, "secondary_playlist_seek_signal", None)
+                        if sig is not None:
+                            sig.emit(idx)
 
         for key in _PLAYER_KEY_BINDINGS:
 
@@ -143,6 +166,20 @@ def _create_and_register_player(self, player_idx: int):
                 self.video_click_signal.emit(idx, cmd)
 
     return dw
+
+
+def _cleanup_media_docks(self) -> None:
+    """Shut down and detach all created media player docks."""
+    _disconnect_media_signals(self)
+    if getattr(self, "MPV_IPC_MODE", False) and getattr(self, "main_window_activation_timer", None) is not None:
+        self.main_window_activation_timer.stop()
+    for idx, dock in enumerate(self.dw_player):
+        _shutdown_mpv_player(dock.player, idx + 1, bool(getattr(self, "MPV_IPC_MODE", False)), getattr(dock, "release_video_output", None))
+        if hasattr(dock, "setObjectName"):
+            dock.setObjectName("")
+        self.removeDockWidget(dock)
+        dock.deleteLater()
+    self.dw_player = []
 
 
 def _shutdown_mpv_player(player, player_number: int, ipc_mode: bool, release_video_output=None) -> None:
@@ -1585,6 +1622,8 @@ def initialize_new_media_observation(self) -> bool:
     # add all media files to media lists
     self.setDockOptions(QMainWindow.DockOption.AnimatedDocks | QMainWindow.DockOption.AllowNestedDocks)
     self.dw_player = []
+    if hasattr(self, "_reset_playback_sync"):
+        self._reset_playback_sync()
 
     # create dock widgets for players
     for i in range(cfg.N_PLAYER):
@@ -1672,7 +1711,9 @@ def initialize_new_media_observation(self) -> bool:
 
         # OpenGL video widget must initialize its render context before loading media files
         if not dw.wait_for_video_output():
-            logger.warning(f"Video output for player #{i + 1} was not ready before loading media")
+            logger.critical(f"Video output for player #{i + 1} was not ready before loading media")
+            _cleanup_media_docks(self)
+            return False
 
         for mediaFile in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE][n_player]:
             logger.debug(f"media file: {mediaFile}")
@@ -1690,22 +1731,10 @@ def initialize_new_media_observation(self) -> bool:
 
                 r = util.accurate_media_analysis(self.ffmpeg_bin, media_full_path)
                 if "error" not in r:
-                    if cfg.MEDIA_INFO not in self.pj[cfg.OBSERVATIONS][self.observationId]:
-                        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO] = {
-                            cfg.LENGTH: {},
-                            cfg.FPS: {},
-                        }
-                        if cfg.LENGTH not in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO]:
-                            self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO][cfg.LENGTH] = {}
-                        if cfg.FPS not in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO]:
-                            self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO][cfg.FPS] = {}
-
-                    self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO][cfg.LENGTH][mediaFile] = r["duration"]
-                    self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO][cfg.FPS][mediaFile] = r[cfg.FPS]
-
-                    mediaLength = r["duration"] * 1000
-                    mediaFPS = r[cfg.FPS]
-
+                    mi = self.pj[cfg.OBSERVATIONS][self.observationId].setdefault(cfg.MEDIA_INFO, {cfg.LENGTH: {}, cfg.FPS: {}})
+                    mi.setdefault(cfg.LENGTH, {})[mediaFile] = r["duration"]
+                    mi.setdefault(cfg.FPS, {})[mediaFile] = r[cfg.FPS]
+                    mediaLength, mediaFPS = r["duration"] * 1000, r[cfg.FPS]
                     self.project_changed()
 
             self.dw_player[i].media_durations.append(int(mediaLength))
@@ -1743,36 +1772,20 @@ def initialize_new_media_observation(self) -> bool:
             player=i,
         )
 
-        # restore video zoom level
-        if cfg.ZOOM_LEVEL in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO]:
-            self.dw_player[i].player.video_zoom = log2(
-                # zoom level is stored as 2**video_zoom: 1 if no zoom (0 crashed with players without zoom level)
-                self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO][cfg.ZOOM_LEVEL].get(n_player, 1)
-            )
-
-        # restore video pan
-        if cfg.PAN_X in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO]:
-            self.dw_player[i].player.video_pan_x = self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO][cfg.PAN_X].get(n_player, 0)
-        if cfg.PAN_Y in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO]:
-            self.dw_player[i].player.video_pan_y = self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO][cfg.PAN_Y].get(n_player, 0)
-
-        # restore rotation angle
-        if cfg.ROTATION_ANGLE in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO]:
-            self.dw_player[i].player.video_rotate = self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO][cfg.ROTATION_ANGLE].get(
-                n_player, 0
-            )
-
-        # restore subtitle visibility
-        if cfg.DISPLAY_MEDIA_SUBTITLES in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO]:
-            self.dw_player[i].player.sub_visibility = self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO][
-                cfg.DISPLAY_MEDIA_SUBTITLES
-            ].get(n_player, True)
-
-        # restore overlays
-        if cfg.OVERLAY in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO]:
-            if n_player in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO][cfg.OVERLAY]:
-                self.overlays[i] = self.dw_player[i].player.create_image_overlay()
-                self.resize_dw(i)
+        mi = self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO]
+        if cfg.ZOOM_LEVEL in mi:
+            self.dw_player[i].player.video_zoom = log2(mi[cfg.ZOOM_LEVEL].get(n_player, 1))
+        if cfg.PAN_X in mi:
+            self.dw_player[i].player.video_pan_x = mi[cfg.PAN_X].get(n_player, 0)
+        if cfg.PAN_Y in mi:
+            self.dw_player[i].player.video_pan_y = mi[cfg.PAN_Y].get(n_player, 0)
+        if cfg.ROTATION_ANGLE in mi:
+            self.dw_player[i].player.video_rotate = mi[cfg.ROTATION_ANGLE].get(n_player, 0)
+        if cfg.DISPLAY_MEDIA_SUBTITLES in mi:
+            self.dw_player[i].player.sub_visibility = mi[cfg.DISPLAY_MEDIA_SUBTITLES].get(n_player, True)
+        if n_player in mi.get(cfg.OVERLAY, {}):
+            self.overlays[i] = self.dw_player[i].player.create_image_overlay()
+            self.resize_dw(i)
 
     menu_options.update_menu(self)
 
@@ -1787,6 +1800,8 @@ def initialize_new_media_observation(self) -> bool:
     else:
         self.ipc_mpv_timer = None
         self.time_observer_signal.connect(self.mpv_timer_out)
+        if hasattr(self, "secondary_playlist_seek_signal"):
+            self.secondary_playlist_seek_signal.connect(self._apply_pending_playlist_seek)
 
     self.mpv_eof_reached_signal.connect(self.mpv_eof_reached)
     self.video_click_signal.connect(self.player_clicked)
@@ -2028,15 +2043,13 @@ def initialize_new_media_observation(self) -> bool:
 
     self.load_tw_events(self.observationId)
 
-    if hasattr(self, "_reset_playback_sync"):
-        self._reset_playback_sync()
-
     # initial synchro
+    start_time = self.pj[cfg.OBSERVATIONS][self.observationId].get(cfg.OBSERVATION_TIME_INTERVAL, [0, 0])[0]
     if not self.MPV_IPC_MODE:
         for n_player in range(1, len(self.dw_player)):
-            self.sync_time(n_player, 0)
+            self.sync_time(n_player, start_time)
 
-    self.mpv_timer_out(value=0.0, force=True)
+    self.mpv_timer_out(value=None, force=True)
 
     return True
 

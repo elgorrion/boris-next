@@ -832,3 +832,177 @@ def test_multicam_controller_hysteresis_clamp_and_hard_seek_boundaries():
     assert a.playlist_idx == 1
     assert a.item_time_s == dec("0.010")
 
+    # F4: Missing secondary_time_s with matching playlist_pos and no force -> noop
+    a = ctrl.compute_action(1, dec("5.000"), None, dec(0), durs, cur_playlist_pos=0, is_playing=True, force_hard_seek=False)
+    assert a.mode == "noop"
+
+    # F5: Paused drift > 5 ms triggers hard_seek even without force_hard_seek
+    a = ctrl.compute_action(1, dec("5.040"), dec("5.000"), dec(0), durs, cur_playlist_pos=0, is_playing=False, force_hard_seek=False)
+    assert a.mode == "hard_seek"
+    assert a.item_time_s == dec("5.040")
+
+
+def test_delayed_master_seek_preserves_secondary_position(qapp):
+    """F3: Delayed master playlist seek must not overwrite secondary with stale outer value=0.0."""
+    mp0 = FakeMpvPlayer([10.0, 15.0, 20.0], async_playlist_switch=True)
+    mp1 = FakeMpvPlayer([10.0, 15.0, 20.0])
+    win = _build_media_window(qapp, [FakeDock(mp0), FakeDock(mp1)], offsets={"2": -2.0})
+    try:
+        assert win.seek_mediaplayer(dec("27.5"), player=0) == 0
+        assert mp1.playlist_pos == 2 and mp1.time_pos == pytest.approx(4.5)
+        mp0.finish_async_playlist_switch()
+        win.mpv_timer_out(value=0.0, force=True)
+        assert mp0.playlist_pos == 2 and mp0.time_pos == pytest.approx(2.5)
+        assert mp1.playlist_pos == 2 and mp1.time_pos == pytest.approx(4.5)
+    finally:
+        _teardown_window(win)
+
+
+def test_delayed_secondary_playlist_seek_completes_while_master_paused(qapp):
+    """F4: Delayed secondary clip load applies its pending seek even while master stays paused."""
+    mp0 = FakeMpvPlayer([10.0, 15.0, 20.0])
+    mp1 = FakeMpvPlayer([10.0, 15.0, 20.0], async_playlist_switch=True)
+    win = _build_media_window(qapp, [FakeDock(mp0), FakeDock(mp1)], offsets={"2": 1.5})
+    try:
+        assert win.seek_mediaplayer(dec("27.5"), player=0) == 0
+        assert 1 in win._pending_playlist_seek
+        # Fire zero-delay singleShot before secondary finishes switching
+        qapp.processEvents()
+        assert 1 in win._pending_playlist_seek
+        # Secondary finishes loading; bounded retry applies pending seek 1.0 s within clip 2
+        mp1.finish_async_playlist_switch()
+        deadline = time.monotonic() + 0.5
+        while 1 in win._pending_playlist_seek and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.005)
+        assert 1 not in win._pending_playlist_seek
+        assert mp1.playlist_pos == 2
+        assert mp1.time_pos == pytest.approx(1.0)
+    finally:
+        _teardown_window(win)
+
+
+def test_delayed_frame_step_paused_slider_and_overlay_frame_update(qapp):
+    """F5: Delayed frame steps and paused slider moves snap secondaries and update OpenGL overlay frame."""
+    clock = FakeClock(10.0)
+    p0 = FakeMpvPlayer([60.0], fps=25.0)
+    p1 = FakeMpvPlayer([60.0], fps=30.0)
+    d0, d1 = FakeDock(p0), FakeDock(p1)
+    win = _build_media_window(qapp, [d0, d1], offsets={"2": 0.0}, clock=clock)
+    try:
+        win.seek_mediaplayer(dec("5.0"), player=0)
+        qapp.processEvents()
+
+        # Simulate delayed 25 fps master frame step arriving 5 ms after both forced refreshes
+        clock.t += 0.005
+        p0.time_pos = 5.040
+        win.mpv_timer_out(value=5.040)
+        assert abs(p0.time_pos - p1.time_pos) < 1e-6
+
+        # Simulate paused slider move from 5.0 to 5.095095 s + release + delayed observer callback
+        win.video_slider.setValue(round(5.095095 / 60.0 * (cfg.SLIDER_MAXIMUM - 1)))
+        win.video_slider_sliderMoved()
+        win.video_slider_sliderReleased()
+        clock.t += 0.003
+        p0.time_pos = 5.095095
+        win.mpv_timer_out(value=5.095095)
+        assert abs(p0.time_pos - p1.time_pos) < 1e-6
+
+        # Simulate OpenGL overlay refresh when delayed frame step advances 90 -> 91
+        from unittest.mock import Mock
+
+        from boris import geometric_measurement
+
+        p0.fps = 30.0
+        p0.time_pos = 3.0  # frame 90
+        d0.videoframe = type("VF", (), {"set_geometric_overlay": Mock()})()
+        d0.stack.currentIndex = lambda: cfg.VIDEO_VIEWER
+        win.geometric_measurements_mode = True
+        win._last_geom_frame = (90, p1.estimated_frame_number)
+        redraws = []
+        orig_redraw = geometric_measurement.redraw_measurements
+        geometric_measurement.redraw_measurements = lambda _s: redraws.append(p0.estimated_frame_number)
+        try:
+            clock.t += 0.004
+            p0.time_pos = 91.0 / 30.0  # frame 91
+            win.mpv_timer_out(value=p0.time_pos)
+            assert redraws == [91]
+        finally:
+            geometric_measurement.redraw_measurements = orig_redraw
+            win.geometric_measurements_mode = False
+    finally:
+        _teardown_window(win)
+
+
+def test_async_master_switch_with_time_interval_handles_nan_getlaps(qapp):
+    """F6: NaN getLaps() during async master playlist switch must not raise InvalidOperation with time_interval."""
+    mp0 = FakeMpvPlayer([10.0, 15.0, 20.0], async_playlist_switch=True)
+    mp1 = FakeMpvPlayer([10.0, 15.0, 20.0])
+    win = _build_media_window(qapp, [FakeDock(mp0), FakeDock(mp1)], offsets={"2": 0.0})
+    try:
+        win.pj[cfg.OBSERVATIONS]["obs_sync"][cfg.OBSERVATION_TIME_INTERVAL] = [2, 40]
+        assert win.seek_mediaplayer(dec("27.5"), player=0) == 0
+        assert win.getLaps().is_nan()
+        assert mp1.playlist_pos == 2 and mp1.time_pos == pytest.approx(2.5)
+    finally:
+        _teardown_window(win)
+
+
+def test_forced_sync_and_offset_transitions_preserve_user_mute(qapp):
+    """F7: Forced sync (pause_video) and disable/enable transitions preserve user mute state."""
+    p0, p1 = FakeMpvPlayer([30.0]), FakeMpvPlayer([30.0])
+    d0, d1 = FakeDock(p0), FakeDock(p1)
+    win = _build_media_window(qapp, [d0, d1], offsets={"2": 2.0})
+    try:
+        win.seek_mediaplayer(dec("5.0"), player=0)
+        assert p1.mute is False
+        win.set_mute(1)
+        assert p1.mute is True
+        win.pause_video()
+        assert p1.mute is True
+
+        # Seek out of range -> disabled (muted), seek back -> user mute remains True
+        win.seek_mediaplayer(dec("1.0"), player=0)
+        assert d1.stack.current_index == cfg.PICTURE_VIEWER and p1.mute is True
+        win.seek_mediaplayer(dec("5.0"), player=0)
+        assert d1.stack.current_index == cfg.VIDEO_VIEWER and p1.mute is True
+
+        # User unmutes -> disable/enable restores unmuted (False)
+        win.set_mute(1)
+        assert p1.mute is False
+        win.seek_mediaplayer(dec("1.0"), player=0)
+        assert p1.mute is True
+        win.seek_mediaplayer(dec("5.0"), player=0)
+        assert p1.mute is False
+    finally:
+        _teardown_window(win)
+
+
+def test_eof_not_consumed_before_core_idle_qualifies(qapp):
+    """F8: Early eof_reached=True with core_idle=False must not suppress the later eligible EOF."""
+    p0 = FakeMpvPlayer([10.0])
+    p0.pause = False
+    win = _build_media_window(qapp, [FakeDock(p0)])
+    try:
+        win.pj[cfg.OBSERVATIONS]["obs_sync"][cfg.CLOSE_BEHAVIORS_BETWEEN_VIDEOS] = True
+        pause_calls = 0
+        orig_pause = win.pause_video
+
+        def _count_pause(*args, **kwargs):
+            nonlocal pause_calls
+            pause_calls += 1
+            return orig_pause(*args, **kwargs)
+
+        win.pause_video = _count_pause
+        p0.eof_reached = True
+        p0.core_idle = False
+        win.mpv_eof_reached(True)
+        assert pause_calls == 0
+
+        p0.core_idle = True
+        win.mpv_eof_reached(True)
+        assert pause_calls == 1
+    finally:
+        _teardown_window(win)
+
+

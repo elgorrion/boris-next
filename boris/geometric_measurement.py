@@ -20,6 +20,7 @@ This file is part of BORIS.
 
 """
 
+import ast
 import io
 import logging
 import pathlib as pl
@@ -77,6 +78,7 @@ class wgMeasurement(QDialog):
         self.draw_mem: dict = {}
         self.mem_points: list = []
         self.mem_video: list = []
+        self.mem_player: int | None = None
 
         self.setWindowTitle("Geometric measurements")
         vbox = QVBoxLayout(self)
@@ -149,6 +151,7 @@ class wgMeasurement(QDialog):
     def rb_clicked(self):
         self.mem_points = []
         self.mem_video = []
+        self.mem_player = None
         self.reload_image_signal.emit()
 
     def eventFilter(self, receiver, event):
@@ -170,9 +173,10 @@ class wgMeasurement(QDialog):
         elements_to_delete = []
         for row in rows_to_delete:
             player = int(self.pte.item(row, 0).text())
-            frame_idx = int(self.pte.item(row, 2).text())
-            obj_type = self.pte.item(row, 3).text()
-            coord = eval(self.pte.item(row, 9).text())
+            frame_txt = self.pte.item(row, 3).text()
+            frame_idx = int(frame_txt) if frame_txt.isdigit() else frame_txt
+            obj_type = self.pte.item(row, 4).text()
+            coord = ast.literal_eval(self.pte.item(row, 10).text())
             if frame_idx in self.draw_mem:
                 for idx, element in enumerate(self.draw_mem[frame_idx]):
                     if (element["player"] == player - 1) and (element["object_type"] == obj_type) and (element["coordinates"] == coord):
@@ -219,6 +223,7 @@ class wgMeasurement(QDialog):
         self.draw_mem = {}
         self.mem_points = []
         self.mem_video = []
+        self.mem_player = None
         self.pte.clear()
         self.pte.setColumnCount(len(self.measurements_header))
         self.pte.setRowCount(0)
@@ -280,14 +285,24 @@ class wgMeasurement(QDialog):
         return False
 
 
+def _is_opengl_video_dock(self, dw) -> bool:
+    """Return True when dw renders MEDIA video through VideoRenderWidget (regardless of enabled state)."""
+    return getattr(self, "playerType", None) == cfg.MEDIA and hasattr(getattr(dw, "videoframe", None), "set_geometric_overlay")
+
+
+def _is_dock_enabled(self, idx: int, dw) -> bool:
+    """Return True when media dock idx is currently enabled (in offset range)."""
+    sync = getattr(self, "_multicam_sync", None)
+    if sync is not None and sync.is_disabled(idx):
+        return False
+    if hasattr(dw, "_media_enabled"):
+        return bool(dw._media_enabled)
+    return dw.stack.currentIndex() == cfg.VIDEO_VIEWER if _is_opengl_video_dock(self, dw) else True
+
+
 def _uses_opengl_overlay(self, dw) -> bool:
     """Return True when dw renders live MEDIA video through VideoRenderWidget and is enabled."""
-    return (
-        getattr(self, "playerType", None) == cfg.MEDIA
-        and hasattr(dw, "videoframe")
-        and hasattr(dw.videoframe, "set_geometric_overlay")
-        and dw.stack.currentIndex() == cfg.VIDEO_VIEWER
-    )
+    return _is_opengl_video_dock(self, dw) and dw.stack.currentIndex() == cfg.VIDEO_VIEWER
 
 
 def _current_frame(self, dw):
@@ -380,7 +395,6 @@ def _record_measurement(
 def show_widget(self) -> None:
     """Activate the geometric measurement widget."""
     gl_dws: list = []
-    disabled_dws: set[int] = set()
 
     def close_measurement_widget():
         logger.debug("close_measurement_widget")
@@ -394,7 +408,7 @@ def show_widget(self) -> None:
         obs_type = self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] if self.observationId else None
         if obs_type == cfg.MEDIA:
             for n_player, dw in enumerate(self.dw_player):
-                if n_player not in disabled_dws:
+                if _is_dock_enabled(self, n_player, dw):
                     dw.frame_viewer.clear()
                     dw.stack.setCurrentIndex(cfg.VIDEO_VIEWER)
                     dw.setWindowTitle(f"Player #{n_player + 1}")
@@ -404,11 +418,13 @@ def show_widget(self) -> None:
                 self.extract_frame(dw)
 
         self.geometric_measurements_mode = False
+        self._last_geom_frame = None
         self.measurement_w.draw_mem = {}
         self.measurement_w.close()
         menu_options.update_menu(self)
 
     self.geometric_measurements_mode = True
+    self._last_geom_frame = None
     self.pause_video()
     menu_options.update_menu(self)
     self.actionPlay.setEnabled(False)
@@ -421,13 +437,15 @@ def show_widget(self) -> None:
     self.measurement_w.show()
 
     for idx, dw in enumerate(self.dw_player):
-        if _uses_opengl_overlay(self, dw):
-            dw.setWindowTitle("Geometric measurements")
+        if _is_opengl_video_dock(self, dw):
             dw.videoframe.set_geometric_mode(True)
             dw.videoframe.geometric_click_signal.connect(self.frame_image_clicked)
             gl_dws.append(dw)
-        elif getattr(self, "playerType", None) == cfg.MEDIA and dw.stack.currentIndex() == cfg.PICTURE_VIEWER:
-            disabled_dws.add(idx)
+            if _is_dock_enabled(self, idx, dw):
+                dw.setWindowTitle("Geometric measurements")
+                dw.stack.setCurrentIndex(cfg.VIDEO_VIEWER)
+        elif getattr(self, "playerType", None) == cfg.MEDIA and not _is_dock_enabled(self, idx, dw):
+            continue
         else:
             dw.setWindowTitle("Geometric measurements")
             dw.stack.setCurrentIndex(cfg.PICTURE_VIEWER)
@@ -484,14 +502,19 @@ def image_clicked(self, n_player: int, event) -> None:
     logger.debug("function image_clicked")
     if not self.geometric_measurements_mode:
         return
-    if self.mem_player != -1 and n_player != self.mem_player:
-        self.mem_player = n_player
-        return
-    self.mem_player = n_player
 
     mw = getattr(self, "measurement_w", None)
     if mw is None or not mw.isVisible():
         return
+
+    if mw.mem_video and mw.mem_player is not None and mw.mem_player != n_player:
+        mw.mem_points, mw.mem_video, mw.mem_player = [], [], None
+        redraw_measurements(self)
+
+    if self.mem_player != -1 and n_player != self.mem_player:
+        self.mem_player = n_player
+        return
+    self.mem_player = n_player
 
     dw = self.dw_player[n_player]
     current_frame = _current_frame(self, dw)
@@ -540,6 +563,7 @@ def image_clicked(self, n_player: int, event) -> None:
                 draw_point(self, pixmap_x, pixmap_y, mw.mark_color, n_player)
             mw.mem_points = [(pixmap_x, pixmap_y)]
             mw.mem_video = [(x_video, y_video)]
+            mw.mem_player = n_player
         elif btn == Qt.RightButton and mw.mem_video:
             if not use_gl:
                 draw_point(self, pixmap_x, pixmap_y, mw.mark_color, n_player)
@@ -552,7 +576,7 @@ def image_clicked(self, n_player: int, event) -> None:
                 else:
                     angle_val, obj_type = util.oriented_angle(*mw.mem_video), cfg.ORIENTED_ANGLE_OBJECT
                 _record_measurement(self, n_player, media_file_name, current_frame, obj_type, list(mw.mem_video), angle=round(angle_val, 1))
-                mw.mem_points, mw.mem_video = [], []
+                mw.mem_points, mw.mem_video, mw.mem_player = [], [], None
     elif mw.rb_polygon.isChecked() or mw.rb_polyline.isChecked():
         if btn == Qt.LeftButton:
             if not use_gl:
@@ -561,6 +585,7 @@ def image_clicked(self, n_player: int, event) -> None:
                     draw_line(self, mw.mem_points[-1][0], mw.mem_points[-1][1], pixmap_x, pixmap_y, mw.mark_color, n_player)
             mw.mem_points.append((pixmap_x, pixmap_y))
             mw.mem_video.append((x_video, y_video))
+            mw.mem_player = n_player
         elif btn == Qt.RightButton and (len(mw.mem_video) >= 2 if mw.rb_polygon.isChecked() else bool(mw.mem_video)):
             length = _scale_metric(mw, util.polyline_length(mw.mem_video), power=1)
             if mw.rb_polygon.isChecked():
@@ -576,7 +601,7 @@ def image_clicked(self, n_player: int, event) -> None:
                     self, n_player, media_file_name, current_frame, cfg.POLYLINE_OBJECT, list(mw.mem_video),
                     distance=round(length, 1),
                 )
-            mw.mem_points, mw.mem_video = [], []
+            mw.mem_points, mw.mem_video, mw.mem_player = [], [], None
     else:
         mw.status_lb.setText("<b>Choose a measurement type!</b>")
         return
@@ -611,7 +636,8 @@ def redraw_measurements(self) -> None:
             if element["player"] == idx
         ]
         if _uses_opengl_overlay(self, dw):
-            preview = list(mw.mem_video) if getattr(self, "mem_player", -1) == idx else []
+            owner = mw.mem_player if mw.mem_player is not None else getattr(self, "mem_player", -1)
+            preview = list(mw.mem_video) if owner == idx else []
             dw.videoframe.set_geometric_overlay(
                 elements,
                 preview_points=preview,

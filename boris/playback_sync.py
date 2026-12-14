@@ -227,11 +227,11 @@ class MultiCamSyncController:
         self._disabled.discard(n_player)
         target_idx, item_time_s = resolve_playlist_position(target_s, media_durations_ms)
 
-        if secondary_time_s is None:
-            drift_s = float("inf")
-        else:
-            sec_s = to_decimal(secondary_time_s)
-            drift_s = float("inf") if sec_s.is_nan() else compute_drift_s(master_s, sec_s, offset_s)
+        sec_missing = secondary_time_s is None or to_decimal(secondary_time_s).is_nan()
+        if sec_missing and not force_hard_seek and not was_disabled and cur_playlist_pos == target_idx:
+            return SyncAction(mode="noop", enable=True)
+
+        drift_s = float("inf") if sec_missing else compute_drift_s(master_s, to_decimal(secondary_time_s), offset_s)
 
         if (
             force_hard_seek
@@ -239,6 +239,7 @@ class MultiCamSyncController:
             or cur_playlist_pos != target_idx
             or not math.isfinite(drift_s)
             or abs(drift_s) > self.hard_seek_threshold_s
+            or (not is_playing and abs(drift_s) > 0.005)
         ):
             self._slewing.discard(n_player)
             return SyncAction(

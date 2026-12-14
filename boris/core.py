@@ -211,6 +211,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     time_observer_signal = Signal(float)
     mpv_eof_reached_signal = Signal(float)
     video_click_signal = Signal(int, str)
+    secondary_playlist_seek_signal = Signal(int)
 
     processes: list = []  # list of QProcess processes
     overlays: dict = {}  # dict for storing video overlays
@@ -361,7 +362,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._observer_coalescer = playback_sync.ObserverCoalescer()
         self._multicam_sync = playback_sync.MultiCamSyncController()
         self._pending_playlist_seek: dict[int, tuple[int, float]] = {}
+        self._pending_seek_retry_scheduled: set[int] = set()
         self._in_mpv_timer_out: bool = False
+        self._last_geom_frame: tuple | None = None
         self._async_task_id: int = 0
 
         # set painter for tv_events to highlight current row
@@ -1236,24 +1239,44 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._observer_coalescer.reset()
         self._multicam_sync.reset(user_speed=float(getattr(self, "play_rate", 1.0)))
         self._pending_playlist_seek.clear()
+        self._pending_seek_retry_scheduled.clear()
+        self._last_geom_frame = None
 
-    def _apply_pending_playlist_seek(self, player: int) -> bool:
+    def _apply_pending_playlist_seek(self, player: int) -> float | None:
         pending = self._pending_playlist_seek.get(player)
         if pending is None or not (0 <= player < len(self.dw_player)):
-            return False
+            return None
         target_idx, target_local_s = pending
         mpv_player = self.dw_player[player].player
         if mpv_player.playlist_pos != target_idx or mpv_player.time_pos is None:
-            return False
+            return None
         self._pending_playlist_seek.pop(player, None)
         playback_sync.exact_seek(mpv_player, target_local_s)
         if player == 0 and self.observationId and not self._in_mpv_timer_out:
             self.mpv_timer_out(value=target_local_s, force=True)
-        return True
+        return target_local_s
 
-    def _flush_pending_playlist_seeks(self) -> None:
+    def _schedule_pending_seek_retry(self, player: int, delay_ms: int = 0, attempt: int = 0) -> None:
+        if player in self._pending_seek_retry_scheduled or player not in self._pending_playlist_seek:
+            return
+        self._pending_seek_retry_scheduled.add(player)
+
+        def _tick(p: int = player, n: int = attempt) -> None:
+            self._pending_seek_retry_scheduled.discard(p)
+            if p not in self._pending_playlist_seek:
+                return
+            if self._apply_pending_playlist_seek(p) is None and n < 40 and p in self._pending_playlist_seek:
+                self._schedule_pending_seek_retry(p, delay_ms=15, attempt=n + 1)
+
+        QTimer.singleShot(delay_ms, _tick)
+
+    def _flush_pending_playlist_seeks(self) -> dict[int, float]:
+        applied: dict[int, float] = {}
         for player_idx in tuple(self._pending_playlist_seek):
-            self._apply_pending_playlist_seek(player_idx)
+            sought = self._apply_pending_playlist_seek(player_idx)
+            if sought is not None:
+                applied[player_idx] = sought
+        return applied
 
     def _seek_player_playlist_item(self, player: int, target_idx: int, item_time_s: dec) -> None:
         mpv_player = self.dw_player[player].player
@@ -1279,7 +1302,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                     self._pending_playlist_seek.pop(player, None)
                     return
 
-        QTimer.singleShot(0, lambda p=player: self._apply_pending_playlist_seek(p))
+        self._schedule_pending_seek_retry(player, delay_ms=0, attempt=0)
 
     def seek_mediaplayer(self, new_time: dec, player: int = 0) -> int | None:
         """
@@ -1477,8 +1500,13 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             nplayer (str): player to mute
         """
         if self.playerType == cfg.MEDIA:
-            self.dw_player[nplayer].player.mute = not self.dw_player[nplayer].player.mute
-            logger.debug(f"{nplayer} set mute {'ON' if self.dw_player[nplayer].player.mute else 'OFF'}")
+            dw = self.dw_player[nplayer]
+            enabled = getattr(dw, "_media_enabled", True)
+            new_mute = not bool(dw.player.mute if enabled else getattr(dw, "_user_muted", False))
+            dw._user_muted = new_mute
+            if enabled:
+                dw.player.mute = new_mute
+            logger.debug(f"{nplayer} set mute {'ON' if dw.player.mute else 'OFF'}")
 
     def automatic_backup(self):
         """
@@ -1518,8 +1546,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         logger.debug("extract_frame")
 
         if self.playerType == cfg.MEDIA:
-            time.sleep(0.3)  # required for correct frame number
-
             dw.frame_viewer.setPixmap(
                 util.pil2pixmap(dw.player.screenshot_raw()).scaled(
                     dw.frame_viewer.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
@@ -1619,8 +1645,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 self.extract_frame(self.dw_player[0])
 
         if self.playerType == cfg.MEDIA:
-            for dw in self.dw_player:
-                if not hasattr(dw.videoframe, "set_geometric_overlay"):
+            for idx, dw in enumerate(self.dw_player):
+                if geometric_measurement._is_dock_enabled(self, idx, dw) and not geometric_measurement._is_opengl_video_dock(self, dw):
                     self.extract_frame(dw)
 
         geometric_measurement.redraw_measurements(self)
@@ -3466,64 +3492,47 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 QMessageBox.StandardButton.NoButton,
             )
 
-    def _refresh_after_frame_step(self) -> None:
+    def _refresh_after_frame_step(self, *, extract_legacy: bool = True) -> None:
         if not self.observationId or self.playerType != cfg.MEDIA or not self.dw_player:
             return
         self.mpv_timer_out(force=True)
         if self.geometric_measurements_mode:
-            for dw in self.dw_player:
-                if not hasattr(dw.videoframe, "set_geometric_overlay"):
-                    self.extract_frame(dw)
+            if extract_legacy:
+                for idx, dw in enumerate(self.dw_player):
+                    if geometric_measurement._is_dock_enabled(self, idx, dw) and not geometric_measurement._is_opengl_video_dock(self, dw):
+                        self.extract_frame(dw)
+            self._last_geom_frame = tuple(getattr(dw.player, "estimated_frame_number", None) for dw in self.dw_player)
             geometric_measurement.redraw_measurements(self)
         self.plot_timer_out()
         for idx in self.plot_data:
             self.timer_plot_data_out(self.plot_data[idx])
 
     def _after_frame_step(self) -> None:
-        self._refresh_after_frame_step()
-        QTimer.singleShot(0, self._refresh_after_frame_step)
+        self._refresh_after_frame_step(extract_legacy=True)
+        QTimer.singleShot(0, lambda: self._refresh_after_frame_step(extract_legacy=False))
+
+    def _step_frame(self, delta: int) -> None:
+        if self.playerType == cfg.IMAGES:
+            new_idx = self.image_idx + delta
+            if 0 <= new_idx < len(self.images_list):
+                self.image_idx = new_idx
+                self.extract_frame(self.dw_player[0])
+            if self.geometric_measurements_mode:
+                geometric_measurement.redraw_measurements(self)
+        elif self.playerType == cfg.MEDIA:
+            for dw in self.dw_player:
+                dw.player.frame_step() if delta > 0 else dw.player.frame_back_step()
+            self._after_frame_step()
+        if self.geometric_measurements_mode:
+            self.actionPlay.setIcon(QIcon(f":/play_{gui_utilities.theme_mode()}"))
 
     def next_frame(self) -> None:
-        """
-        show next frame
-        """
-
-        if self.playerType == cfg.IMAGES:
-            if self.image_idx < len(self.images_list) - 1:
-                self.image_idx += 1  # frame_step_size
-                self.extract_frame(self.dw_player[0])
-
-        if self.playerType == cfg.MEDIA:
-            for dw in self.dw_player:
-                dw.player.frame_step()
-            self._after_frame_step()
-
-        if self.geometric_measurements_mode:
-            geometric_measurement.redraw_measurements(self)
-
-            self.actionPlay.setIcon(QIcon(f":/play_{gui_utilities.theme_mode()}"))
+        """show next frame"""
+        self._step_frame(1)
 
     def previous_frame(self) -> None:
-        """
-        show previous frame
-        """
-
-        logger.debug("previous frame")
-
-        if self.playerType == cfg.IMAGES:
-            if self.image_idx:
-                self.image_idx -= 1
-                self.extract_frame(self.dw_player[0])
-
-        if self.playerType == cfg.MEDIA:
-            for dw in self.dw_player:
-                dw.player.frame_back_step()
-            self._after_frame_step()
-
-        if self.geometric_measurements_mode:
-            geometric_measurement.redraw_measurements(self)
-
-            self.actionPlay.setIcon(QIcon(f":/play_{gui_utilities.theme_mode()}"))
+        """show previous frame"""
+        self._step_frame(-1)
 
     def run_event_outside(self):
         """
@@ -3652,18 +3661,15 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.MEDIA:
             self.user_move_slider = True
-            slider_position = self.video_slider.value() / (cfg.SLIDER_MAXIMUM - 1)
-            if self.dw_player[0].player.duration is None:
-                return
-
             d = self.dw_player[0].player.duration
             if d is None:
                 return
-            video_position = slider_position * d
-            # video_position = slider_position * self.dw_player[0].player.duration
-            # self.dw_player[0].player.command("seek", str(video_position), "absolute")
-            self.dw_player[0].player.seek(video_position, "absolute")
-
+            video_position = (self.video_slider.value() / (cfg.SLIDER_MAXIMUM - 1)) * d
+            playback_sync.exact_seek(self.dw_player[0].player, video_position)
+            master_time_s = playback_sync.obs_time_from_playlist(
+                self.dw_player[0].player.playlist_pos or 0, video_position, self.dw_player[0].media_durations
+            )
+            self._sync_secondary_players(master_time_s=master_time_s, force_hard_seek=not self.is_playing())
             self.plot_timer_out()
 
     def video_slider_sliderReleased(self):
@@ -3673,6 +3679,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         logger.debug(f"video_slider released: {self.video_slider.value() / (cfg.SLIDER_MAXIMUM - 1)}")
         self.user_move_slider = False
+        if self.playerType == cfg.MEDIA and self.observationId and self.dw_player:
+            self.mpv_timer_out(force=True)
 
     def get_events_current_row(self):
         """
@@ -3753,12 +3761,33 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
         enable or disable video if any and audio if any
         """
+        dw = self.dw_player[n_player]
+        if enable == getattr(dw, "_media_enabled", True):
+            return
+        dw._media_enabled = enable
+        if not enable:
+            if dw.player.audio_bitrate:
+                dw._user_muted = bool(getattr(dw.player, "mute", False))
+                dw.player.mute = True
+            if dw.player.video_format:
+                if self.geometric_measurements_mode and hasattr(dw, "frame_viewer"):
+                    dw.frame_viewer.clear()
+                dw.stack.setCurrentIndex(cfg.PICTURE_VIEWER)
+            return
 
-        if self.dw_player[n_player].player.video_format:
-            self.dw_player[n_player].stack.setCurrentIndex(1 if not enable else 0)
-        # if audio
-        if self.dw_player[n_player].player.audio_bitrate:
-            self.dw_player[n_player].player.mute = True if not enable else False
+        if dw.player.audio_bitrate:
+            dw.player.mute = bool(getattr(dw, "_user_muted", False))
+        if dw.player.video_format:
+            if self.geometric_measurements_mode:
+                if geometric_measurement._is_opengl_video_dock(self, dw):
+                    dw.stack.setCurrentIndex(cfg.VIDEO_VIEWER)
+                    dw.setWindowTitle("Geometric measurements")
+                else:
+                    dw.stack.setCurrentIndex(cfg.PICTURE_VIEWER)
+                    self.extract_frame(dw)
+                geometric_measurement.redraw_measurements(self)
+            else:
+                dw.stack.setCurrentIndex(cfg.VIDEO_VIEWER)
 
     def _apply_sync_action(self, n_player: int, action: playback_sync.SyncAction) -> None:
         mpv_player = self.dw_player[n_player].player
@@ -3867,57 +3896,73 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         Time offset is NOT added!
         """
 
-        if not self.observationId or not self.dw_player:
-            return
-
-        self._flush_pending_playlist_seeks()
-
-        player0 = self.dw_player[0].player
-        if not getattr(player0, "eof_reached", False) and player0.time_pos is not None:
-            self._observer_coalescer.should_handle_eof(player0.playlist_pos, False)
-
-        now = self._observer_coalescer.now()
-        effective_force = force or (value is None and player0.time_pos is None)
-        if not self._observer_coalescer.should_update_cursor(now, force=effective_force, value=value):
+        if not self.observationId or not self.dw_player or self._in_mpv_timer_out:
             return
 
         self._in_mpv_timer_out = True
         try:
-            cumulative_time_pos = self.getLaps()
+            flushed = self._flush_pending_playlist_seeks()
+            player0 = self.dw_player[0].player
+            if 0 in flushed:
+                value = flushed[0]
+                force = True
 
-            if value is None:  # ipc mpv
-                current_media_time_pos = player0.time_pos
+            if not getattr(player0, "eof_reached", False) and player0.time_pos is not None:
+                self._observer_coalescer.should_handle_eof(player0.playlist_pos, False)
+
+            now = self._observer_coalescer.now()
+            observed_pos = value if value is not None else player0.time_pos
+            paused_pos_changed = (
+                not self.is_playing()
+                and value is not None
+                and value != self._observer_coalescer.latest_time_pos
+            )
+            effective_force = force or (value is None and player0.time_pos is None) or paused_pos_changed
+            if not self._observer_coalescer.should_update_cursor(now, force=effective_force, value=observed_pos):
+                return
+
+            if 0 in flushed:
+                cumulative_time_pos = playback_sync.obs_time_from_playlist(
+                    player0.playlist_pos or 0, flushed[0], self.dw_player[0].media_durations
+                ).quantize(dec("0.001"))
             else:
-                current_media_time_pos = value
+                cumulative_time_pos = self.getLaps()
+
+            if cumulative_time_pos.is_nan():
+                if 0 in self._pending_playlist_seek:
+                    p_idx, p_local = self._pending_playlist_seek[0]
+                    master_exact = playback_sync.obs_time_from_playlist(p_idx, p_local, self.dw_player[0].media_durations)
+                    self._sync_secondary_players(master_time_s=master_exact, force_hard_seek=force)
+                elif player0.time_pos is None:
+                    self.plot_timer.stop()
+                    for data_timer in self.ext_data_timer_list:
+                        data_timer.stop()
+                    self.actionPlay.setIcon(QIcon(f":/play_{gui_utilities.theme_mode()}"))
+                return
+
+            current_media_time_pos = player0.time_pos if value is None else value
+            obs = self.pj[cfg.OBSERVATIONS][self.observationId]
 
             # observation time interval
-            if (
-                self.pj[cfg.OBSERVATIONS][self.observationId].get(cfg.OBSERVATION_TIME_INTERVAL, [0, 0])[1]
-                and (cumulative_time_pos >= self.pj[cfg.OBSERVATIONS][self.observationId].get(cfg.OBSERVATION_TIME_INTERVAL, [0, 0])[1])
-                and self.is_playing()
-            ):
+            interval_end = obs.get(cfg.OBSERVATION_TIME_INTERVAL, [0, 0])[1]
+            if interval_end and cumulative_time_pos >= interval_end and self.is_playing():
                 self.pause_video("End of observation interval reached. Player paused")
                 self.beep("beep")
 
             # alarm
-            if self.config_param["beep_every"] and cumulative_time_pos % (self.config_param["beep_every"]) <= 0.1:
+            if self.config_param["beep_every"] and cumulative_time_pos % self.config_param["beep_every"] <= 0.1:
                 self.beep("beep")
 
             # scan sampling
-            if self.pj[cfg.OBSERVATIONS][self.observationId].get(cfg.MEDIA_SCAN_SAMPLING_DURATION, 0):
-                while self.media_scan_sampling_mem and (self.media_scan_sampling_mem[-1] > cumulative_time_pos):
+            scan_dur = obs.get(cfg.MEDIA_SCAN_SAMPLING_DURATION, 0)
+            if scan_dur:
+                while self.media_scan_sampling_mem and self.media_scan_sampling_mem[-1] > cumulative_time_pos:
                     self.media_scan_sampling_mem.pop(-1)
-
-                if int(cumulative_time_pos) % self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_SCAN_SAMPLING_DURATION] == 0:
-                    scan_sampling_step = (
-                        int(cumulative_time_pos / self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_SCAN_SAMPLING_DURATION])
-                        * self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_SCAN_SAMPLING_DURATION]
-                    )
-
+                if int(cumulative_time_pos) % scan_dur == 0:
+                    scan_sampling_step = int(cumulative_time_pos / scan_dur) * scan_dur
                     if scan_sampling_step not in self.media_scan_sampling_mem:
                         self.media_scan_sampling_mem.append(scan_sampling_step)
                         self.media_scan_sampling_mem.sort()
-
                         self.pause_video(msg=f"Player paused. Scan sampling at {scan_sampling_step} s")
 
             # highlight current event in tw events and scroll event list
@@ -3929,105 +3974,77 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 self._sync_secondary_players(master_time_s=master_exact, force_hard_seek=force)
             elif current_media_time_pos is not None:
                 master_exact = playback_sync.obs_time_from_playlist(
-                    player0.playlist_pos or 0,
-                    current_media_time_pos,
-                    self.dw_player[0].media_durations,
+                    player0.playlist_pos or 0, current_media_time_pos, self.dw_player[0].media_durations
                 )
                 self._sync_secondary_players(master_time_s=master_exact, force_hard_seek=force)
 
-            currentTimeOffset = dec(cumulative_time_pos + self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TIME_OFFSET])
-
+            currentTimeOffset = dec(cumulative_time_pos + obs[cfg.TIME_OFFSET])
             all_media_duration = float(playback_sync.total_duration_s(self.dw_player[0].media_durations))
-            current_media_duration = player0.duration  # mediaplayer_length
-
+            current_media_duration = player0.duration
             self.mediaTotalLength = current_media_duration
 
-            # current state(s)
-            self.currentStates: dict = {}
-
-            # index of current subject selected by observer
             subject_idx = self.subject_name_index[self.currentSubject] if self.currentSubject else ""
-
             self.currentStates = util.get_current_states_modifiers_by_subject(
                 self.state_behaviors_codes,
-                self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS],
+                obs[cfg.EVENTS],
                 dict(self.pj[cfg.SUBJECTS], **{"": {"name": ""}}),
                 currentTimeOffset,
                 include_modifiers=True,
             )
-
             self.lbCurrentStates.setText(f"Observed behaviors: <b>{', '.join(self.currentStates[subject_idx])}</b>")
-
-            # show current states in subjects table
             self.show_current_states_in_subjects_table()
 
-            # current media name
-            current_media_name: str = ""
             current_playlist_index, current_media_path_ = self.current_media_path(player=0)
-            if current_media_path_:
-                current_media_name = Path(current_media_path_).name
-
+            current_media_name = Path(current_media_path_).name if current_media_path_ else ""
             prev_playlist_index = self.mem_playlist_index
-            self.mem_media_name = current_media_name
-            self.mem_playlist_index = current_playlist_index
+            self.mem_media_name, self.mem_playlist_index = current_media_name, current_playlist_index
 
             # check for ongoing state events between media or at the end of last media
             if (
-                self.pj[cfg.OBSERVATIONS][self.observationId].get(
-                    cfg.CLOSE_BEHAVIORS_BETWEEN_VIDEOS, cfg.CLOSE_BEHAVIORS_BETWEEN_VIDEOS_DEFAULT_VALUE
-                )
+                obs.get(cfg.CLOSE_BEHAVIORS_BETWEEN_VIDEOS, cfg.CLOSE_BEHAVIORS_BETWEEN_VIDEOS_DEFAULT_VALUE)
                 and prev_playlist_index is not None
                 and current_playlist_index != prev_playlist_index
             ):
                 min_ = self.dw_player[0].cumul_media_durations_sec[player0.playlist_pos - 1]
                 max_ = self.dw_player[0].cumul_media_durations_sec[player0.playlist_pos]
-                time_to_stop = max_ - dec("0.001")
                 if self._auto_stop_unpaired_states(
-                    min_, max_, time_to_stop, "The media changed. Some ongoing state events were stopped automatically"
+                    min_, max_, max_ - dec("0.001"), "The media changed. Some ongoing state events were stopped automatically"
                 ):
                     self.pause_video()
                     self.update_visualizations()
 
-            if player0.time_pos is None:  # player ended
-                self.plot_timer.stop()
-
-                # stop all timer for plotting data
-                for data_timer in self.ext_data_timer_list:
-                    data_timer.stop()
-
-                self.actionPlay.setIcon(QIcon(f":/play_{gui_utilities.theme_mode()}"))
-                return
+            if self.geometric_measurements_mode:
+                geom_frames = tuple(getattr(dw.player, "estimated_frame_number", None) for dw in self.dw_player)
+                if geom_frames != getattr(self, "_last_geom_frame", None):
+                    self._last_geom_frame = geom_frames
+                    if any(geometric_measurement._uses_opengl_overlay(self, dw) for dw in self.dw_player):
+                        geometric_measurement.redraw_measurements(self)
 
             if scroll_slider and not self.user_move_slider and current_media_time_pos is not None and current_media_duration:
                 self.video_slider.setValue(round(current_media_time_pos / current_media_duration * (cfg.SLIDER_MAXIMUM - 1)))
 
-            if self._observer_coalescer.should_update_status(now, force=force):
+            if self._observer_coalescer.should_update_status(now, force=force or paused_pos_changed):
                 self.dw_player[0].setWindowTitle(f"Player #{1} ({current_media_name})")
                 frame_idx = self.get_frame_index()
-                playlist = player0.playlist
-                playlist_length = len(playlist) if playlist else 0
+                playlist_length = len(player0.playlist) if player0.playlist else 0
                 msg = ""
                 playlist_pos = player0.playlist_pos
+                fmt = self.config_param["time_format"]
                 if playlist_pos is not None:
-                    msg = f"Current media name: <b>{current_media_name}</b> (#{playlist_pos + 1} / {playlist_length})<br>"
-                    msg += (
-                        f"Media position: <b>{util.convertTime(self.config_param['time_format'], current_media_time_pos)}</b> / "
-                        f"{util.convertTime(self.config_param['time_format'], current_media_duration)} frame: <b>{frame_idx}</b>"
+                    msg = (
+                        f"Current media name: <b>{current_media_name}</b> (#{playlist_pos + 1} / {playlist_length})<br>"
+                        f"Media position: <b>{util.convertTime(fmt, current_media_time_pos)}</b> / "
+                        f"{util.convertTime(fmt, current_media_duration)} frame: <b>{frame_idx}</b>"
                     )
-
-                if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TIME_OFFSET]:
+                if obs[cfg.TIME_OFFSET]:
+                    off = float(obs[cfg.TIME_OFFSET])
                     msg += (
                         "<br>Media position with offset: "
-                        f"<b>{util.convertTime(self.config_param['time_format'], current_media_time_pos + float(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TIME_OFFSET]))}</b> / "
-                        f"{util.convertTime(self.config_param['time_format'], current_media_duration + float(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TIME_OFFSET]))}"
+                        f"<b>{util.convertTime(fmt, current_media_time_pos + off)}</b> / "
+                        f"{util.convertTime(fmt, current_media_duration + off)}"
                     )
-
                 if player0.playlist_count > 1:
-                    msg += (
-                        f"<br>Total: <b>{util.convertTime(self.config_param['time_format'], cumulative_time_pos)} / "
-                        f"{util.convertTime(self.config_param['time_format'], all_media_duration)}</b>"
-                    )
-
+                    msg += f"<br>Total: <b>{util.convertTime(fmt, cumulative_time_pos)} / {util.convertTime(fmt, all_media_duration)}</b>"
                 if msg:
                     self.lb_current_media_time.setText(msg)
         finally:
@@ -4064,7 +4081,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         player0 = self.dw_player[0].player
         eof_flag = bool(player0.eof_reached) if value is None else bool(value)
-        if not self._observer_coalescer.should_handle_eof(player0.playlist_pos, eof_flag):
+        eligible = eof_flag and bool(getattr(player0, "core_idle", False))
+        if not self._observer_coalescer.should_handle_eof(player0.playlist_pos, eligible):
             return
 
         logger.info("Media end reached")
@@ -4300,7 +4318,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                     self.dw_player[n_player].player.time_pos,
                     self.dw_player[n_player].media_durations,
                 )
-                return raw_laps.quantize(dec("0.001"))
+                return dec("NaN") if raw_laps.is_nan() else raw_laps.quantize(dec("0.001"))
 
     def get_obs_time(self, n_player: int = 0) -> tuple[dec, dec | None]:
         """

@@ -322,9 +322,11 @@ def test_create_and_register_player_binds_all_8_players_without_closure_aliasing
 
     window = SimpleNamespace(
         MPV_IPC_MODE=False,
+        _pending_playlist_seek={},
         time_observer_signal=FakeSignal(),
         mpv_eof_reached_signal=FakeSignal(),
         video_click_signal=FakeSignal(),
+        secondary_playlist_seek_signal=FakeSignal(),
     )
 
     docks = [observation_operations._create_and_register_player(window, idx) for idx in range(cfg.N_PLAYER)]
@@ -332,7 +334,15 @@ def test_create_and_register_player_binds_all_8_players_without_closure_aliasing
     assert len(docks) == cfg.N_PLAYER == 8
     assert set(docks[0].player.observers.keys()) == {"time-pos", "eof-reached"}
     for idx in range(1, cfg.N_PLAYER):
-        assert docks[idx].player.observers == {}
+        assert set(docks[idx].player.observers.keys()) == {"playlist-pos", "time-pos"}
+        # Idle secondary observers emit nothing when no seek is pending
+        docks[idx].player.observers["time-pos"]("time-pos", 1.0)
+        docks[idx].player.observers["playlist-pos"]("playlist-pos", 1)
+    assert window.secondary_playlist_seek_signal.emitted == []
+    # Pending secondary seek triggers secondary_playlist_seek_signal with exact player index
+    window._pending_playlist_seek[3] = (1, 2.5)
+    docks[3].player.observers["time-pos"]("time-pos", 0.0)
+    assert window.secondary_playlist_seek_signal.emitted == [(3,)]
 
     # Player 0 observers forward non-None values and ignore None
     docks[0].player.observers["time-pos"]("time-pos", None)
@@ -543,3 +553,341 @@ def test_apply_player_hwdec_reconciles_windows_vm_and_opengl_copy_back(monkeypat
     assert player_vm._props["hwdec"] == cfg.MPV_HWDEC_NO
     assert effective_vm == cfg.MPV_HWDEC_NO
     assert window_vm.config_param[cfg.MPV_HWDEC] == cfg.MPV_HWDEC_NO
+
+
+def test_is_windows_vm_falls_back_to_powershell_when_wmic_missing(monkeypatch):
+    """F2: On Windows 11 24H2 without wmic, PowerShell CIM fallback detects VM serial '0' and virtual GPUs."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    def _run_sequence(ps_stdout: bytes):
+        calls = []
+
+        def _fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            if cmd[0] == "wmic":
+                raise FileNotFoundError("wmic not found")
+            return SimpleNamespace(stdout=ps_stdout, returncode=0)
+
+        return calls, _fake_run
+
+    # Serial number 0 -> VM detected
+    observation_operations._is_windows_vm.cache_clear()
+    calls, fake_run = _run_sequence(b"0\r\nMicrosoft Basic Display Adapter\r\n")
+    monkeypatch.setattr(observation_operations.subprocess, "run", fake_run)
+    assert observation_operations._is_windows_vm() is True
+    assert len(calls) == 2
+    assert calls[1][0][0] == "powershell.exe"
+    assert calls[1][1]["shell"] is False
+
+    # Non-zero serial with VirtIO / QEMU / VMware GPU -> VM detected
+    for gpu in (b"Red Hat VirtIO GPU DOD controller", b"VMware SVGA 3D", b"VirtualBox Graphics Adapter"):
+        observation_operations._is_windows_vm.cache_clear()
+        _, fake_run = _run_sequence(b"PF3ABC12\r\n" + gpu + b"\r\n")
+        monkeypatch.setattr(observation_operations.subprocess, "run", fake_run)
+        assert observation_operations._is_windows_vm() is True
+
+    # Physical host serial + physical GPU -> not a VM
+    observation_operations._is_windows_vm.cache_clear()
+    _, fake_run = _run_sequence(b"PF3ABC12\r\nIntel(R) Iris(R) Xe Graphics\r\n")
+    monkeypatch.setattr(observation_operations.subprocess, "run", fake_run)
+    assert observation_operations._is_windows_vm() is False
+    observation_operations._is_windows_vm.cache_clear()
+
+
+def test_readiness_failure_aborts_loading_and_cleans_up_docks(monkeypatch, tmp_path):
+    """F1: wait_for_video_output() returning False aborts media init and tears down created docks."""
+    from types import SimpleNamespace
+
+    media1 = tmp_path / "cam1.mp4"
+    media2 = tmp_path / "cam2.mp4"
+    media1.write_bytes(b"")
+    media2.write_bytes(b"")
+
+    created = []
+
+    class ReadinessDock:
+        def __init__(self, idx, ready):
+            self.id_ = idx
+            self._ready = ready
+            self.object_name = f"player{idx + 1}"
+            self.delete_later_calls = 0
+            self.release_calls = 0
+            self.frame_viewer = SimpleNamespace(mouse_pressed_signal=SimpleNamespace(connect=Mock()))
+            self.videoframe = SimpleNamespace(_forwards_mouse_to_mpv=True)
+            self.key_pressed_signal = SimpleNamespace(connect=Mock())
+            self.volume_slider_moved_signal = SimpleNamespace(connect=Mock())
+            self.mute_action_triggered_signal = SimpleNamespace(connect=Mock())
+            self.resize_signal = SimpleNamespace(connect=Mock())
+            self.player = SimpleNamespace(
+                playlist=[{"filename": str(media1 if idx == 0 else media2)}],
+                playlist_append=Mock(),
+                wait_until_playing=Mock(),
+                seek=Mock(),
+                stop=Mock(),
+                terminate=Mock(),
+                hwdec="auto",
+            )
+
+        def setFloating(self, _v):
+            pass
+
+        def setVisible(self, _v):
+            pass
+
+        def setFeatures(self, _f):
+            pass
+
+        def setWindowTitle(self, _t):
+            pass
+
+        def setObjectName(self, name):
+            self.object_name = name
+
+        def wait_for_video_output(self):
+            return self._ready
+
+        def release_video_output(self):
+            self.release_calls += 1
+
+        def deleteLater(self):
+            self.delete_later_calls += 1
+
+    monkeypatch.setattr(
+        observation_operations,
+        "_create_and_register_player",
+        lambda _self, idx: created.append(ReadinessDock(idx, ready=(idx == 0))) or created[-1],
+    )
+    monkeypatch.setattr(observation_operations.project_functions, "full_path", lambda p, _pf: p)
+    monkeypatch.setattr(observation_operations.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(observation_operations, "QSlider", lambda *a, **kw: SimpleNamespace(
+        setFocusPolicy=Mock(), setMaximum=Mock(), sliderMoved=SimpleNamespace(connect=Mock()), sliderReleased=SimpleNamespace(connect=Mock())
+    ))
+
+    win = SimpleNamespace(
+        MPV_IPC_MODE=False,
+        observationId="obs1",
+        projectFileName=str(tmp_path / "proj.boris"),
+        config_param={cfg.MPV_HWDEC: cfg.MPV_HWDEC_AUTO},
+        dwEthogram=FakeWidget(),
+        dwSubjects=FakeWidget(),
+        dwEvents=FakeWidget(),
+        dw_info=FakeWidget(),
+        pj={
+            cfg.OBSERVATIONS: {
+                "obs1": {
+                    cfg.TYPE: cfg.MEDIA,
+                    cfg.FILE: {"1": [str(media1)], "2": [str(media2)]},
+                    cfg.MEDIA_INFO: {
+                        cfg.LENGTH: {str(media1): 10.0, str(media2): 10.0},
+                        cfg.FPS: {str(media1): 30.0, str(media2): 30.0},
+                    },
+                }
+            }
+        },
+        pb_live_obs=SimpleNamespace(setEnabled=Mock()),
+        w_live=SimpleNamespace(setVisible=Mock()),
+        w_obs_info=SimpleNamespace(setVisible=Mock()),
+        lb_current_media_time=SimpleNamespace(setFont=Mock()),
+        lb_video_info=SimpleNamespace(setFont=Mock()),
+        lb_zoom_level=SimpleNamespace(setFont=Mock()),
+        verticalLayout_9=SimpleNamespace(addWidget=Mock()),
+        setDockOptions=Mock(),
+        addDockWidget=Mock(),
+        dockWidgetArea=Mock(return_value=1),
+        resizeDocks=Mock(),
+        width=Mock(return_value=800),
+        seek_mediaplayer=Mock(),
+        frame_image_clicked=Mock(),
+        signal_from_widget=Mock(),
+        set_volume=Mock(),
+        set_mute=Mock(),
+        resize_dw=Mock(),
+        video_slider_sliderMoved=Mock(),
+        video_slider_sliderReleased=Mock(),
+        removed_docks=[],
+        _reset_playback_sync=Mock(),
+    )
+    win.removeDockWidget = lambda d: win.removed_docks.append(d)
+
+    assert observation_operations.initialize_new_media_observation(win) is False
+    assert len(created) == 2
+    assert created[1].player.playlist_append.call_count == 0
+    assert created[1].player.wait_until_playing.call_count == 0
+    assert all(d.player.stop.call_count == 1 and d.player.terminate.call_count == 1 for d in created)
+    assert all(d.release_calls == 1 and d.delete_later_calls == 1 and d.object_name == "" for d in created)
+    assert win.removed_docks == created
+    assert win.dw_player == []
+
+
+def test_initialize_new_media_observation_preserves_interval_start(monkeypatch, tmp_path):
+    """F6: Opening interval [6, 9] s with offset +1.5 s leaves master at 6 s, status at 6 s, secondary enabled at 4.5 s."""
+    from types import SimpleNamespace
+
+    from boris import core, playback_sync
+
+    media1 = tmp_path / "cam1.mp4"
+    media2 = tmp_path / "cam2.mp4"
+    media1.write_bytes(b"")
+    media2.write_bytes(b"")
+
+    class FakeInitPlayer:
+        def __init__(self, path):
+            self.playlist = [{"filename": str(path)}]
+            self.playlist_count = 1
+            self.playlist_pos = 0
+            self.duration = 20.0
+            self.time_pos = 0.0
+            self.pause = True
+            self.speed = 1.0
+            self.mute = False
+            self.video_format = "h264"
+            self.audio_bitrate = 128000
+            self.hwdec = "auto"
+
+        def playlist_append(self, _p):
+            pass
+
+        def wait_until_playing(self):
+            pass
+
+        def seek(self, amount, reference="absolute", precision="exact"):
+            self.time_pos = float(amount)
+
+    class FakeInitDock:
+        def __init__(self, idx, path):
+            self.id_ = idx
+            self._media_enabled = True
+            self._user_muted = False
+            self.player = FakeInitPlayer(path)
+            self.stack = SimpleNamespace(current_index=0, setCurrentIndex=lambda i: setattr(self.stack, "current_index", i))
+            self.frame_viewer = SimpleNamespace(mouse_pressed_signal=SimpleNamespace(connect=Mock()))
+            self.videoframe = SimpleNamespace(_forwards_mouse_to_mpv=True)
+            self.key_pressed_signal = SimpleNamespace(connect=Mock())
+            self.volume_slider_moved_signal = SimpleNamespace(connect=Mock())
+            self.mute_action_triggered_signal = SimpleNamespace(connect=Mock())
+            self.resize_signal = SimpleNamespace(connect=Mock())
+
+        def setFloating(self, _v):
+            pass
+
+        def setVisible(self, _v):
+            pass
+
+        def setFeatures(self, _f):
+            pass
+
+        def setWindowTitle(self, _t):
+            pass
+
+        def wait_for_video_output(self):
+            return True
+
+    monkeypatch.setattr(
+        observation_operations,
+        "_create_and_register_player",
+        lambda _self, idx: FakeInitDock(idx, media1 if idx == 0 else media2),
+    )
+    monkeypatch.setattr(observation_operations.project_functions, "full_path", lambda p, _pf: p)
+    monkeypatch.setattr(observation_operations.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(observation_operations.menu_options, "update_menu", lambda _s: None)
+    monkeypatch.setattr(observation_operations, "QSlider", lambda *a, **kw: SimpleNamespace(
+        setFocusPolicy=Mock(), setMaximum=Mock(), setValue=Mock(),
+        sliderMoved=SimpleNamespace(connect=Mock()), sliderReleased=SimpleNamespace(connect=Mock()),
+    ))
+    monkeypatch.setattr(observation_operations.QTimer, "singleShot", lambda _ms, _cb: None)
+
+    sync_calls = []
+    timer_calls = []
+    win = SimpleNamespace(
+        MPV_IPC_MODE=False,
+        observationId="obs1",
+        projectFileName=str(tmp_path / "proj.boris"),
+        config_param={cfg.MPV_HWDEC: cfg.MPV_HWDEC_AUTO},
+        dwEthogram=FakeWidget(),
+        dwSubjects=FakeWidget(),
+        dwEvents=FakeWidget(),
+        dw_info=FakeWidget(),
+        saved_state=b"state",
+        play_rate=1.0,
+        _observer_coalescer=playback_sync.ObserverCoalescer(),
+        _multicam_sync=playback_sync.MultiCamSyncController(),
+        _pending_playlist_seek={},
+        _pending_seek_retry_scheduled=set(),
+        _in_mpv_timer_out=False,
+        _last_geom_frame=None,
+        user_move_slider=False,
+        geometric_measurements_mode=False,
+        pj={
+            cfg.ETHOGRAM: {},
+            cfg.OBSERVATIONS: {
+                "obs1": {
+                    cfg.TYPE: cfg.MEDIA,
+                    cfg.OBSERVATION_TIME_INTERVAL: [6, 9],
+                    cfg.FILE: {"1": [str(media1)], "2": [str(media2)]},
+                    cfg.MEDIA_INFO: {
+                        cfg.LENGTH: {str(media1): 20.0, str(media2): 20.0},
+                        cfg.FPS: {str(media1): 30.0, str(media2): 30.0},
+                        cfg.OFFSET: {"2": 1.5},
+                    },
+                }
+            },
+        },
+        pb_live_obs=SimpleNamespace(setEnabled=Mock()),
+        w_live=SimpleNamespace(setVisible=Mock()),
+        w_obs_info=SimpleNamespace(setVisible=Mock()),
+        lb_current_media_time=SimpleNamespace(setFont=Mock()),
+        lb_video_info=SimpleNamespace(setFont=Mock()),
+        lb_zoom_level=SimpleNamespace(setFont=Mock()),
+        actionPlay=SimpleNamespace(setIcon=Mock()),
+        verticalLayout_9=SimpleNamespace(addWidget=Mock()),
+        time_observer_signal=SimpleNamespace(connect=Mock(), disconnect=Mock()),
+        mpv_eof_reached_signal=SimpleNamespace(connect=Mock(), disconnect=Mock()),
+        video_click_signal=SimpleNamespace(connect=Mock(), disconnect=Mock()),
+        secondary_playlist_seek_signal=SimpleNamespace(connect=Mock(), disconnect=Mock()),
+        setDockOptions=Mock(),
+        addDockWidget=Mock(),
+        dockWidgetArea=Mock(return_value=1),
+        resizeDocks=Mock(),
+        width=Mock(return_value=800),
+        frame_image_clicked=Mock(),
+        signal_from_widget=Mock(),
+        set_volume=Mock(),
+        set_mute=Mock(),
+        resize_dw=Mock(),
+        video_slider_sliderMoved=Mock(),
+        video_slider_sliderReleased=Mock(),
+        display_statusbar_info=Mock(),
+        show_plot_widget=Mock(),
+        load_tw_events=Mock(),
+        restoreState=Mock(),
+        saveState=Mock(return_value=b"state"),
+        mpv_eof_reached=Mock(),
+        player_clicked=Mock(),
+        is_playing=lambda: False,
+    )
+    win._reset_playback_sync = lambda: core.MainWindow._reset_playback_sync(win)
+    win.media_player_enabled = lambda n, enable: core.MainWindow.media_player_enabled(win, n, enable)
+    win._apply_sync_action = lambda n, action: core.MainWindow._apply_sync_action(win, n, action)
+    win._seek_player_playlist_item = lambda p, i, t: core.MainWindow._seek_player_playlist_item(win, p, i, t)
+    win._apply_pending_playlist_seek = lambda p: core.MainWindow._apply_pending_playlist_seek(win, p)
+
+    def _sync(n, t, **kw):
+        sync_calls.append((n, t))
+        return core.MainWindow.sync_time(win, n, t, **kw)
+
+    win.sync_time = _sync
+    win.seek_mediaplayer = lambda t, player=0: core.MainWindow.seek_mediaplayer(win, t, player=player)
+    win.mpv_timer_out = lambda value=None, **kw: timer_calls.append((value, kw))
+
+    monkeypatch.setattr("boris.video_operations.display_play_rate", lambda _s: None)
+    monkeypatch.setattr("boris.video_operations.display_zoom_level", lambda _s: None)
+
+    assert observation_operations.initialize_new_media_observation(win) is True
+    assert win.dw_player[0].player.time_pos == 6.0
+    assert win.dw_player[1].player.time_pos == 4.5
+    assert win.dw_player[1].stack.current_index == cfg.VIDEO_VIEWER
+    assert win.dw_player[1]._media_enabled is True
+    assert sync_calls[-1] == (1, 6)
+    assert timer_calls[-1] == (None, {"force": True})

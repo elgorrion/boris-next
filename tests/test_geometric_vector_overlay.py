@@ -469,7 +469,7 @@ def test_disabled_secondary_video_player_is_unaffected(qapp, monkeypatch):
         assert d0.stack.currentIndex() == cfg.VIDEO_VIEWER
         assert d0.videoframe._geometric_mode is True
         assert d1.stack.currentIndex() == cfg.PICTURE_VIEWER
-        assert d1.videoframe._geometric_mode is False
+        assert d1.videoframe._geometric_mode is True  # armed for dynamic enable on seek (F10)
         harness.extract_frame.assert_not_called()
         d1.player.screenshot_raw.assert_not_called()
 
@@ -487,6 +487,7 @@ def test_disabled_secondary_video_player_is_unaffected(qapp, monkeypatch):
 
     assert d0.stack.currentIndex() == cfg.VIDEO_VIEWER
     assert d1.stack.currentIndex() == cfg.PICTURE_VIEWER
+    assert d1.videoframe._geometric_mode is False
 
 
 def test_legacy_wid_player_preserves_picture_viewer_and_extract_frame(qapp, monkeypatch):
@@ -517,3 +518,173 @@ def test_legacy_wid_player_preserves_picture_viewer_and_extract_frame(qapp, monk
         qapp.processEvents()
 
     assert dock.stack.currentIndex() == cfg.VIDEO_VIEWER
+
+
+def test_legacy_wid_frame_step_no_sleep_preserves_stack_and_skips_disabled(qapp, monkeypatch):
+    """F9: Legacy wid frame step never sleeps, preserves PICTURE_VIEWER, extracts once, and skips disabled docks."""
+    import time as _time
+
+    from boris import playback_sync
+
+    def _forbid_sleep(secs):
+        raise AssertionError(f"time.sleep({secs}) forbidden in extract_frame")
+
+    monkeypatch.setattr(_time, "sleep", _forbid_sleep)
+    monkeypatch.setattr(core.time, "sleep", _forbid_sleep)
+
+    def _make_wid_dock(idx, *, enabled=True):
+        container = QWidget()
+        stack = QStackedWidget(container)
+        vf = Clickable_video_frame(idx, container)
+        fv = Clickable_label(idx, container)
+        fv.resize(320, 180)
+        stack.addWidget(vf)
+        stack.addWidget(fv)
+        stack.setCurrentIndex(cfg.VIDEO_VIEWER if enabled else cfg.PICTURE_VIEWER)
+        player = SimpleNamespace(
+            width=640, height=360, estimated_frame_number=10, playlist=[{"filename": f"wid{idx}.mp4"}], playlist_pos=0,
+            video_format="h264", audio_bitrate=128000, mute=not enabled,
+            frame_step=Mock(), frame_back_step=Mock(),
+        )
+        return SimpleNamespace(
+            id_=idx, videoframe=vf, frame_viewer=fv, stack=stack, player=player,
+            _media_enabled=enabled, _user_muted=False, setWindowTitle=Mock(), _container=container,
+        )
+
+    d0, d1 = _make_wid_dock(0, enabled=True), _make_wid_dock(1, enabled=True)
+    harness = _make_harness(monkeypatch, obs_type=cfg.MEDIA, docks=[d0, d1], files_map={"1": ["wid0.mp4"], "2": ["wid1.mp4"]})
+    harness._multicam_sync = playback_sync.MultiCamSyncController()
+    harness.media_player_enabled = lambda n, enable: core.MainWindow.media_player_enabled(harness, n, enable)
+    harness.mpv_timer_out = lambda force=False: harness.media_player_enabled(1, True)
+    harness._refresh_after_frame_step = lambda **kw: core.MainWindow._refresh_after_frame_step(harness, **kw)
+    harness._after_frame_step = lambda: core.MainWindow._after_frame_step(harness)
+    harness._step_frame = lambda delta: core.MainWindow._step_frame(harness, delta)
+
+    geometric_measurement.show_widget(harness)
+    try:
+        assert [d0.stack.currentIndex(), d1.stack.currentIndex()] == [cfg.PICTURE_VIEWER, cfg.PICTURE_VIEWER]
+        assert harness.extract_frame.call_count == 2
+
+        core.MainWindow.next_frame(harness)
+        qapp.processEvents()
+        # Stack stays on PICTURE_VIEWER and each dock extracted exactly once more (2 -> 4, not 6)
+        assert [d0.stack.currentIndex(), d1.stack.currentIndex()] == [cfg.PICTURE_VIEWER, cfg.PICTURE_VIEWER]
+        assert harness.extract_frame.call_count == 4
+
+        # Disable secondary dock -> reload_frame and step skip it
+        harness.media_player_enabled(1, False)
+        harness.extract_frame.reset_mock()
+        core.MainWindow.reload_frame(harness)
+        assert [c.args[0] for c in harness.extract_frame.call_args_list] == [d0]
+    finally:
+        harness.measurement_w.flag_saved = True
+        harness.measurement_w.close()
+        qapp.processEvents()
+
+
+def test_measurement_dialog_dynamic_offset_enable_and_disable_transitions(qapp, monkeypatch):
+    """F10: Secondary OpenGL docks handle disabled->enabled and enabled->disabled transitions cleanly."""
+    from boris import playback_sync
+
+    d0 = _make_gl_dock(qapp, 0, filename="cam0.mp4")
+    d1 = _make_gl_dock(qapp, 1, filename="cam1.mp4")
+    d0._media_enabled, d0._user_muted = True, False
+    d1._media_enabled, d1._user_muted = False, False
+    d1.player.video_format, d1.player.audio_bitrate, d1.player.mute = "h264", 128000, True
+    d1.stack.setCurrentIndex(cfg.PICTURE_VIEWER)
+
+    harness = _make_harness(monkeypatch, obs_type=cfg.MEDIA, docks=[d0, d1], files_map={"1": ["cam0.mp4"], "2": ["cam1.mp4"]})
+    harness._multicam_sync = playback_sync.MultiCamSyncController()
+    harness._multicam_sync._disabled.add(1)
+    harness.media_player_enabled = lambda n, enable: core.MainWindow.media_player_enabled(harness, n, enable)
+
+    geometric_measurement.show_widget(harness)
+    try:
+        assert d1.stack.currentIndex() == cfg.PICTURE_VIEWER
+        assert d1.videoframe._geometric_mode is True
+
+        # Seek brings secondary into offset range -> flips to VIDEO_VIEWER already in geometric mode
+        harness._multicam_sync._disabled.discard(1)
+        harness.media_player_enabled(1, True)
+        assert d1.stack.currentIndex() == cfg.VIDEO_VIEWER
+        assert d1.videoframe._geometric_mode is True
+
+        # Reverse direction: seek moves secondary out of range before closing dialog
+        harness._multicam_sync._disabled.add(1)
+        harness.media_player_enabled(1, False)
+        assert d1.stack.currentIndex() == cfg.PICTURE_VIEWER
+    finally:
+        harness.measurement_w.flag_saved = True
+        harness.measurement_w.close()
+        qapp.processEvents()
+
+    # Closing dialog restores enabled cam0 to VIDEO_VIEWER and keeps disabled cam1 on PICTURE_VIEWER
+    assert d0.stack.currentIndex() == cfg.VIDEO_VIEWER
+    assert d1.stack.currentIndex() == cfg.PICTURE_VIEWER
+    assert d0.videoframe._geometric_mode is False
+    assert d1.videoframe._geometric_mode is False
+
+
+def test_vertices_never_cross_camera_boundaries(qapp, monkeypatch):
+    """F11: Starting a polyline on camera 1 and switching to camera 2 clears camera 1 vertices."""
+    d0 = _make_gl_dock(qapp, 0, filename="cam0.mp4")
+    d1 = _make_gl_dock(qapp, 1, filename="cam1.mp4")
+    harness = _make_harness(monkeypatch, obs_type=cfg.MEDIA, docks=[d0, d1], files_map={"1": ["cam0.mp4"], "2": ["cam1.mp4"]})
+
+    geometric_measurement.show_widget(harness)
+    try:
+        mw = harness.measurement_w
+        mw.rb_polyline.setChecked(True)
+
+        vp0, vw0, vh0 = d0.videoframe.video_viewport()
+        vp1, vw1, vh1 = d1.videoframe.video_viewport()
+
+        # Start polyline on cam 0 at (100, 100)
+        d0.videoframe.mousePressEvent(_make_mouse_event(video_to_widget_px(100, 100, vp0, vw0, vh0)))
+        assert mw.mem_video == [(100, 100)]
+        assert mw.mem_player == 0
+
+        # First click on cam 1 switches active camera and clears cam 0's pending vertex
+        d1.videoframe.mousePressEvent(_make_mouse_event(video_to_widget_px(200, 200, vp1, vw1, vh1)))
+        assert mw.mem_video == []
+        assert mw.mem_player is None
+
+        # Second click on cam 1 starts fresh polyline at (200, 200), right-click finishes
+        d1.videoframe.mousePressEvent(_make_mouse_event(video_to_widget_px(200, 200, vp1, vw1, vh1)))
+        d1.videoframe.mousePressEvent(
+            _make_mouse_event(video_to_widget_px(200, 200, vp1, vw1, vh1), button=Qt.MouseButton.RightButton)
+        )
+        assert mw.pte.rowCount() == 1
+        assert mw.pte.item(0, 0).text() == "2"
+        assert mw.pte.item(0, 10).text() == "[(200, 200)]"
+    finally:
+        harness.measurement_w.flag_saved = True
+        harness.measurement_w.close()
+        qapp.processEvents()
+
+
+def test_delete_measurement_uses_correct_table_columns(qapp, monkeypatch):
+    """Bonus fix: delete_measurement reads frame index (col 3), type (col 4), and coordinates (col 10)."""
+    d0 = _make_gl_dock(qapp, 0, filename="cam0.mp4")
+    harness = _make_harness(monkeypatch, obs_type=cfg.MEDIA, docks=[d0], files_map={"1": ["cam0.mp4"]})
+    harness.getLaps = lambda: dec("3.000")
+
+    geometric_measurement.show_widget(harness)
+    try:
+        mw = harness.measurement_w
+        mw.rb_point.setChecked(True)
+        vp0, vw0, vh0 = d0.videoframe.video_viewport()
+        d0.videoframe.mousePressEvent(_make_mouse_event(video_to_widget_px(400, 300, vp0, vw0, vh0)))
+        assert mw.pte.rowCount() == 1
+        assert mw.pte.item(0, 2).text() == "3.000"
+        assert mw.pte.item(0, 3).text() == "10"
+        assert len(mw.draw_mem[10]) == 1
+
+        mw.pte.selectRow(0)
+        mw.delete_measurement()
+        assert mw.pte.rowCount() == 0
+        assert mw.draw_mem[10] == []
+    finally:
+        harness.measurement_w.flag_saved = True
+        harness.measurement_w.close()
+        qapp.processEvents()

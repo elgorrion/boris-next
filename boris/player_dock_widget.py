@@ -109,6 +109,8 @@ class DW_player(QDockWidget):
         super().__init__(parent)
         # print("ipc", parent.MPV_IPC_MODE)
         self.id_ = id_
+        self._media_enabled: bool = True
+        self._user_muted: bool = False
         self.setWindowTitle(f"Player #{id_ + 1}")
         self.setObjectName(f"player{id_ + 1}")
 

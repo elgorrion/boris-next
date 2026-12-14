@@ -20,6 +20,7 @@ This file is part of BORIS.
 
 """
 
+import contextlib
 import copy
 import datetime
 import importlib
@@ -636,10 +637,10 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         show all behaviors in ethogram
         """
 
-        if self.twEthogram.rowCount() != len(self.pj[cfg.ETHOGRAM]):
-            self.project_changed()
-
+        changed = self.twEthogram.rowCount() != len(self.pj[cfg.ETHOGRAM])
         self.load_behaviors_in_twEthogram([self.pj[cfg.ETHOGRAM][x][cfg.BEHAVIOR_CODE] for x in self.pj[cfg.ETHOGRAM]])
+        if changed:
+            self.project_changed()
 
         # update coding pad
         if hasattr(self, "codingpad"):
@@ -765,13 +766,12 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                     paramPanelWindow.lwBehaviors.addItem(paramPanelWindow.item)
 
         if paramPanelWindow.exec_():
-            if self.observationId and set(paramPanelWindow.selectedBehaviors) != set(filtered_behaviors):
-                self.project_changed()
-
             gui_utilities.save_geometry(paramPanelWindow, "filter behaviors")
 
             if table == cfg.ETHOGRAM:
                 self.load_behaviors_in_twEthogram(paramPanelWindow.selectedBehaviors)
+                if self.observationId and set(paramPanelWindow.selectedBehaviors) != set(filtered_behaviors):
+                    self.project_changed()
                 # update coding pad
                 if hasattr(self, "codingpad"):
                     self.codingpad.filtered_behaviors = [self.twEthogram.item(i, 1).text() for i in range(self.twEthogram.rowCount())]
@@ -819,10 +819,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             paramPanelWindow.lwBehaviors.addItem(paramPanelWindow.item)
 
         if paramPanelWindow.exec_():
+            self.load_subjects_in_twSubjects(paramPanelWindow.selectedBehaviors)
             if self.observationId and set(paramPanelWindow.selectedBehaviors) != set(filtered_subjects):
                 self.project_changed()
-
-            self.load_subjects_in_twSubjects(paramPanelWindow.selectedBehaviors)
 
             gui_utilities.save_geometry(paramPanelWindow, "filter subjects")
 
@@ -2642,16 +2641,21 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
     def _maybe_recover_project(self, project_path: str, pj: dict) -> tuple[bool, int | None, int | None]:
         """Detect unmerged crash-recovery journal records and offer one-click recovery."""
+        if project_persistence.sync_save_enabled():
+            return False, None, None
         plan = project_persistence.inspect_recovery(project_path, pj)
         if plan is None:
             return False, None, None
+        file_sha = project_persistence.sha256_file(project_path)
         if plan.external_modification:
             msg = (
                 "A crash-recovery journal was found for this project, but the project file on disk was modified outside BORIS."
                 f"<br><br>{plan.summary}<br><br>Discard the stale journal or keep it on disk?"
             )
             if dialog.MessageDialog(cfg.programName, msg, ("Discard journal", "Keep journal")) == "Discard journal":
-                self.persistence.journal.discard_journal(plan.project_id, project_path, project_persistence.sha256_file(project_path))
+                self.persistence.journal.discard_journal(plan.project_id, project_path, file_sha)
+            else:
+                self.persistence.journal.archive_journal(plan.project_id, project_path, file_sha)
             return False, None, None
         if not plan.has_pending:
             return False, None, None
@@ -2660,10 +2664,30 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if response == "Recover":
             return True, project_persistence.apply_recovery(pj, plan), plan.loaded_revision
         if response == cfg.DISCARD:
-            self.persistence.journal.discard_journal(
-                plan.project_id, project_path, project_persistence.sha256_file(project_path), revision=plan.loaded_revision
-            )
+            self.persistence.journal.discard_journal(plan.project_id, project_path, file_sha, revision=plan.loaded_revision)
+        else:
+            self.persistence.journal.archive_journal(plan.project_id, project_path, file_sha)
         return False, None, None
+
+    def _cancel_probe_queues(self) -> None:
+        for queue in list(getattr(self, "_active_probe_queues", ())):
+            queue.cancel()
+        if hasattr(self, "_active_probe_queues"):
+            self._active_probe_queues.clear()
+
+    def _flush_or_confirm_unsaved(self, prompt: str = "What to do about the current unsaved project?") -> bool:
+        if self.projectChanged:
+            response = dialog.MessageDialog(cfg.programName, prompt, (cfg.SAVE, cfg.DISCARD, cfg.CANCEL))
+            if response == cfg.SAVE:
+                if self.save_project_activated() in ("not saved", "Not saved", 1, 2, 4):
+                    return False
+                if not self.persistence.flush_and_wait()[0]:
+                    return False
+            elif response == cfg.DISCARD:
+                self.persistence.discard_unsaved()
+            else:
+                return False
+        return self.persistence.flush_and_wait()[0]
 
     def _confirm_close_current_project(self) -> bool:
         """Close active observation and handle unsaved changes before switching/closing project."""
@@ -2679,24 +2703,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 observation_operations.close_observation(self)
             else:
                 return False
-
-        if self.projectChanged:
-            response = dialog.MessageDialog(
-                cfg.programName,
-                "What to do about the current unsaved project?",
-                (cfg.SAVE, cfg.DISCARD, cfg.CANCEL),
-            )
-            if response == cfg.SAVE:
-                if self.save_project_activated() in ("not saved", "Not saved", 1, 2, 4):
-                    return False
-                ok, _ = self.persistence.flush_and_wait()
-                if not ok:
-                    return False
-            if response == cfg.CANCEL:
-                return False
-
-        self.persistence.flush_and_wait()
-        return True
+        return self._flush_or_confirm_unsaved()
 
     def load_project(
         self,
@@ -2710,6 +2717,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
         load project into widgets from pj dict
         """
+        self._cancel_probe_queues()
         self.detach_event_store()
         self.pj = dict(pj)
         self.clear_interface()
@@ -2894,6 +2902,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
         if not self._confirm_close_current_project():
             return
+        self._cancel_probe_queues()
 
         self.projectChanged = False
         self.projectFileName = ""
@@ -2942,22 +2951,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 observation_operations.close_observation(self)
 
         if mode == cfg.NEW:
-            if self.projectChanged:
-                response = dialog.MessageDialog(
-                    cfg.programName,
-                    "What to do with the current unsaved project?",
-                    (cfg.SAVE, cfg.DISCARD, cfg.CANCEL),
-                )
-
-                if response == cfg.SAVE:
-                    if self.save_project_activated() in ("not saved", "Not saved", 1, 2, 4):
-                        return
-                    self.persistence.flush_and_wait()
-
-                if response == cfg.CANCEL:
-                    return
-
-            self.persistence.flush_and_wait()
+            if not self._flush_or_confirm_unsaved("What to do with the current unsaved project?"):
+                return
 
             # empty main window tables
             for w in (self.twEthogram, self.twSubjects):
@@ -3215,7 +3210,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
         logger.debug("function: save_project_as_activated")
 
-        self.persistence.flush_and_wait()
+        if not self.persistence.flush_and_wait()[0]:
+            return "Not saved"
         project_new_file_name = self._resolve_save_path("Save project as", os.path.dirname(self.projectFileName))
         if not project_new_file_name:
             return "Not saved"
@@ -4151,9 +4147,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.dwEthogram.setWindowTitle(f"Ethogram (filtered {self.twEthogram.rowCount()}/{len(self.pj[cfg.ETHOGRAM].keys())})")
 
             if self.observationId:
-                self.pj[cfg.OBSERVATIONS][self.observationId]["filtered behaviors"] = behaviors_to_show
+                self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILTERED_BEHAVIORS] = behaviors_to_show
         else:
             self.dwEthogram.setWindowTitle("Ethogram")
+            if self.observationId:
+                self.pj[cfg.OBSERVATIONS][self.observationId].pop(cfg.FILTERED_BEHAVIORS, None)
 
     def load_subjects_in_twSubjects(self, subjects_to_show):
         """
@@ -5228,6 +5226,30 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
         logger.debug("function: closeEvent")
 
+        # check if re-encoding
+        if self.processes:
+            if (
+                dialog.MessageDialog(
+                    cfg.programName,
+                    "BORIS is doing some job. What do you want to do?",
+                    ("Wait", "Quit BORIS"),
+                )
+                == "Wait"
+            ):
+                event.ignore()
+                return
+
+        if not self._flush_or_confirm_unsaved():
+            with contextlib.suppress(KeyError):
+                del self.config_param["refresh_preferences"]
+            event.ignore()
+            return
+
+        for ps in self.processes:
+            ps[0].terminate()
+            if not ps[0].waitForFinished(5000):
+                ps[0].kill()
+
         for queue in list(self._active_probe_queues):
             queue.shutdown()
         self._active_probe_queues.clear()
@@ -5245,55 +5267,12 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                         p.player.process.wait(timeout=3)  # wait up to 3s
                     except subprocess.TimeoutExpired:
                         p.player.process.kill()  # force if still alive
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 logger.warning(f"Error stopping MPV process #{idx}: {e}")
-
-        # check if re-encoding
-        if self.processes:
-            if (
-                dialog.MessageDialog(
-                    cfg.programName,
-                    "BORIS is doing some job. What do you want to do?",
-                    ("Wait", "Quit BORIS"),
-                )
-                == "Wait"
-            ):
-                event.ignore()
-                return
-            for ps in self.processes:
-                ps[0].terminate()
-                # Wait for Xms and then elevate the situation to terminate
-                if not ps[0].waitForFinished(5000):
-                    ps[0].kill()
 
         if self.observationId:
             observation_operations.close_observation(self)
 
-        if self.projectChanged:
-            response = dialog.MessageDialog(
-                cfg.programName,
-                "What to do about the current unsaved project?",
-                (cfg.SAVE, cfg.DISCARD, cfg.CANCEL),
-            )
-
-            if response == cfg.SAVE:
-                if self.save_project_activated() in ("not saved", "Not saved", 1, 2, 4):
-                    event.ignore()
-                    return
-                ok, _ = self.persistence.flush_and_wait()
-                if not ok:
-                    event.ignore()
-                    return
-
-            if response == cfg.CANCEL:
-                try:
-                    del self.config_param["refresh_preferences"]
-                except KeyError:
-                    logger.warning("no refresh_preferences key")
-                event.ignore()
-                return
-
-        self.persistence.flush_and_wait()
         self.persistence.shutdown()
 
         if "refresh_preferences" not in self.config_param:

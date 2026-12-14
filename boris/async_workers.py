@@ -153,7 +153,11 @@ class MediaProbeQueue(QObject):
         self._results[path] = result
         self._completed += 1
         self.file_probed.emit(path, result)
+        if self._canceled:
+            return
         self.progress.emit(self._completed, len(self._paths), path)
+        if self._canceled:
+            return
         self._pump()
         if not self._canceled and not self._pending and not self._active:
             self._running = False

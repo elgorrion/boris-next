@@ -2676,6 +2676,7 @@ def create_observations(self):
         player_display.append("Nothing")
     player_display_str = ",".join(player_display)
 
+    project_token = (getattr(getattr(self, "persistence", None), "bind_generation", None), id(self.pj))
     queue = async_workers.MediaProbeQueue(self.ffmpeg_bin, [str(f) for f in files_list], parent=self)
     if hasattr(self, "register_probe_queue"):
         self.register_probe_queue(queue)
@@ -2685,13 +2686,19 @@ def create_observations(self):
         else None
     )
 
+    def _same_project() -> bool:
+        return (
+            (getattr(getattr(self, "persistence", None), "bind_generation", None), id(self.pj)) == project_token
+            and bool(getattr(self, "project", False))
+        )
+
     def _cleanup_queue() -> None:
         if hasattr(self, "unregister_probe_queue"):
             self.unregister_probe_queue(queue)
         queue.deleteLater()
 
     def _on_progress(done: int, total: int, path: str) -> None:
-        if hasattr(self, "update_async_task"):
+        if _same_project() and hasattr(self, "update_async_task"):
             self.update_async_task(done, total, f"Probing media ({done}/{total}): {Path(path).name}", task_id=task_id)
 
     def _on_canceled() -> None:
@@ -2703,6 +2710,8 @@ def create_observations(self):
         _cleanup_queue()
         if hasattr(self, "finish_async_task"):
             self.finish_async_task("", task_id=task_id)
+        if not _same_project():
+            return
 
         file_count: int = 0
         for file in files_list:

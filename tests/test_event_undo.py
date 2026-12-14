@@ -434,14 +434,14 @@ def test_clean_state_ui_actions_shortcuts_and_stack_clearing(qapp, tmp_path: Pat
         assert not win.undo_stack.isClean()
         assert win.projectChanged is True
 
-        # Ctrl+Z via keyPressEvent -> back to clean
+        # Ctrl+Z via keyPressEvent -> stack is clean, but projectChanged stays True until saved_revision == current_revision
         ev_ctrl_z = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
         win.keyPressEvent(ev_ctrl_z)
         assert len(_snapshot(win)) == 1
         assert not win.actionUndo.isEnabled()
         assert win.actionRedo.isEnabled()
         assert win.undo_stack.isClean()
-        assert win.projectChanged is False
+        assert win.projectChanged is True
 
         # Ctrl+Shift+Z via keyPressEvent -> redo -> dirty
         ev_ctrl_shift_z = QKeyEvent(
@@ -467,6 +467,9 @@ def test_clean_state_ui_actions_shortcuts_and_stack_clearing(qapp, tmp_path: Pat
         ev_ctrl_y = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Y, Qt.KeyboardModifier.ControlModifier)
         win.keyPressEvent(ev_ctrl_y)
         assert win.undo_stack.isClean()
+        assert win.projectChanged is True
+        assert win.save_project_json(str(save_path)) == 0
+        assert win.persistence.flush_and_wait() == (True, "")
         assert win.projectChanged is False
 
         # Switching observation clears stack
@@ -579,7 +582,8 @@ def test_f1_external_dirty_eof_autostop_live_restart_and_import(qapp):
         assert win.projectChanged is True
         event_operations.undo_event_operation(win)
         assert [r[0] for r in win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]] == [dec("1.000")]
-        assert win.projectChanged is False
+        assert win.undo_stack.isClean() is True
+        assert win.projectChanged is True
     finally:
         _teardown_window(qapp, win)
 
@@ -652,7 +656,8 @@ def test_f2_unsorted_images_timed_and_live_exact_undo_redo_order(qapp):
         assert [r[0] for r in win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]] == [dec("1.000"), dec("2.000"), dec("3.000")]
         event_operations.undo_event_operation(win)
         assert [r[0] for r in win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]] == [dec("3.000"), dec("1.000")]
-        assert win.projectChanged is False
+        assert win.undo_stack.isClean() is True
+        assert win.projectChanged is True
         event_operations.redo_event_operation(win)
         assert [r[0] for r in win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]] == [dec("1.000"), dec("2.000"), dec("3.000")]
     finally:
@@ -698,7 +703,8 @@ def test_r21_duplicate_only_paste_preserves_order_undo_and_clean_state(qapp):
             [dec("3.000"), "Alice", "Call", "", "orig0"],
             [dec("1.000"), "Alice", "Call", "", "orig1"],
         ]
-        assert win.projectChanged is False
+        assert win.undo_stack.isClean() is True
+        assert win.projectChanged is True
     finally:
         _teardown_window(qapp, win)
 

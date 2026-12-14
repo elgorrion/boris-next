@@ -5,16 +5,19 @@ from __future__ import annotations
 import contextlib
 import copy
 import csv
+import gc
 import inspect
 import json
 import os
 import shutil
+import sqlite3
 import stat
 import subprocess
 import threading
 import time
 from decimal import Decimal as dec
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import openpyxl
@@ -30,6 +33,7 @@ from boris import (
     export_observation,
     irr,
     observation,
+    observation_operations,
     plugins,
     select_observations,
     select_subj_behav,
@@ -256,6 +260,7 @@ class TestMediaProbeQueue:
 
     def test_cancel_stops_queue_cleanly_no_late_signals_or_zombies(self, qapp, synthetic_media_files):
         probed_after_cancel: list[str] = []
+        progress_after_cancel: list[tuple[int, int, str]] = []
         finished_called: list[dict] = []
         canceled_count = 0
         was_canceled = False
@@ -270,11 +275,16 @@ class TestMediaProbeQueue:
                 was_canceled = True
                 queue.cancel()
 
+        def _on_progress(done: int, total: int, path: str):
+            if was_canceled:
+                progress_after_cancel.append((done, total, path))
+
         def _on_canceled():
             nonlocal canceled_count
             canceled_count += 1
 
         queue.file_probed.connect(_on_probed)
+        queue.progress.connect(_on_progress)
         queue.finished.connect(lambda r: finished_called.append(r))
         queue.canceled.connect(_on_canceled)
 
@@ -293,6 +303,7 @@ class TestMediaProbeQueue:
         assert canceled_count == 1
         assert finished_called == []
         assert probed_after_cancel == []
+        assert progress_after_cancel == []
         assert queue.is_running is False
         assert queue._active == {}
 
@@ -703,3 +714,141 @@ class TestOffThreadParityAndThreadSafety:
             "Results_dialog_show": True,
         }
         assert "K = 0.988" in owner.results.text
+
+
+@pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg/ffprobe required for real folder scan test")
+def test_f4_folder_scan_canceled_across_close_and_open_project(qapp, synthetic_media_files, tmp_path):
+    media_dir = tmp_path / "scan_media"
+    media_dir.mkdir()
+    shutil.copy2(synthetic_media_files[0], media_dir / "clip_a.mp4")
+
+    proj_a = tmp_path / "proj_a.boris"
+    proj_b = tmp_path / "proj_b.boris"
+    pj_a = copy.deepcopy(cfg.EMPTY_PROJECT)
+    pj_b = copy.deepcopy(cfg.EMPTY_PROJECT)
+    proj_a.write_text(json.dumps(pj_a), encoding="utf-8")
+    proj_b.write_text(json.dumps(pj_b), encoding="utf-8")
+
+    win = core.MainWindow("", no_first_launch_dialog=True)
+    win.ffmpeg_bin = "ffmpeg"
+    try:
+        win.load_project(str(proj_a), False, copy.deepcopy(pj_a))
+
+        class FakeInputDialog:
+            def __init__(self, **_kwargs):
+                class _Flag:
+                    def isChecked(self):
+                        return False
+
+                class _Val:
+                    def value(self):
+                        return 0.0
+
+                self.elements = {
+                    "Use relative paths": _Flag(),
+                    "Recurse the subdirectories": _Flag(),
+                    "Visualize spectrogram": _Flag(),
+                    "Visualize waveform": _Flag(),
+                    "Media creation date as offset": _Flag(),
+                    "Close behaviors between videos": _Flag(),
+                    "Time offset (in seconds)": _Val(),
+                    "Media scan sampling duration (in seconds)": _Val(),
+                }
+
+            def exec_(self):
+                return 1
+
+        with (
+            patch.object(observation_operations.QFileDialog, "getExistingDirectory", return_value=str(media_dir)),
+            patch.object(observation_operations.dialog, "Input_dialog", FakeInputDialog),
+            patch.object(observation_operations.QMessageBox, "information"),
+        ):
+            observation_operations.create_observations(win)
+            assert len(win._active_probe_queues) == 1
+            win.close_project()
+            assert win._active_probe_queues == []
+            win.load_project(str(proj_b), False, copy.deepcopy(pj_b))
+
+            done = False
+
+            def _mark():
+                nonlocal done
+                done = True
+
+            QTimer.singleShot(200, _mark)
+            _run_loop_with_heartbeat(qapp, lambda: None, lambda: done)
+
+        assert win.pj[cfg.OBSERVATIONS] == {}
+        assert win.persistence.current_revision == 0
+        assert win.projectChanged is False
+    finally:
+        win.persistence.shutdown()
+        win.deleteLater()
+        qapp.processEvents()
+
+
+def test_f6_aggregated_csv_export_closes_all_worker_sqlite_connections_on_worker_thread(qapp, tmp_path, monkeypatch):
+    gui_tid = threading.get_ident()
+    orig_connect = sqlite3.connect
+    records: list[dict] = []
+    lock = threading.Lock()
+
+    class TracingConnection(sqlite3.Connection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._rec = {"open_tid": threading.get_ident(), "close_tid": None, "gc_tid": None}
+            with lock:
+                records.append(self._rec)
+
+        def close(self):
+            if self._rec["close_tid"] is None:
+                self._rec["close_tid"] = threading.get_ident()
+            return super().close()
+
+        def __del__(self):
+            if self._rec["close_tid"] is None:
+                self._rec["gc_tid"] = threading.get_ident()
+
+    def tracing_connect(*args, **kwargs):
+        kwargs.setdefault("factory", TracingConnection)
+        return orig_connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", tracing_connect)
+
+    pj = _build_synthetic_50k_project(20)
+    parameters = {
+        cfg.SELECTED_SUBJECTS: ["subjA", "subjB"],
+        cfg.SELECTED_BEHAVIORS: ["walk", "chirp"],
+        "time": cfg.TIME_FULL_OBS,
+        cfg.START_TIME: dec("0.000"),
+        cfg.END_TIME: dec("100.000"),
+    }
+    out_csv = tmp_path / "agg_sqlite_close.csv"
+    done_res: list = []
+    err_res: list = []
+
+    async_workers.run_in_thread_pool(
+        export_events._compute_and_write_aggregated_events,
+        async_workers.snapshot_project(pj, ["obs_50k"]),
+        ["obs_50k"],
+        copy.deepcopy(parameters),
+        True,
+        cfg.CSV_EXT,
+        str(out_csv),
+        str(tmp_path),
+        {},
+        on_finished=lambda r: done_res.append(r),
+        on_error=lambda e: err_res.append(e),
+    )
+    _run_loop_with_heartbeat(qapp, lambda: None, lambda: bool(done_res or err_res))
+    qapp.processEvents()
+    gc.collect()
+
+    assert err_res == []
+    assert done_res == [[]]
+    assert out_csv.is_file()
+    assert len(records) >= 4
+    for rec in records:
+        assert rec["open_tid"] != gui_tid
+        assert rec["close_tid"] == rec["open_tid"]
+        assert rec["gc_tid"] is None

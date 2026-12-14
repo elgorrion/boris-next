@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import gc
 import gzip
 import json
 import os
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from decimal import Decimal as dec
 from pathlib import Path
 from unittest.mock import patch
@@ -18,6 +20,7 @@ from unittest.mock import patch
 import pytest
 from PySide6.QtCore import QEventLoop, QSaveFile, QTimer
 from PySide6.QtGui import QCloseEvent
+from PySide6.QtWidgets import QLabel, QListWidget, QWidget
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -630,6 +633,390 @@ def test_audit_gap_fixes_integrity_overlay_bcm_and_fsync_latency(qapp, tmp_path:
             recovered2, _, _ = win._maybe_recover_project(str(proj_path), fresh_pj2)
         assert recovered2 is False
         assert not win.persistence.journal.journal_path().exists()
+    finally:
+        _teardown_window(qapp, win)
+
+
+def test_f1_journal_io_error_never_acknowledges_failed_writes(qapp, tmp_path: Path, monkeypatch):
+    proj_path = tmp_path / "f1_io_fail.boris"
+    _write_initial_project(proj_path, _make_project(2))
+    win = _open_window_with_project(proj_path)
+    try:
+        orig_fsync = os.fsync
+        calls = {"n": 0}
+
+        def fail_first_manifest_fsync(fd):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError("manifest fsync failed")
+            return orig_fsync(fd)
+
+        monkeypatch.setattr(os, "fsync", fail_first_manifest_fsync)
+        store = win.get_event_store(OBS_ID)
+        store.insert([dec("11.000"), "Alice", "Call", "", "e1"], keep_sorted=True)
+        assert win.persistence.journal.wait_acknowledged(1, timeout_s=5.0) is False
+        assert win.persistence.journal.acknowledged_revision == 0
+        assert not win.persistence.journal.journal_path().exists()
+        assert win.persistence.journal.last_io_error is not None
+        ok, err = win.persistence.flush_and_wait()
+        assert ok is False and "manifest fsync failed" in err
+
+        # Reset on clean project, allow rev 1 to succeed, fail rev 2 record fsync
+        monkeypatch.setattr(os, "fsync", orig_fsync)
+        proj_path2 = tmp_path / "f1_io_fail2.boris"
+        _write_initial_project(proj_path2, _make_project(2))
+        win.load_project(str(proj_path2), False, _make_project(2))
+        store2 = win.get_event_store(OBS_ID)
+        calls2 = {"n": 0}
+
+        def fail_second_record_fsync(fd):
+            calls2["n"] += 1
+            if calls2["n"] == 3:  # 1=meta, 2=rec1, 3=rec2
+                raise OSError("record2 fsync failed")
+            return orig_fsync(fd)
+
+        monkeypatch.setattr(os, "fsync", fail_second_record_fsync)
+        store2.insert([dec("12.000"), "Alice", "Call", "", "ok1"], keep_sorted=True)
+        assert win.persistence.journal.wait_acknowledged(1, timeout_s=5.0) is True
+        store2.insert([dec("13.000"), "Alice", "Call", "", "bad2"], keep_sorted=True)
+        assert win.persistence.journal.wait_acknowledged(2, timeout_s=5.0) is False
+        assert win.persistence.journal.acknowledged_revision == 1
+        assert win.persistence.journal.fsync_stats()["count"] == 1
+        ok2, err2 = win.persistence.flush_and_wait()
+        assert ok2 is False and "record2 fsync failed" in err2
+        monkeypatch.setattr(os, "fsync", orig_fsync)
+    finally:
+        _teardown_window(qapp, win)
+
+
+def test_f2_truncated_tail_does_not_swallow_next_acknowledged_edit(qapp, tmp_path: Path):
+    proj_path = tmp_path / "f2_trunc.boris"
+    _write_initial_project(proj_path, _make_project(2))
+    win = _open_window_with_project(proj_path)
+    try:
+        store = win.get_event_store(OBS_ID)
+        store.insert([dec("11.000"), "Alice", "Call", "", "rev1"], keep_sorted=True)
+        assert win.persistence.journal.wait_acknowledged(1, timeout_s=5.0) is True
+        jpath = win.persistence.journal.journal_path()
+        win.persistence.journal.close()
+
+        with open(jpath, "ab") as fh:
+            fh.write(b'{"project_id":"trunc","revision":999,"partial":')
+
+        _, _, recovered_pj, _ = project_functions.open_project_json(str(proj_path))
+        with patch.object(core.dialog, "MessageDialog", return_value="Recover"):
+            rec, rec_rev, loaded_rev = win._maybe_recover_project(str(proj_path), recovered_pj)
+        assert rec is True and rec_rev == 1 and loaded_rev == 0
+        win.load_project(str(proj_path), True, recovered_pj, recovered_revision=rec_rev, loaded_revision=loaded_rev)
+        store2 = win.get_event_store(OBS_ID)
+        store2.insert([dec("12.000"), "Bob", "Call", "", "rev2"], keep_sorted=True)
+        assert win.persistence.journal.wait_acknowledged(2, timeout_s=5.0) is True
+        win.persistence.journal.close()
+
+        _, _, fresh, _ = project_functions.open_project_json(str(proj_path))
+        plan = project_persistence.inspect_recovery(str(proj_path), fresh)
+        assert plan is not None and plan.has_pending
+        assert [r["revision"] for r in plan.records] == [1, 2]
+        assert plan.corrupted_tail_lines == 1
+        assert project_persistence.apply_recovery(fresh, plan) == 2
+        comments = [r[4] for r in fresh[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]]
+        assert "rev1" in comments and "rev2" in comments
+    finally:
+        _teardown_window(qapp, win)
+
+
+def test_f3_keep_journal_archives_and_rollback_hash_blocks_disjoint_replay(qapp, tmp_path: Path):
+    # (a) Keep journal archives old journal and starts clean revision history
+    proj_path = tmp_path / "f3_keep.boris"
+    _write_initial_project(proj_path, _make_project(2))
+    win = _open_window_with_project(proj_path)
+    try:
+        pid = win.persistence.project_id
+        store = win.get_event_store(OBS_ID)
+        store.insert([dec("11.000"), "Alice", "Call", "", "stale_row"], keep_sorted=True)
+        assert win.persistence.journal.wait_acknowledged(1, timeout_s=5.0) is True
+        win.persistence.journal.close()
+
+        # Externally modify file on disk
+        ext_pj = _make_project(2)
+        ext_pj[cfg.PROJECT_DESCRIPTION] = "external edit"
+        _write_initial_project(proj_path, ext_pj)
+
+        _, _, loaded, _ = project_functions.open_project_json(str(proj_path))
+        with patch.object(core.dialog, "MessageDialog", return_value="Keep journal"):
+            rec, _, _ = win._maybe_recover_project(str(proj_path), loaded)
+        assert rec is False
+        kept_files = list(project_persistence.journal_dir().glob(f"{pid}.kept-*.jsonl"))
+        assert len(kept_files) == 1
+        assert "stale_row" in kept_files[0].read_text(encoding="utf-8")
+        assert not win.persistence.journal.journal_path(pid).exists()
+
+        win.load_project(str(proj_path), False, loaded)
+        store2 = win.get_event_store(OBS_ID)
+        store2.insert([dec("12.000"), "Bob", "Call", "", "fresh_row"], keep_sorted=True)
+        assert win.persistence.journal.wait_acknowledged(1, timeout_s=5.0) is True
+        win.persistence.journal.close()
+
+        _, _, fresh, _ = project_functions.open_project_json(str(proj_path))
+        plan = project_persistence.inspect_recovery(str(proj_path), fresh)
+        assert plan is not None and plan.has_pending
+        project_persistence.apply_recovery(fresh, plan)
+        comments = [r[4] for r in fresh[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]]
+        assert "fresh_row" in comments and "stale_row" not in comments
+
+        # (b) Rolling back to an earlier known hash after rev 1 retirement must flag external_modification
+        proj_rb = tmp_path / "f3_rollback.boris"
+        _write_initial_project(proj_rb, _make_project(2))
+        orig_bytes = proj_rb.read_bytes()
+        win.load_project(str(proj_rb), False, _make_project(2))
+        st_rb = win.get_event_store(OBS_ID)
+        st_rb.insert([dec("15.000"), "Alice", "Call", "", "committed_r1"], keep_sorted=True)
+        assert win.save_project_json(str(proj_rb), wait=True) == 0
+        st_rb.insert([dec("16.000"), "Bob", "Call", "", "pending_r2"], keep_sorted=True)
+        assert win.persistence.journal.wait_acknowledged(2, timeout_s=5.0) is True
+        win.persistence.journal.close()
+
+        proj_rb.write_bytes(orig_bytes)
+        plan_rb = project_persistence.inspect_recovery(str(proj_rb))
+        assert plan_rb is not None
+        assert plan_rb.external_modification is True
+        assert plan_rb.has_pending is False
+    finally:
+        _teardown_window(qapp, win)
+
+
+def test_f7_behavior_filter_metadata_recorded_and_replayed(qapp, tmp_path: Path):
+    proj_path = tmp_path / "f7_filter.boris"
+    _write_initial_project(proj_path, _make_project(2))
+    win = _open_window_with_project(proj_path)
+    try:
+        win.observationId = OBS_ID
+
+        class FakeParamPanel:
+            def __init__(self):
+                self.selectedBehaviors = ["Call"]
+                for name in ("lwSubjects", "pbSelectAllSubjects", "pbUnselectAllSubjects", "pbReverseSubjectsSelection",
+                             "lbSubjects", "cbIncludeModifiers", "cbExcludeBehaviors", "frm_time", "frm_time_bin_size"):
+                    setattr(self, name, QWidget())
+                self.lwBehaviors = QListWidget()
+                self.lbBehaviors = QLabel()
+
+            def setWindowTitle(self, _t):
+                pass
+
+            def resize(self, *_a):
+                pass
+
+            def move(self, *_a):
+                pass
+
+            def geometry(self):
+                return QWidget().geometry()
+
+            def exec_(self):
+                return 1
+
+        with (
+            patch.object(core.param_panel, "Param_panel", FakeParamPanel),
+            patch.object(core.gui_utilities, "restore_geometry"),
+            patch.object(core.gui_utilities, "save_geometry"),
+        ):
+            win.filter_behaviors(table=cfg.ETHOGRAM, behavior_type=cfg.STATE_EVENT_TYPES + cfg.POINT_EVENT_TYPES)
+
+        assert win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.FILTERED_BEHAVIORS] == ["Call"]
+        assert win.persistence.journal.wait_acknowledged(win.persistence.current_revision, timeout_s=5.0) is True
+        win.persistence.journal.close()
+
+        _, _, fresh, _ = project_functions.open_project_json(str(proj_path))
+        plan = project_persistence.inspect_recovery(str(proj_path), fresh)
+        assert plan is not None and plan.has_pending
+        project_persistence.apply_recovery(fresh, plan)
+        assert fresh[cfg.OBSERVATIONS][OBS_ID][cfg.FILTERED_BEHAVIORS] == ["Call"]
+    finally:
+        _teardown_window(qapp, win)
+
+
+def test_f8_inactive_store_detached_on_rebind_and_garbage_collected(qapp, tmp_path: Path):
+    proj_a = tmp_path / "f8_a.boris"
+    proj_b = tmp_path / "f8_b.boris"
+    pj_a = _make_project(2)
+    pj_a[cfg.OBSERVATIONS]["obs_2"] = copy.deepcopy(pj_a[cfg.OBSERVATIONS][OBS_ID])
+    _write_initial_project(proj_a, pj_a)
+    _write_initial_project(proj_b, _make_project(1))
+    win = _open_window_with_project(proj_a)
+    try:
+        # Inactive store must be garbage-collected when local ref is dropped
+        inactive = win.get_event_store("obs_2")
+        ref = weakref.ref(inactive)
+        del inactive
+        gc.collect()
+        assert ref() is None
+
+        # Held inactive store must NOT dirty a rebound project
+        held = win.get_event_store("obs_2")
+        win.load_project(str(proj_b), False, _make_project(1))
+        assert win.persistence.current_revision == 0
+        held.insert([dec("99.000"), "Alice", "Call", "", "ghost"], keep_sorted=True)
+        assert win.persistence.current_revision == 0
+        assert win.projectChanged is False
+    finally:
+        _teardown_window(qapp, win)
+
+
+def test_f9_f10_undo_dirty_revision_rule_and_close_cancel_and_discard(qapp, tmp_path: Path):
+    proj_path = tmp_path / "f9_f10.boris"
+    _write_initial_project(proj_path, _make_project(2))
+    win = _open_window_with_project(proj_path)
+    try:
+        win.observationId = OBS_ID
+        win.playerType = cfg.LIVE
+        store = win.get_event_store(OBS_ID)
+        with event_undo.capture_deltas(win, store, "ins"):
+            store.insert([dec("11.000"), "Alice", "Call", "", "u1"], keep_sorted=True)
+        assert win.persistence.current_revision == 1
+        assert win.projectChanged is True
+
+        # F9: Undo back to clean stack still keeps projectChanged=True because saved_revision(0) != current_revision(2)
+        win.undo_stack.undo()
+        assert win.undo_stack.isClean() is True
+        assert win.persistence.saved_revision == 0 and win.persistence.current_revision == 2
+        assert win.projectChanged is True
+
+        # F10: closeEvent Cancel preserves active observation, EventStore, and undo stack
+        win.undo_stack.redo()
+        assert win.undo_stack.count() == 1
+        ev_cancel = QCloseEvent()
+        with patch.object(core.dialog, "MessageDialog", return_value=cfg.CANCEL):
+            win.closeEvent(ev_cancel)
+        assert not ev_cancel.isAccepted()
+        assert win.observationId == OBS_ID
+        assert win.event_store is store
+        assert win.undo_stack.count() == 1
+
+        # Discard on closeEvent removes unmerged journal so reopen does not re-offer discarded edits
+        assert win.persistence.journal.wait_acknowledged(win.persistence.current_revision, timeout_s=5.0) is True
+        ev_discard = QCloseEvent()
+        with (
+            patch.object(core.dialog, "MessageDialog", return_value=cfg.DISCARD),
+            patch.object(core.config_file, "save"),
+        ):
+            win.closeEvent(ev_discard)
+        assert ev_discard.isAccepted()
+        assert project_persistence.inspect_recovery(str(proj_path)) is None
+    finally:
+        _teardown_window(qapp, win)
+
+
+def test_f11_failed_barrier_blocks_switch_and_stale_completion_ignored(qapp, tmp_path: Path, monkeypatch):
+    proj_a = tmp_path / "f11_a.boris"
+    _write_initial_project(proj_a, _make_project(2))
+    win = _open_window_with_project(proj_a)
+    try:
+        entered = threading.Event()
+        release = threading.Event()
+
+        class BlockedQSaveFile(QSaveFile):
+            def write(self, data):
+                entered.set()
+                release.wait(timeout=5.0)
+                return super().write(data)
+
+        store = win.get_event_store(OBS_ID)
+        store.insert([dec("11.000"), "Alice", "Call", "", "slow_save"], keep_sorted=True)
+        win.persistence.save_file_cls = BlockedQSaveFile
+        assert win.save_project_json(str(proj_a)) == 0
+        assert entered.wait(timeout=5.0)
+
+        # Shorten barrier timeout so flush_and_wait fails -> close_project must abort without unbinding
+        orig_flush = win.persistence.flush_and_wait
+        monkeypatch.setattr(win.persistence, "flush_and_wait", lambda timeout_s=0.01: orig_flush(timeout_s=0.01))
+        win.observationId = ""
+        win.projectChanged = False
+        win.close_project()
+        assert win.project is True
+        assert win.projectFileName == str(proj_a)
+
+        # Even if rebind happens forcefully, stale completion from gen 1 must not mutate gen 2
+        win.persistence.bind_project("", copy.deepcopy(cfg.EMPTY_PROJECT))
+        assert win.persistence.base_file_sha256 is None
+        assert win.persistence.saved_revision == 0
+        release.set()
+        monkeypatch.setattr(win.persistence, "flush_and_wait", orig_flush)
+        assert win.persistence.flush_and_wait() == (True, "")
+        qapp.processEvents()
+        assert win.persistence.base_file_sha256 is None
+        assert win.persistence.saved_revision == 0
+    finally:
+        release.set()
+        _teardown_window(qapp, win)
+
+
+def test_f12_save_as_preserves_destination_unmerged_journal(qapp, tmp_path: Path):
+    proj_a = tmp_path / "f12_src.boris"
+    proj_b = tmp_path / "f12_dst.boris"
+    _write_initial_project(proj_a, _make_project(2))
+    _write_initial_project(proj_b, _make_project(2))
+    win = _open_window_with_project(proj_b)
+    try:
+        pid_b = win.persistence.project_id
+        st_b = win.get_event_store(OBS_ID)
+        for i in range(3):
+            st_b.insert([dec(f"{20 + i}.000"), "Bob", "Call", "", f"dst_unmerged_{i}"], keep_sorted=True)
+        assert win.persistence.journal.wait_acknowledged(3, timeout_s=5.0) is True
+        win.persistence.journal.close()
+
+        # Switch to proj_a, make 1 edit, and Save As over proj_b
+        win.load_project(str(proj_a), False, _make_project(2))
+        st_a = win.get_event_store(OBS_ID)
+        st_a.insert([dec("15.000"), "Alice", "Call", "", "src_edit"], keep_sorted=True)
+        assert win.persistence.journal.wait_acknowledged(1, timeout_s=5.0) is True
+
+        with (
+            patch.object(win, "_resolve_save_path", return_value=str(proj_b)),
+            patch.object(win, "check_project_integrity_open_save"),
+        ):
+            assert win.save_project_as_activated() is None
+
+        replaced = list(project_persistence.journal_dir().glob(f"{pid_b}.replaced-*.jsonl"))
+        assert len(replaced) == 1
+        preserved_text = replaced[0].read_text(encoding="utf-8")
+        for i in range(3):
+            assert f"dst_unmerged_{i}" in preserved_text
+    finally:
+        _teardown_window(qapp, win)
+
+
+def test_f13_opaque_dec_tag_metadata_and_sync_mode_bypass(qapp, tmp_path: Path, monkeypatch):
+    proj_path = tmp_path / "f13_opaque.boris"
+    _write_initial_project(proj_path, _make_project(2))
+    win = _open_window_with_project(proj_path)
+    try:
+        opaque = {
+            "raw_dec_tag": {"__dec__": "raw"},
+            "num_dec_tag": {"__dec__": "1.5"},
+            "boris_raw": {"__boris_dec__": "raw"},
+            "boris_num": {"__boris_dec__": "1.5"},
+            "esc_collision": {"__dec_esc__": ["__dec__", "x"]},
+            "nested_real_dec": {"__dec__": dec("2.250")},
+        }
+        win.pj["custom_opaque_meta"] = copy.deepcopy(opaque)
+        win.project_changed()
+        assert win.persistence.journal.wait_acknowledged(1, timeout_s=5.0) is True
+        win.persistence.journal.close()
+
+        _, _, fresh, _ = project_functions.open_project_json(str(proj_path))
+        plan = project_persistence.inspect_recovery(str(proj_path), fresh)
+        assert plan is not None and plan.has_pending
+        project_persistence.apply_recovery(fresh, plan)
+        assert fresh["custom_opaque_meta"] == opaque
+        assert isinstance(fresh["custom_opaque_meta"]["nested_real_dec"]["__dec__"], dec)
+        assert isinstance(fresh["custom_opaque_meta"]["num_dec_tag"], dict)
+
+        # BORIS_SYNC_SAVE=1 bypasses startup recovery prompt even when a journal exists
+        monkeypatch.setenv("BORIS_SYNC_SAVE", "1")
+        with patch.object(core.dialog, "MessageDialog") as dlg:
+            assert win._maybe_recover_project(str(proj_path), fresh) == (False, None, None)
+            dlg.assert_not_called()
     finally:
         _teardown_window(qapp, win)
 

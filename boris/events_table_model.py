@@ -15,6 +15,8 @@ from . import utilities as util
 
 _DISPLAY_ROLE = Qt.ItemDataRole.DisplayRole
 _DISPLAY_ROLES = [_DISPLAY_ROLE]
+_HORIZONTAL = Qt.Orientation.Horizontal
+_VERTICAL = Qt.Orientation.Vertical
 _INVALID_INDEX = QModelIndex()
 _ROW_FILTER_DIRECTION = QSortFilterProxyModel.Direction.Rows
 _TIME_IDX = cfg.EVENT_TIME_FIELD_IDX
@@ -30,10 +32,12 @@ class EventsTableModel(QAbstractTableModel):
     def __init__(self, parent: Any = None) -> None:
         super().__init__(parent)
         self._store: event_store_mod.EventStore | None = None
+        self._events: list[list[Any]] = []
         self._before_listener: Callable[[str, tuple[int, ...]], None] | None = None
         self._after_listener: event_store_mod.EventListener | None = None
         self._proxy_ref: weakref.ReferenceType[EventsFilterProxyModel] | None = None
         self._header: list[str] = []
+        self._col_count: int = 0
         self._time_format: str = cfg.HHMMSS
         self._observation_type: str = cfg.LIVE
         self._state_codes: frozenset[str] = frozenset()
@@ -48,6 +52,7 @@ class EventsTableModel(QAbstractTableModel):
 
     def _configure_schema(self, header: Sequence[str], observation_type: str) -> None:
         self._header = list(header)
+        self._col_count = len(self._header)
         self._observation_type = observation_type
         fields = cfg.TW_EVENTS_FIELDS[observation_type]
         pj_fields = cfg.PJ_OBS_FIELDS[observation_type]
@@ -127,6 +132,7 @@ class EventsTableModel(QAbstractTableModel):
         if not same_store:
             self._unsubscribe()
             self._store = store
+            self._events = [] if store is None else store.events
         self._configure_schema(header_list, observation_type)
         self._time_format = time_format
         self._state_codes = new_state_codes
@@ -150,6 +156,7 @@ class EventsTableModel(QAbstractTableModel):
         self.beginResetModel()
         self._unsubscribe()
         self._store = None
+        self._events = []
         self._synced_revision = -1
         self._pending_op = ""
         self._fallback_rev = -1
@@ -161,18 +168,16 @@ class EventsTableModel(QAbstractTableModel):
         return self._store
 
     def rowCount(self, parent: QModelIndex = _INVALID_INDEX) -> int:
-        if parent.isValid() or self._store is None:
-            return 0
-        return len(self._store.events)
+        return 0 if parent.isValid() else len(self._events)
 
     def columnCount(self, parent: QModelIndex = _INVALID_INDEX) -> int:
-        return 0 if parent.isValid() else len(self._header)
+        return 0 if parent.isValid() else self._col_count
 
     def headerData(self, section: int, orientation: Qt.Orientation, role: int = _DISPLAY_ROLE) -> Any:
         if role != _DISPLAY_ROLE:
             return None
-        if orientation == Qt.Orientation.Horizontal:
-            return self._header[section] if 0 <= section < len(self._header) else None
+        if orientation == _HORIZONTAL:
+            return self._header[section] if 0 <= section < self._col_count else None
         return str(section + 1)
 
     def _compute_fallback_states(self) -> list[str]:
@@ -411,6 +416,13 @@ class EventsFilterProxyModel(QSortFilterProxyModel):
 
     def clear_filters(self) -> bool:
         return self.set_filters()
+
+    def headerData(self, section: int, orientation: Qt.Orientation, role: int = _DISPLAY_ROLE) -> Any:
+        if role != _DISPLAY_ROLE:
+            return None
+        if orientation == _VERTICAL:
+            return str(section + 1)
+        return super().headerData(section, orientation, role)
 
     def on_source_row_replaced(self, source_row: int, *, state_changed: bool) -> None:
         if not self._active:

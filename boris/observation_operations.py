@@ -149,12 +149,19 @@ def _create_and_register_player(self, player_idx: int):
             def _eof_reached(_name, value):
                 if value is not None:
                     self.mpv_eof_reached_signal.emit(value)
+
+            @dw.player.property_observer("core-idle")
+            def _core_idle(_name, value):
+                if value and getattr(dw.player, "eof_reached", False):
+                    self.mpv_eof_reached_signal.emit(True)
         else:
             for prop_name in ("playlist-pos", "time-pos"):
 
                 @dw.player.property_observer(prop_name)
                 def _secondary_seek_ready(_name, value, idx=player_idx):
-                    if value is not None and idx in getattr(self, "_pending_playlist_seek", ()):
+                    if value is not None and (
+                        idx in getattr(self, "_pending_playlist_seek", ()) or getattr(self, "geometric_measurements_mode", False)
+                    ):
                         sig = getattr(self, "secondary_playlist_seek_signal", None)
                         if sig is not None:
                             sig.emit(idx)
@@ -1768,7 +1775,7 @@ def initialize_new_media_observation(self) -> bool:
 
         # position media
         self.seek_mediaplayer(
-            int(self.pj[cfg.OBSERVATIONS][self.observationId].get(cfg.OBSERVATION_TIME_INTERVAL, [0, 0])[0]),
+            self.pj[cfg.OBSERVATIONS][self.observationId].get(cfg.OBSERVATION_TIME_INTERVAL, [0, 0])[0],
             player=i,
         )
 

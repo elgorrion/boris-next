@@ -1006,3 +1006,147 @@ def test_eof_not_consumed_before_core_idle_qualifies(qapp):
         _teardown_window(win)
 
 
+def test_r2_1_queued_stale_master_observer_after_retry_preserves_secondary(qapp):
+    """R2-1: A queued stale value=0.0 arriving after retry flushes master seek must not move secondary."""
+    from PySide6.QtCore import QTimer
+
+    mp0 = FakeMpvPlayer([10.0, 15.0, 20.0], async_playlist_switch=True)
+    mp1 = FakeMpvPlayer([10.0, 15.0, 20.0])
+    win = _build_media_window(qapp, [FakeDock(mp0), FakeDock(mp1)], offsets={"2": -2.0})
+    try:
+        win.time_observer_signal.connect(win.mpv_timer_out)
+        assert win.seek_mediaplayer(dec("27.5"), player=0) == 0
+        mp0.finish_async_playlist_switch()
+        QTimer.singleShot(0, lambda: win.time_observer_signal.emit(0.0))
+        deadline = time.monotonic() + 0.5
+        while (0 in win._pending_playlist_seek) and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.005)
+        for _ in range(5):
+            qapp.processEvents()
+            time.sleep(0.005)
+        assert mp0.playlist_pos == 2 and mp0.time_pos == pytest.approx(2.5)
+        assert mp1.playlist_pos == 2 and mp1.time_pos == pytest.approx(4.5)
+    finally:
+        _teardown_window(win)
+
+
+def test_r2_2_early_clip_index_and_transient_error_preserve_pending_secondary_seek(qapp):
+    """R2-2: Pause with early playlist_pos (time_pos=None) and transient RuntimeError keep pending seek."""
+    mp0 = FakeMpvPlayer([10.0, 15.0, 20.0])
+    mp1 = FakeMpvPlayer([10.0, 15.0, 20.0], async_playlist_switch=True)
+    win = _build_media_window(qapp, [FakeDock(mp0), FakeDock(mp1)], offsets={"2": 1.5})
+    try:
+        assert win.seek_mediaplayer(dec("27.5"), player=0) == 0
+        # Expose target index 2 while time_pos is still None, then pause (forced sync)
+        mp1._playlist_pos = 2
+        assert mp1.time_pos is None
+        win.pause_video()
+        assert 1 in win._pending_playlist_seek
+
+        # Make the first deferred seek fail transiently with RuntimeError("busy")
+        orig_seek = mp1.seek
+        attempts = {"n": 0}
+
+        def _flaky_seek(val, *args, **kwargs):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise RuntimeError("busy")
+            return orig_seek(val, *args, **kwargs)
+
+        mp1.seek = _flaky_seek
+        mp1.finish_async_playlist_switch()
+        deadline = time.monotonic() + 0.5
+        while (1 in win._pending_playlist_seek) and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.005)
+        assert 1 not in win._pending_playlist_seek
+        assert attempts["n"] >= 2
+        assert mp1.playlist_pos == 2 and mp1.time_pos == pytest.approx(1.0)
+    finally:
+        _teardown_window(win)
+
+
+def test_r2_3_secondary_completion_refreshes_gl_overlay(qapp):
+    """R2-3: Secondary delayed seek and playlist switch refresh OpenGL overlay without master refresh."""
+    from unittest.mock import Mock
+
+    from boris import geometric_measurement
+
+    p0 = FakeMpvPlayer([30.0], fps=30.0)
+    p1 = FakeMpvPlayer([10.0, 20.0], fps=30.0)
+    d0, d1 = FakeDock(p0), FakeDock(p1)
+    for d in (d0, d1):
+        d.videoframe = type("VF", (), {"set_geometric_overlay": Mock()})()
+        d.stack.currentIndex = lambda dock=d: dock.stack.current_index
+    win = _build_media_window(qapp, [d0, d1], offsets={"2": 1.5})
+    try:
+        win.secondary_playlist_seek_signal.connect(win._apply_pending_playlist_seek)
+        win.seek_mediaplayer(dec("3.0"), player=0)
+        win.geometric_measurements_mode = True
+        win._last_geom_frame = geometric_measurement._geom_frame_state(win)
+
+        seen_frames = []
+        orig_redraw = geometric_measurement.redraw_measurements
+        geometric_measurement.redraw_measurements = lambda _s: seen_frames.append(p1.estimated_frame_number)
+        try:
+            # Delayed secondary seek completion while master stays paused at 5.0 s
+            p0.time_pos = 5.0
+            p1.time_pos = 3.5  # frame 105
+            win.secondary_playlist_seek_signal.emit(1)
+            qapp.processEvents()
+            assert seen_frames[-1] == 105
+
+            # Pending playlist switch completion through secondary_playlist_seek_signal
+            p1._playlist_pos = 1
+            p1.time_pos = 0.0
+            win._pending_playlist_seek[1] = (1, 1.0)  # frame 30
+            win.secondary_playlist_seek_signal.emit(1)
+            qapp.processEvents()
+            assert p1.estimated_frame_number == 30
+            assert seen_frames[-1] == 30
+        finally:
+            geometric_measurement.redraw_measurements = orig_redraw
+            win.geometric_measurements_mode = False
+    finally:
+        _teardown_window(win)
+
+
+def test_r2_5_late_audio_video_metadata_reconciles_mute_and_stack(qapp):
+    """R2-5: Late audio_bitrate/video_format restores unmuted state and stack on re-entry and disable."""
+    p0, p1 = FakeMpvPlayer([30.0]), FakeMpvPlayer([30.0])
+    d0, d1 = FakeDock(p0), FakeDock(p1)
+    win = _build_media_window(qapp, [d0, d1], offsets={"2": 2.0})
+    try:
+        win.seek_mediaplayer(dec("5.0"), player=0)
+        assert p1.mute is False and d1.stack.current_index == cfg.VIDEO_VIEWER
+
+        # Seek out of range -> disabled (muted, PICTURE_VIEWER)
+        win.seek_mediaplayer(dec("1.0"), player=0)
+        assert p1.mute is True and d1.stack.current_index == cfg.PICTURE_VIEWER
+
+        # Re-enter with audio/video metadata temporarily unavailable
+        p1.audio_bitrate = None
+        p1.video_format = None
+        win.seek_mediaplayer(dec("5.0"), player=0)
+        assert d1._media_enabled is True
+        # Restore metadata and force refresh -> must reconcile mute=False and VIDEO_VIEWER
+        p1.audio_bitrate = 128000
+        p1.video_format = "h264"
+        win.mpv_timer_out(force=True)
+        assert p1.mute is False and d1.stack.current_index == cfg.VIDEO_VIEWER
+
+        # Reverse: disable with metadata missing, then restore metadata and refresh
+        p1.audio_bitrate = None
+        p1.video_format = None
+        win.seek_mediaplayer(dec("1.0"), player=0)
+        assert d1._media_enabled is False
+        p1.audio_bitrate = 128000
+        p1.video_format = "h264"
+        win.mpv_timer_out(force=True)
+        assert p1.mute is True and d1.stack.current_index == cfg.PICTURE_VIEWER
+    finally:
+        _teardown_window(win)
+
+
+

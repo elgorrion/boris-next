@@ -111,6 +111,7 @@ class DW_player(QDockWidget):
         self.id_ = id_
         self._media_enabled: bool = True
         self._user_muted: bool = False
+        self._mute_forced_by_disable: bool = False
         self.setWindowTitle(f"Player #{id_ + 1}")
         self.setObjectName(f"player{id_ + 1}")
 

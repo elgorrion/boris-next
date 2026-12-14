@@ -170,7 +170,7 @@ class wgMeasurement(QDialog):
         if not self.pte.selectedItems():
             return
         rows_to_delete = sorted({item.row() for item in self.pte.selectedItems()}, reverse=True)
-        elements_to_delete = []
+        matched: set[tuple] = set()
         for row in rows_to_delete:
             player = int(self.pte.item(row, 0).text())
             frame_txt = self.pte.item(row, 3).text()
@@ -179,11 +179,17 @@ class wgMeasurement(QDialog):
             coord = ast.literal_eval(self.pte.item(row, 10).text())
             if frame_idx in self.draw_mem:
                 for idx, element in enumerate(self.draw_mem[frame_idx]):
-                    if (element["player"] == player - 1) and (element["object_type"] == obj_type) and (element["coordinates"] == coord):
-                        elements_to_delete.append((frame_idx, idx))
+                    if (
+                        (frame_idx, idx) not in matched
+                        and element["player"] == player - 1
+                        and element["object_type"] == obj_type
+                        and element["coordinates"] == coord
+                    ):
+                        matched.add((frame_idx, idx))
+                        break
             self.pte.removeRow(row)
             self.pte.flag_saved = False
-        for frame_idx, idx in sorted(elements_to_delete, reverse=True):
+        for frame_idx, idx in sorted(matched, key=lambda item: item[1], reverse=True):
             self.draw_mem[frame_idx].pop(idx)
         self.reload_image_signal.emit()
 
@@ -298,6 +304,32 @@ def _is_dock_enabled(self, idx: int, dw) -> bool:
     if hasattr(dw, "_media_enabled"):
         return bool(dw._media_enabled)
     return dw.stack.currentIndex() == cfg.VIDEO_VIEWER if _is_opengl_video_dock(self, dw) else True
+
+
+def _geom_frame_state(self) -> tuple:
+    return tuple(
+        (_is_dock_enabled(self, idx, dw), getattr(dw.player, "estimated_frame_number", None))
+        for idx, dw in enumerate(self.dw_player)
+    )
+
+
+def refresh_overlays_if_changed(self, *, force: bool = False) -> bool:
+    """Refresh OpenGL vector overlays and changed enabled legacy wid frames; return True if refreshed."""
+    if not getattr(self, "geometric_measurements_mode", False) or not getattr(self, "dw_player", None):
+        return False
+    geom_frames = _geom_frame_state(self)
+    prev_frames = getattr(self, "_last_geom_frame", None)
+    if not force and geom_frames == prev_frames:
+        return False
+    self._last_geom_frame = geom_frames
+    if getattr(self, "measurement_w", None) is not None:
+        for idx, dw in enumerate(self.dw_player):
+            enabled, frame_no = geom_frames[idx]
+            prev_entry = prev_frames[idx] if isinstance(prev_frames, tuple) and idx < len(prev_frames) else None
+            if enabled and hasattr(dw, "frame_viewer") and not _is_opengl_video_dock(self, dw) and (force or prev_entry != (enabled, frame_no)):
+                self.extract_frame(dw)
+    redraw_measurements(self)
+    return True
 
 
 def _uses_opengl_overlay(self, dw) -> bool:
@@ -423,9 +455,9 @@ def show_widget(self) -> None:
         self.measurement_w.close()
         menu_options.update_menu(self)
 
+    self.pause_video()
     self.geometric_measurements_mode = True
     self._last_geom_frame = None
-    self.pause_video()
     menu_options.update_menu(self)
     self.actionPlay.setEnabled(False)
 
@@ -450,6 +482,8 @@ def show_widget(self) -> None:
             dw.setWindowTitle("Geometric measurements")
             dw.stack.setCurrentIndex(cfg.PICTURE_VIEWER)
             self.extract_frame(dw)
+
+    self._last_geom_frame = _geom_frame_state(self)
 
 
 def _paint_on_pixmap(self, n_player: int, paint_fn) -> None:

@@ -688,3 +688,117 @@ def test_delete_measurement_uses_correct_table_columns(qapp, monkeypatch):
         harness.measurement_w.flag_saved = True
         harness.measurement_w.close()
         qapp.processEvents()
+
+
+def test_r2_7_delete_duplicate_measurements_removes_exact_selected_count(qapp, monkeypatch):
+    """R2-7: Deleting one duplicate removes one overlay; deleting both removes both without IndexError."""
+    d0 = _make_gl_dock(qapp, 0, filename="cam0.mp4")
+    harness = _make_harness(monkeypatch, obs_type=cfg.MEDIA, docks=[d0], files_map={"1": ["cam0.mp4"]})
+    harness.getLaps = lambda: dec("3.000")
+
+    geometric_measurement.show_widget(harness)
+    try:
+        mw = harness.measurement_w
+        mw.rb_point.setChecked(True)
+        vp0, vw0, vh0 = d0.videoframe.video_viewport()
+        pt = video_to_widget_px(100, 100, vp0, vw0, vh0)
+        d0.videoframe.mousePressEvent(_make_mouse_event(pt))
+        d0.videoframe.mousePressEvent(_make_mouse_event(pt))
+        assert mw.pte.rowCount() == 2
+        assert len(mw.draw_mem[10]) == 2
+
+        # Delete 1 of 2 identical points -> 1 row and 1 overlay remain
+        mw.pte.selectRow(0)
+        mw.delete_measurement()
+        assert mw.pte.rowCount() == 1
+        assert len(mw.draw_mem[10]) == 1
+
+        # Add a second duplicate again and select BOTH rows -> deletes both without IndexError
+        d0.videoframe.mousePressEvent(_make_mouse_event(pt))
+        assert mw.pte.rowCount() == 2 and len(mw.draw_mem[10]) == 2
+        mw.pte.selectAll()
+        mw.delete_measurement()
+        assert mw.pte.rowCount() == 0
+        assert mw.draw_mem[10] == []
+    finally:
+        harness.measurement_w.flag_saved = True
+        harness.measurement_w.close()
+        qapp.processEvents()
+
+
+def test_r2_6_legacy_wid_reentry_extracts_after_seek_and_skips_disabled_step(qapp, monkeypatch):
+    """R2-6: Legacy wid extracts after secondary seek on re-entry, skips disabled frame_step, and captures delayed steps."""
+    from tests.test_playback_sync import FakeMpvPlayer, _build_media_window, _teardown_window
+
+    p0 = FakeMpvPlayer([30.0], fps=30.0)
+    p1 = FakeMpvPlayer([30.0], fps=30.0)
+    p0.step_calls = 0
+    p1.step_calls = 0
+
+    def _make_wid_dock(idx, player):
+        container = QWidget()
+        stack = QStackedWidget(container)
+        vf = Clickable_video_frame(idx, container)
+        fv = Clickable_label(idx, container)
+        fv.resize(320, 180)
+        stack.addWidget(vf)
+        stack.addWidget(fv)
+        stack.setCurrentIndex(cfg.VIDEO_VIEWER)
+        player.frame_step = lambda pl=player: setattr(pl, "step_calls", pl.step_calls + 1)
+        player.frame_back_step = lambda pl=player: setattr(pl, "step_calls", pl.step_calls + 1)
+        return SimpleNamespace(
+            id_=idx,
+            videoframe=vf,
+            frame_viewer=fv,
+            stack=stack,
+            player=player,
+            media_durations=[30000],
+            cumul_media_durations=[0, 30000],
+            cumul_media_durations_sec=[dec(0), dec(30)],
+            _media_enabled=True,
+            _user_muted=False,
+            _mute_forced_by_disable=False,
+            setWindowTitle=Mock(),
+            _container=container,
+        )
+
+    d0, d1 = _make_wid_dock(0, p0), _make_wid_dock(1, p1)
+    win = _build_media_window(qapp, [d0, d1], offsets={"2": 1.5})
+    extracted: list[tuple[int, int]] = []
+    win.extract_frame = lambda dw: extracted.append((dw.id_, dw.player.estimated_frame_number))
+    try:
+        win.seek_mediaplayer(dec("3.0"), player=0)
+        geometric_measurement.show_widget(win)
+        try:
+            assert extracted == [(0, 90), (1, 45)]
+            extracted.clear()
+
+            # Seek outside offset (1.0 s) then re-enter (5.0 s) -> secondary extracted AFTER seek at frame 105
+            win.seek_mediaplayer(dec("1.0"), player=0)
+            assert d1._media_enabled is False
+            extracted.clear()
+            win.seek_mediaplayer(dec("5.0"), player=0)
+            assert (1, 105) in extracted
+            assert all(frame == 105 for pid, frame in extracted if pid == 1)
+
+            # While disabled at 1.0 s, _step_frame must NOT send frame_step to disabled secondary
+            win.seek_mediaplayer(dec("1.0"), player=0)
+            p0.step_calls = p1.step_calls = 0
+            extracted.clear()
+            win._step_frame(1)
+            qapp.processEvents()
+            assert p0.step_calls == 1 and p1.step_calls == 0
+
+            # Delayed frame step advancing 90 -> 91 and 45 -> 46 refreshes both legacy docks
+            win.seek_mediaplayer(dec("3.0"), player=0)
+            extracted.clear()
+            p0.time_pos = 91.0 / 30.0
+            win.mpv_timer_out(value=p0.time_pos)
+            assert (0, 91) in extracted and (1, 46) in extracted
+        finally:
+            win.measurement_w.flag_saved = True
+            win.measurement_w.close()
+            qapp.processEvents()
+    finally:
+        _teardown_window(win)
+

@@ -332,7 +332,7 @@ def test_create_and_register_player_binds_all_8_players_without_closure_aliasing
     docks = [observation_operations._create_and_register_player(window, idx) for idx in range(cfg.N_PLAYER)]
 
     assert len(docks) == cfg.N_PLAYER == 8
-    assert set(docks[0].player.observers.keys()) == {"time-pos", "eof-reached"}
+    assert set(docks[0].player.observers.keys()) == {"time-pos", "eof-reached", "core-idle"}
     for idx in range(1, cfg.N_PLAYER):
         assert set(docks[idx].player.observers.keys()) == {"playlist-pos", "time-pos"}
         # Idle secondary observers emit nothing when no seek is pending
@@ -891,3 +891,194 @@ def test_initialize_new_media_observation_preserves_interval_start(monkeypatch, 
     assert win.dw_player[1]._media_enabled is True
     assert sync_calls[-1] == (1, 6)
     assert timer_calls[-1] == (None, {"force": True})
+
+
+def test_r2_4_fractional_interval_start_is_not_truncated(tmp_path, monkeypatch):
+    """R2-4: Fractional OBSERVATION_TIME_INTERVAL [6.750, 9] seeks master to 6.750 and secondary to 5.250."""
+    from decimal import Decimal as dec
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from boris import core, playback_sync
+
+    media1, media2 = tmp_path / "a.mp4", tmp_path / "b.mp4"
+    media1.write_bytes(b"0")
+    media2.write_bytes(b"0")
+
+    class _Stack:
+        def __init__(self):
+            self.current_index = cfg.VIDEO_VIEWER
+
+        def setCurrentIndex(self, idx):
+            self.current_index = idx
+
+        def currentIndex(self):
+            return self.current_index
+
+    class _Player:
+        def __init__(self):
+            self.playlist = []
+            self.playlist_pos = 0
+            self.playlist_count = 0
+            self.duration = 20.0
+            self.time_pos = 0.0
+            self.pause = True
+            self.speed = 1.0
+            self.keep_open = False
+            self.keep_open_pause = True
+            self.image_display_duration = 1
+            self.audio_bitrate = 128000
+            self.video_format = "h264"
+            self.mute = False
+            self.eof_reached = False
+            self.core_idle = False
+
+        def playlist_append(self, path):
+            self.playlist.append({"filename": path})
+            self.playlist_count = len(self.playlist)
+
+        def wait_until_playing(self):
+            pass
+
+        def seek(self, val, mode="absolute", precision="exact"):
+            self.time_pos = float(val)
+
+    def _make_dw(_self, idx):
+        sig = SimpleNamespace(connect=Mock(), disconnect=Mock())
+        return SimpleNamespace(
+            id_=idx,
+            player=_Player(),
+            stack=_Stack(),
+            videoframe=SimpleNamespace(left_clicked_signal=sig, _forwards_mouse_to_mpv=True),
+            frame_viewer=SimpleNamespace(mouse_pressed_signal=sig, clear=Mock()),
+            key_pressed_signal=sig,
+            volume_slider_moved_signal=sig,
+            mute_action_triggered_signal=sig,
+            resize_signal=sig,
+            setFloating=Mock(),
+            setFeatures=Mock(),
+            setVisible=Mock(),
+            setWindowTitle=Mock(),
+            wait_for_video_output=Mock(return_value=True),
+            _media_enabled=True,
+            _user_muted=False,
+            _mute_forced_by_disable=False,
+        )
+
+    monkeypatch.setattr(observation_operations, "_create_and_register_player", _make_dw)
+    monkeypatch.setattr(observation_operations.project_functions, "full_path", lambda p, _pf: p)
+    monkeypatch.setattr(observation_operations.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(observation_operations.menu_options, "update_menu", lambda _s: None)
+    monkeypatch.setattr(
+        observation_operations,
+        "QSlider",
+        lambda *a, **kw: SimpleNamespace(
+            setFocusPolicy=Mock(),
+            setMaximum=Mock(),
+            setValue=Mock(),
+            sliderMoved=SimpleNamespace(connect=Mock()),
+            sliderReleased=SimpleNamespace(connect=Mock()),
+        ),
+    )
+    monkeypatch.setattr(observation_operations.QTimer, "singleShot", lambda _ms, _cb: None)
+    monkeypatch.setattr("boris.video_operations.display_play_rate", lambda _s: None)
+    monkeypatch.setattr("boris.video_operations.display_zoom_level", lambda _s: None)
+
+    obs = {
+        cfg.TYPE: cfg.MEDIA,
+        cfg.OBSERVATION_TIME_INTERVAL: [dec("6.750"), dec("9.000")],
+        cfg.TIME_OFFSET: 0,
+        cfg.EVENTS: [],
+        cfg.FILE: {"1": [str(media1)], "2": [str(media2)]},
+        cfg.MEDIA_INFO: {
+            cfg.LENGTH: {str(media1): 20.0, str(media2): 20.0},
+            cfg.FPS: {str(media1): 30.0, str(media2): 30.0},
+            cfg.OFFSET: {"1": 0.0, "2": 1.5},
+        },
+    }
+    status_texts: list[str] = []
+    win = SimpleNamespace(
+        MPV_IPC_MODE=False,
+        observationId="obs_frac",
+        projectFileName=str(tmp_path / "proj.boris"),
+        config_param={cfg.MPV_HWDEC: cfg.MPV_HWDEC_AUTO, "time_format": cfg.S, "beep_every": 0},
+        dwEthogram=SimpleNamespace(setVisible=Mock()),
+        dwSubjects=SimpleNamespace(setVisible=Mock()),
+        dwEvents=SimpleNamespace(setVisible=Mock()),
+        dw_info=SimpleNamespace(setVisible=Mock()),
+        saved_state=b"state",
+        play_rate=1.0,
+        _observer_coalescer=playback_sync.ObserverCoalescer(),
+        _multicam_sync=playback_sync.MultiCamSyncController(),
+        _pending_playlist_seek={},
+        _pending_seek_retry_scheduled=set(),
+        _applied_master_seek=None,
+        _in_mpv_timer_out=False,
+        _last_geom_frame=None,
+        user_move_slider=False,
+        geometric_measurements_mode=False,
+        currentSubject="",
+        subject_name_index={},
+        state_behaviors_codes=[],
+        media_scan_sampling_mem=[],
+        mem_media_name="",
+        mem_playlist_index=None,
+        pj={cfg.ETHOGRAM: {}, cfg.SUBJECTS: {}, cfg.OBSERVATIONS: {"obs_frac": obs}},
+        pb_live_obs=SimpleNamespace(setEnabled=Mock()),
+        w_live=SimpleNamespace(setVisible=Mock()),
+        w_obs_info=SimpleNamespace(setVisible=Mock()),
+        lb_current_media_time=SimpleNamespace(setFont=Mock(), setText=lambda txt: status_texts.append(txt)),
+        lbCurrentStates=SimpleNamespace(setText=Mock()),
+        lb_video_info=SimpleNamespace(setFont=Mock()),
+        lb_zoom_level=SimpleNamespace(setFont=Mock()),
+        actionPlay=SimpleNamespace(setIcon=Mock()),
+        verticalLayout_9=SimpleNamespace(addWidget=Mock()),
+        time_observer_signal=SimpleNamespace(connect=Mock(), disconnect=Mock()),
+        mpv_eof_reached_signal=SimpleNamespace(connect=Mock(), disconnect=Mock()),
+        video_click_signal=SimpleNamespace(connect=Mock(), disconnect=Mock()),
+        secondary_playlist_seek_signal=SimpleNamespace(connect=Mock(), disconnect=Mock()),
+        setDockOptions=Mock(),
+        addDockWidget=Mock(),
+        dockWidgetArea=Mock(return_value=1),
+        resizeDocks=Mock(),
+        width=Mock(return_value=800),
+        frame_image_clicked=Mock(),
+        signal_from_widget=Mock(),
+        set_volume=Mock(),
+        set_mute=Mock(),
+        resize_dw=Mock(),
+        video_slider_sliderMoved=Mock(),
+        video_slider_sliderReleased=Mock(),
+        display_statusbar_info=Mock(),
+        show_plot_widget=Mock(),
+        load_tw_events=Mock(),
+        restoreState=Mock(),
+        saveState=Mock(return_value=b"state"),
+        mpv_eof_reached=Mock(),
+        player_clicked=Mock(),
+        get_events_current_row=Mock(),
+        show_current_states_in_subjects_table=Mock(),
+        get_frame_index=Mock(return_value=202),
+        is_playing=lambda: False,
+    )
+    for name in (
+        "_reset_playback_sync",
+        "media_player_enabled",
+        "_apply_sync_action",
+        "_seek_player_playlist_item",
+        "_apply_pending_playlist_seek",
+        "_flush_pending_playlist_seeks",
+        "sync_time",
+        "_sync_secondary_players",
+        "seek_mediaplayer",
+        "getLaps",
+        "current_media_path",
+        "mpv_timer_out",
+    ):
+        setattr(win, name, lambda *a, _n=name, **kw: getattr(core.MainWindow, _n)(win, *a, **kw))
+
+    assert observation_operations.initialize_new_media_observation(win) is True
+    assert abs(win.dw_player[0].player.time_pos - 6.750) < 1e-9
+    assert abs(win.dw_player[1].player.time_pos - 5.250) < 1e-9
+    assert any("6.750" in s for s in status_texts)
+

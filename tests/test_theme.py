@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import xml.etree.ElementTree as ET
 from decimal import Decimal as dec
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, Qt
-from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QImage, QPalette
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QIcon, QImage, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -417,4 +418,96 @@ def test_headless_screenshots_luminance_and_zero_clipping_across_dpi_and_themes(
     finally:
         prefs.close()
         prefs.deleteLater()
+        _teardown_window(qapp, win)
+
+
+def _painted_ink_stats(icon: QIcon, size: int = 24) -> tuple[int, float]:
+    """Return (painted_pixel_count, alpha_weighted_mean_luminance) for a rendered QIcon."""
+    pm = icon.pixmap(size, size)
+    assert not pm.isNull() and pm.width() == size and pm.height() == size
+    rgba = pm.convertToFormat(QImage.Format.Format_RGBA8888) if isinstance(pm, QImage) else pm.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+    buf = bytes(rgba.constBits())
+    painted = 0
+    lum_sum = alpha_sum = 0.0
+    for off in range(0, len(buf), 4):
+        a = buf[off + 3]
+        if a > 16:
+            painted += 1
+            lum_sum += (0.2126 * buf[off] + 0.7152 * buf[off + 1] + 0.0722 * buf[off + 2]) * a
+            alpha_sum += a
+    return painted, (lum_sum / alpha_sum if alpha_sum > 0 else -1.0)
+
+
+def test_lucide_icon_resources_render_and_contrast_across_all_aliases(qapp):
+    boris_dir = Path(core.__file__).resolve().parent
+    qrc_path = boris_dir / "core.qrc"
+    assert (boris_dir / "icons" / "lucide" / "LICENSE").is_file()
+    assert not (boris_dir / "icons" / "fontawesome_free").exists()
+
+    root = ET.parse(qrc_path).getroot()
+    non_icon_aliases = {"small_logo", "logo", "boris_unito", "dbios_unito", "splash", "beep", "key_sound"}
+    alias_files: dict[str, str] = {}
+    bases: set[str] = set()
+    for elem in root.findall(".//file"):
+        alias = elem.attrib["alias"]
+        rel = (elem.text or "").strip()
+        if alias in non_icon_aliases:
+            continue
+        assert rel.startswith("icons/lucide/") and rel.endswith(".svg"), f"Unexpected icon path: {alias} -> {rel}"
+        svg_root = ET.parse(boris_dir / rel).getroot()
+        assert svg_root.attrib.get("viewBox") == "0 0 24 24", rel
+        assert svg_root.attrib.get("stroke-width") == "1.75", rel
+        assert svg_root.attrib.get("stroke-linecap") == "round", rel
+        assert svg_root.attrib.get("stroke-linejoin") == "round", rel
+        alias_files[alias] = rel
+        assert alias.endswith(("_light", "_dark")), f"Icon alias missing mode suffix: {alias}"
+        bases.add(alias.rsplit("_", 1)[0])
+
+    assert len(bases) >= 47
+    # Preserve BORIS mute semantics: volume_off is muted (volume-x), volume_xmark is audible (volume-2)
+    assert alias_files["volume_off_light"] == "icons/lucide/volume-x_light.svg"
+    assert alias_files["volume_xmark_light"] == "icons/lucide/volume-2_light.svg"
+
+    for base in sorted(bases):
+        assert f"{base}_light" in alias_files and f"{base}_dark" in alias_files, f"Incomplete light/dark pair for {base}"
+        light_icon = QIcon(f":/{base}_light")
+        dark_icon = QIcon(f":/{base}_dark")
+        assert not light_icon.isNull(), f":/{base}_light is null"
+        assert not dark_icon.isNull(), f":/{base}_dark is null"
+
+        light_px, light_lum = _painted_ink_stats(light_icon, 24)
+        dark_px, dark_lum = _painted_ink_stats(dark_icon, 24)
+        assert light_px >= 12, f":/{base}_light rendered too few pixels ({light_px})"
+        assert dark_px >= 12, f":/{base}_dark rendered too few pixels ({dark_px})"
+        assert light_lum < 80.0, f":/{base}_light should use dark ink, got lum={light_lum:.1f}"
+        assert dark_lum > 200.0, f":/{base}_dark should use light ink, got lum={dark_lum:.1f}"
+
+
+def test_mainwindow_icons_applied_and_refreshed_across_themes(qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path))
+    win = core.MainWindow("", no_first_launch_dialog=True)
+    try:
+        checked_attrs = (
+            "action_obs_list", "actionPlay", "actionPreferences", "actionNew_project", "actionOpen_project",
+            "actionSave_project", "actionEdit_project", "actionQuit", "actionNew_observation",
+            "actionOpen_observation", "actionAdd_event", "actionDelete_selected_events", "actionUndo",
+            "actionRedo", "actionShow_the_sound_waveform", "actionShow_spectrogram", "menuWorkspace",
+            "actionRelinkMissingMedia", "actionCommandPalette", "btn_unpaired_states",
+            "actionUser_guide", "actionAbout",
+        )
+        for attr in checked_attrs:
+            assert not getattr(win, attr).icon().isNull(), f"{attr} missing icon at startup"
+        for mode, expect_dark_ink in (("light", True), ("dark", False), ("high_contrast", False)):
+            assert theme.apply_theme(win, mode) == mode
+            for attr in checked_attrs:
+                target = getattr(win, attr)
+                icon = target.icon()
+                assert not icon.isNull(), f"{attr} has null icon in {mode} mode"
+                px, lum = _painted_ink_stats(icon, 24)
+                assert px >= 12, f"{attr} icon blank in {mode} mode"
+                if expect_dark_ink:
+                    assert lum < 80.0, f"{attr} expected dark ink in {mode}, got {lum:.1f}"
+                else:
+                    assert lum > 200.0, f"{attr} expected light ink in {mode}, got {lum:.1f}"
+    finally:
         _teardown_window(qapp, win)

@@ -108,8 +108,7 @@ def refresh_window_theme(win: Any, resolved_mode: str) -> None:
     """Refresh icons, player mute buttons, state badges, events view, and timeline on a MainWindow."""
     from . import gui_utilities
     im = icon_theme_mode(resolved_mode)
-    if hasattr(win, "action_obs_list"):
-        gui_utilities.set_icons(win, theme_mode=im)
+    gui_utilities.set_icons(win, theme_mode=im)
     if (act := getattr(win, "actionPlay", None)) is not None:
         act.setIcon(QIcon(f":/{'pause' if act.text() == 'Pause' else 'play'}_{im}"))
     for dw in getattr(win, "dw_player", ()) or ():

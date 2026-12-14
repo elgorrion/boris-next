@@ -16,7 +16,7 @@ from PySide6.QtCore import QByteArray, QEvent, Qt
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
 
 from . import config as cfg
-from . import menu_options
+from . import gui_utilities, menu_options
 from . import utilities as util
 from .select_modifiers import ModifierPopover, active_popover, format_selected_modifiers  # noqa: F401
 
@@ -396,14 +396,17 @@ def install_workspace_ux(window) -> None:
     window.menuTools.addMenu(window.menuWorkspace)
     window.actionRelinkMissingMedia = _add_act(window, window.menuTools, "Relink missing media...", lambda: relink_missing_media_action(window))
     window.command_palette, window.inline_event_filter = CommandPalette(window), InlineEventFilterBar(window)
+    window.actionCommandPalette = _add_act(window, window.menuTools, "Command palette...", window.command_palette.open_palette)
     window.verticalLayout.insertWidget(0, window.inline_event_filter)
     for attr, seq, cb in (("_sc_command_palette", "Ctrl+K", window.command_palette.open_palette), ("_sc_inline_filter", "Ctrl+Shift+F", window.inline_event_filter.open_and_focus)):
         (sc := QShortcut(QKeySequence(seq), window)).activated.connect(cb)
         setattr(window, attr, sc)
     btn = window.btn_unpaired_states = qtw.QToolButton(window)
     btn.setObjectName("btn_unpaired_states")
+    btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
     btn.setToolTip("Jump to next unpaired state event")
     btn.setVisible(False)
     btn.clicked.connect(lambda _c=False: jump_next_unpaired_state(window))
     window.statusbar.addPermanentWidget(btn)
     window.setAcceptDrops(True)
+    gui_utilities.set_icons(window, theme_mode=gui_utilities.theme_mode(window))

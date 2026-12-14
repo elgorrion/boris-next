@@ -294,6 +294,9 @@ def close_observation(self, *, check_unpaired: bool = True) -> bool:
     # clear undo/redo history
     event_undo.reset_undo_stack(self)
 
+    if hasattr(self, "_reset_playback_sync"):
+        self._reset_playback_sync()
+
     if self.playerType in (cfg.MEDIA, cfg.IMAGES):
         for dw in self.dw_player:
             logger.info("remove dock widget")
@@ -2025,12 +2028,15 @@ def initialize_new_media_observation(self) -> bool:
 
     self.load_tw_events(self.observationId)
 
+    if hasattr(self, "_reset_playback_sync"):
+        self._reset_playback_sync()
+
     # initial synchro
     if not self.MPV_IPC_MODE:
         for n_player in range(1, len(self.dw_player)):
             self.sync_time(n_player, 0)
 
-    self.mpv_timer_out(value=0.0)
+    self.mpv_timer_out(value=0.0, force=True)
 
     return True
 

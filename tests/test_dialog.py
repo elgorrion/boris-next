@@ -157,7 +157,7 @@ def test_time_widget_converts_every_format_and_toggles_sign(time_widget, warning
 def test_info_widget_initializes_its_label_and_list(qapp):
     info = dialog.Info_widget()
     try:
-        assert info.windowTitle() == "BORIS"
+        assert info.windowTitle() == cfg.programName
         assert info.lwi.count() == 0
     finally:
         info.close()

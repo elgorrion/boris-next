@@ -305,29 +305,48 @@ def measure_startup(cold_n: int, warm_n: int, obs_events: int) -> tuple[dict[str
     return import_stats, first_paint_stats, obs_load_stats
 
 
-def _time_cold_warm(
-    fn: Callable[[], None],
+def _time_cold_warm_isolated(
+    build_context: Callable[[], dict[str, Any]],
+    teardown_context: Callable[[dict[str, Any]], None],
+    op_fn: Callable[[dict[str, Any]], None],
     cold_n: int,
     warm_n: int,
-    setup: Callable[[], None] | None = None,
+    setup_fn: Callable[[dict[str, Any]], None] | None = None,
+    warm_setup_fn: Callable[[dict[str, Any]], None] | None = None,
+    warmup_n: int = 2,
 ) -> dict[str, Any]:
+    """Time cold samples on fresh isolated contexts and warm samples on a warmed steady-state context."""
     cold_samples: list[float] = []
     warm_samples: list[float] = []
 
     for _ in range(cold_n):
-        if setup is not None:
-            setup()
-        gc.collect()
-        t0 = time.perf_counter()
-        fn()
-        cold_samples.append((time.perf_counter() - t0) * 1000.0)
+        ctx = build_context()
+        try:
+            if setup_fn is not None:
+                setup_fn(ctx)
+            gc.collect()
+            t0 = time.perf_counter()
+            op_fn(ctx)
+            cold_samples.append((time.perf_counter() - t0) * 1000.0)
+        finally:
+            teardown_context(ctx)
 
-    for _ in range(warm_n):
-        if setup is not None:
-            setup()
-        t0 = time.perf_counter()
-        fn()
-        warm_samples.append((time.perf_counter() - t0) * 1000.0)
+    warm_ctx = build_context()
+    try:
+        effective_warm_setup = warm_setup_fn if warm_setup_fn is not None else setup_fn
+        for _ in range(warmup_n):
+            if effective_warm_setup is not None:
+                effective_warm_setup(warm_ctx)
+            op_fn(warm_ctx)
+
+        for _ in range(warm_n):
+            if effective_warm_setup is not None:
+                effective_warm_setup(warm_ctx)
+            t0 = time.perf_counter()
+            op_fn(warm_ctx)
+            warm_samples.append((time.perf_counter() - t0) * 1000.0)
+    finally:
+        teardown_context(warm_ctx)
 
     return {
         "cold": summarize(cold_samples),
@@ -351,129 +370,192 @@ def measure_event_scale(scales: tuple[int, ...], cold_n: int, warm_n: int) -> di
     results: dict[str, Any] = {}
     orig_home = os.environ.get("HOME")
     orig_xdg = os.environ.get("XDG_CONFIG_HOME")
+    ctx_counter = 0
 
     with tempfile.TemporaryDirectory(prefix="boris_bench_home_") as tmp_home:
         os.environ["HOME"] = tmp_home
         os.environ["XDG_CONFIG_HOME"] = tmp_home
         try:
-            win = core.MainWindow("", no_first_launch_dialog=True)
-            win.MPV_IPC_MODE = False
-            try:
-                for scale in scales:
-                    pj = build_synthetic_project(scale)
+            for scale in scales:
+                mid_idx = scale // 2
+                ref_events = build_synthetic_project(scale)[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]
+                mid_t = ref_events[mid_idx][0] + dec("0.050")
+                miss_t = ref_events[-1][0] + dec("0.050")
+                insert_t = mid_t + dec("0.005")
+
+                ev_insert = {
+                    cfg.TYPE: cfg.POINT_EVENT,
+                    cfg.BEHAVIOR_CODE: "Call",
+                    cfg.SUBJECT: "Alice",
+                    cfg.MODIFIERS: {},
+                    cfg.EXCLUDED: "",
+                    cfg.COMMENT: "bench_insert",
+                }
+                ev_edit = {
+                    cfg.TYPE: cfg.POINT_EVENT,
+                    cfg.BEHAVIOR_CODE: "Jump",
+                    cfg.SUBJECT: "Alice",
+                    cfg.MODIFIERS: {},
+                    cfg.EXCLUDED: "",
+                    cfg.COMMENT: "bench_edit",
+                    "row": mid_idx,
+                }
+
+                def build_context(_scale: int = scale, _mid_t: dec = mid_t) -> dict[str, Any]:
+                    nonlocal ctx_counter
+                    ctx_counter += 1
+                    win = core.MainWindow("", no_first_launch_dialog=True)
+                    win.MPV_IPC_MODE = False
+                    pj = build_synthetic_project(_scale)
                     base_events = [row[:] for row in pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]]
-                    win.load_project(str(Path(tmp_home) / f"bench_{scale}.boris"), False, pj)
+                    win.load_project(str(Path(tmp_home) / f"bench_{_scale}_{ctx_counter}.boris"), False, pj)
                     err = observation_operations.load_observation(win, OBS_ID, mode=cfg.OBS_START)
                     if err:
-                        raise RuntimeError(f"load_observation failed at scale={scale}: {err}")
-
+                        win.hide()
+                        win.deleteLater()
+                        app.processEvents()
+                        raise RuntimeError(f"load_observation failed at scale={_scale}: {err}")
                     win.currentSubject = "Alice"
                     win.liveObservationStarted = False
-                    state_codes = list(win.state_behaviors_codes)
-                    subjects = win.pj[cfg.SUBJECTS]
-
-                    mid_idx = scale // 2
-                    mid_t = base_events[mid_idx][0] + dec("0.050")
-                    miss_t = base_events[-1][0] + dec("0.050")
-                    insert_t = mid_t + dec("0.005")
-                    win.getLaps = lambda _n=0, _t=mid_t: _t
-
-                    ev_insert = {
-                        cfg.TYPE: cfg.POINT_EVENT,
-                        cfg.BEHAVIOR_CODE: "Call",
-                        cfg.SUBJECT: "Alice",
-                        cfg.MODIFIERS: {},
-                        cfg.EXCLUDED: "",
-                        cfg.COMMENT: "bench_insert",
-                    }
-                    ev_edit = {
-                        cfg.TYPE: cfg.POINT_EVENT,
-                        cfg.BEHAVIOR_CODE: "Jump",
-                        cfg.SUBJECT: "Alice",
-                        cfg.MODIFIERS: {},
-                        cfg.EXCLUDED: "",
-                        cfg.COMMENT: "bench_edit",
-                        "row": mid_idx,
+                    win.getLaps = lambda _n=0, _t=_mid_t: _t
+                    return {
+                        "win": win,
+                        "base_events": base_events,
+                        "state_codes": list(win.state_behaviors_codes),
+                        "subjects": win.pj[cfg.SUBJECTS],
                     }
 
-                    def reset_events(
-                        _base: list[list[Any]] = base_events,
-                    ) -> None:
-                        win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS] = [row[:] for row in _base]
-                        win.undo_queue.clear()
-                        win.undo_description.clear()
-                        win.load_tw_events(OBS_ID)
+                def teardown_context(ctx: dict[str, Any]) -> None:
+                    win = ctx["win"]
+                    win.hide()
+                    win.deleteLater()
+                    app.processEvents()
 
-                    def reset_and_select_mid(
-                        _idx: int = mid_idx,
-                    ) -> None:
-                        reset_events()
-                        win.tv_events.clearSelection()
-                        win.tv_events.selectRow(_idx)
+                def reset_events(ctx: dict[str, Any]) -> None:
+                    win = ctx["win"]
+                    win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS] = [row[:] for row in ctx["base_events"]]
+                    win.undo_queue.clear()
+                    win.undo_description.clear()
+                    win.load_tw_events(OBS_ID)
 
-                    def op_state_query(
-                        _codes: list[str] = state_codes,
-                        _subjects: dict[str, Any] = subjects,
-                        _t: dec = mid_t,
-                    ) -> None:
-                        events = win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]
-                        res = util.get_current_states_modifiers_by_subject(_codes, events, _subjects, _t, include_modifiers=False)
-                        if not isinstance(res, dict):
-                            raise TypeError("Unexpected state_query return value")
+                def select_mid(ctx: dict[str, Any], _idx: int = mid_idx) -> None:
+                    win = ctx["win"]
+                    win.tv_events.clearSelection()
+                    win.tv_events.selectRow(_idx)
 
-                    def op_cursor_row() -> None:
-                        win.get_events_current_row()
+                def reset_and_select_mid(ctx: dict[str, Any], _idx: int = mid_idx) -> None:
+                    reset_events(ctx)
+                    select_mid(ctx, _idx)
 
-                    def op_duplicate_check(_t: dec = miss_t) -> None:
-                        if win.checkSameEvent(OBS_ID, _t, "Alice", "Call"):
-                            raise RuntimeError("Expected miss_t to be absent")
+                def prepare_undo_only(ctx: dict[str, Any]) -> None:
+                    win = ctx["win"]
+                    event_operations.fill_events_undo_list(win, "Undo benchmark")
+                    win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS].pop()
 
-                    def op_insert(_ev: dict[str, Any] = ev_insert, _t: dec = insert_t, _n: int = scale) -> None:
-                        rc = write_event.write_event(win, _ev, _t)
-                        if rc != 0 or len(win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]) != _n + 1:
-                            raise RuntimeError(f"Insert failed (rc={rc})")
+                def reset_and_prepare_undo(ctx: dict[str, Any]) -> None:
+                    reset_events(ctx)
+                    prepare_undo_only(ctx)
 
-                    def op_edit(_ev: dict[str, Any] = ev_edit, _t: dec = mid_t, _n: int = scale) -> None:
-                        rc = write_event.write_event(win, _ev, _t)
-                        if rc != 0 or len(win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]) != _n:
-                            raise RuntimeError(f"Edit failed (rc={rc})")
+                def op_state_query(ctx: dict[str, Any], _t: dec = mid_t) -> None:
+                    events = ctx["win"].pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]
+                    res = util.get_current_states_modifiers_by_subject(
+                        ctx["state_codes"],
+                        events,
+                        ctx["subjects"],
+                        _t,
+                        include_modifiers=False,
+                    )
+                    if not isinstance(res, dict):
+                        raise TypeError("Unexpected state_query return value")
 
-                    def op_delete_selected(_n: int = scale) -> None:
-                        event_operations.delete_selected_events(win)
-                        if len(win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]) != _n - 1:
-                            raise RuntimeError("delete_selected_events did not remove selected row")
+                def op_cursor_row(ctx: dict[str, Any]) -> None:
+                    ctx["win"].get_events_current_row()
 
-                    def op_delete_all() -> None:
-                        event_operations.delete_all_events(win)
-                        if len(win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]) != 0:
-                            raise RuntimeError("delete_all_events did not clear events")
+                def op_duplicate_check(ctx: dict[str, Any], _t: dec = miss_t) -> None:
+                    if ctx["win"].checkSameEvent(OBS_ID, _t, "Alice", "Call"):
+                        raise RuntimeError("Expected miss_t to be absent")
 
-                    def op_undo(_n: int = scale) -> None:
-                        event_operations.fill_events_undo_list(win, "Undo benchmark")
-                        win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS].pop()
-                        event_operations.undo_event_operation(win)
-                        if len(win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]) != _n:
-                            raise RuntimeError("undo_event_operation did not restore events")
+                def op_insert(ctx: dict[str, Any], _ev: dict[str, Any] = ev_insert, _t: dec = insert_t, _n: int = scale) -> None:
+                    win = ctx["win"]
+                    rc = write_event.write_event(win, _ev, _t)
+                    if rc != 0 or len(win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]) != _n + 1:
+                        raise RuntimeError(f"Insert failed (rc={rc})")
 
-                    reset_events()
-                    scale_entry: dict[str, Any] = {
-                        "state_query": _time_cold_warm(op_state_query, cold_n, warm_n),
-                        "cursor_row": _time_cold_warm(op_cursor_row, cold_n, warm_n),
-                        "duplicate_check": _time_cold_warm(op_duplicate_check, cold_n, warm_n),
-                        "insert": _time_cold_warm(op_insert, cold_n, warm_n, setup=reset_events),
-                        "edit": _time_cold_warm(op_edit, cold_n, warm_n, setup=reset_events),
-                        "delete": _time_cold_warm(op_delete_selected, cold_n, warm_n, setup=reset_and_select_mid),
-                        "undo": _time_cold_warm(op_undo, cold_n, warm_n, setup=reset_events),
-                        "redo": "N/A",
-                    }
-                    with patch.object(event_operations.dialog, "MessageDialog", return_value=cfg.YES):
-                        scale_entry["delete_all"] = _time_cold_warm(op_delete_all, cold_n, warm_n, setup=reset_events)
+                def op_edit(ctx: dict[str, Any], _ev: dict[str, Any] = ev_edit, _t: dec = mid_t, _n: int = scale) -> None:
+                    win = ctx["win"]
+                    rc = write_event.write_event(win, _ev, _t)
+                    if rc != 0 or len(win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]) != _n:
+                        raise RuntimeError(f"Edit failed (rc={rc})")
 
-                    results[str(scale)] = scale_entry
-            finally:
-                win.hide()
-                win.deleteLater()
-                app.processEvents()
+                def op_delete_selected(ctx: dict[str, Any], _n: int = scale) -> None:
+                    win = ctx["win"]
+                    event_operations.delete_selected_events(win)
+                    if len(win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]) != _n - 1:
+                        raise RuntimeError("delete_selected_events did not remove selected row")
+
+                def op_delete_all(ctx: dict[str, Any]) -> None:
+                    win = ctx["win"]
+                    event_operations.delete_all_events(win)
+                    if len(win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]) != 0:
+                        raise RuntimeError("delete_all_events did not clear events")
+
+                def op_undo(ctx: dict[str, Any], _n: int = scale) -> None:
+                    win = ctx["win"]
+                    event_operations.undo_event_operation(win)
+                    if len(win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]) != _n:
+                        raise RuntimeError("undo_event_operation did not restore events")
+
+                scale_entry: dict[str, Any] = {
+                    "state_query": _time_cold_warm_isolated(build_context, teardown_context, op_state_query, cold_n, warm_n),
+                    "cursor_row": _time_cold_warm_isolated(build_context, teardown_context, op_cursor_row, cold_n, warm_n),
+                    "duplicate_check": _time_cold_warm_isolated(build_context, teardown_context, op_duplicate_check, cold_n, warm_n),
+                    "insert": _time_cold_warm_isolated(
+                        build_context,
+                        teardown_context,
+                        op_insert,
+                        cold_n,
+                        warm_n,
+                        warm_setup_fn=reset_events,
+                    ),
+                    "edit": _time_cold_warm_isolated(
+                        build_context,
+                        teardown_context,
+                        op_edit,
+                        cold_n,
+                        warm_n,
+                        warm_setup_fn=reset_events,
+                    ),
+                    "delete": _time_cold_warm_isolated(
+                        build_context,
+                        teardown_context,
+                        op_delete_selected,
+                        cold_n,
+                        warm_n,
+                        setup_fn=select_mid,
+                        warm_setup_fn=reset_and_select_mid,
+                    ),
+                    "undo": _time_cold_warm_isolated(
+                        build_context,
+                        teardown_context,
+                        op_undo,
+                        cold_n,
+                        warm_n,
+                        setup_fn=prepare_undo_only,
+                        warm_setup_fn=reset_and_prepare_undo,
+                    ),
+                    "redo": "N/A",
+                }
+                with patch.object(event_operations.dialog, "MessageDialog", return_value=cfg.YES):
+                    scale_entry["delete_all"] = _time_cold_warm_isolated(
+                        build_context,
+                        teardown_context,
+                        op_delete_all,
+                        cold_n,
+                        warm_n,
+                        warm_setup_fn=reset_events,
+                    )
+
+                results[str(scale)] = scale_entry
         finally:
             if orig_home is None:
                 os.environ.pop("HOME", None)
@@ -493,7 +575,6 @@ def measure_project_io_50k(cold_n: int, warm_n: int) -> dict[str, Any]:
     from boris import config as cfg
     from boris import project_functions
 
-    pj = build_synthetic_project(PROJECT_IO_EVENTS)
     indentation = cfg.PROJECT_FILE_INDENTATION_DEFAULT_VALUE
 
     save_cold: list[float] = []
@@ -503,24 +584,42 @@ def measure_project_io_50k(cold_n: int, warm_n: int) -> dict[str, Any]:
 
     with tempfile.TemporaryDirectory(prefix="boris_bench_io_") as tmp_dir:
         tmp_path = Path(tmp_dir)
+        cold_load_paths: list[str] = []
         for i in range(cold_n):
-            fp = str(tmp_path / f"project_50k_cold_{i}.boris")
-            gc.collect()
-            t0 = time.perf_counter()
-            project_functions.write_project_json(fp, pj, indentation)
-            save_cold.append((time.perf_counter() - t0) * 1000.0)
+            seed_fp = str(tmp_path / f"project_50k_cold_load_{i}.boris")
+            project_functions.write_project_json(seed_fp, build_synthetic_project(PROJECT_IO_EVENTS), indentation)
+            cold_load_paths.append(seed_fp)
 
+        for i in range(cold_n):
+            cold_pj = build_synthetic_project(PROJECT_IO_EVENTS)
+            save_fp = str(tmp_path / f"project_50k_cold_save_{i}.boris")
             gc.collect()
             t0 = time.perf_counter()
-            _, _, loaded, _ = project_functions.open_project_json(fp)
+            project_functions.write_project_json(save_fp, cold_pj, indentation)
+            save_cold.append((time.perf_counter() - t0) * 1000.0)
+            del cold_pj
+
+        for load_fp in cold_load_paths:
+            gc.collect()
+            t0 = time.perf_counter()
+            _, _, loaded, _ = project_functions.open_project_json(load_fp)
             load_cold.append((time.perf_counter() - t0) * 1000.0)
             if "error" in loaded or len(loaded[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]) != PROJECT_IO_EVENTS:
                 raise RuntimeError("open_project_json verification failed on cold 50k project")
+            del loaded
 
+        warm_pj = build_synthetic_project(PROJECT_IO_EVENTS)
         warm_fp = str(tmp_path / "project_50k_warm.boris")
+        for _ in range(2):
+            project_functions.write_project_json(warm_fp, warm_pj, indentation)
+            _, _, loaded, _ = project_functions.open_project_json(warm_fp)
+            if "error" in loaded or len(loaded[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]) != PROJECT_IO_EVENTS:
+                raise RuntimeError("open_project_json verification failed during 50k warmup")
+            del loaded
+
         for _ in range(warm_n):
             t0 = time.perf_counter()
-            project_functions.write_project_json(warm_fp, pj, indentation)
+            project_functions.write_project_json(warm_fp, warm_pj, indentation)
             save_warm.append((time.perf_counter() - t0) * 1000.0)
 
             t0 = time.perf_counter()
@@ -528,6 +627,7 @@ def measure_project_io_50k(cold_n: int, warm_n: int) -> dict[str, Any]:
             load_warm.append((time.perf_counter() - t0) * 1000.0)
             if "error" in loaded or len(loaded[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]) != PROJECT_IO_EVENTS:
                 raise RuntimeError("open_project_json verification failed on warm 50k project")
+            del loaded
 
     return {
         "events": PROJECT_IO_EVENTS,
@@ -698,14 +798,21 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 "event_scale": (
                     "Real BORIS paths (write_event, delete_selected_events, delete_all_events, "
-                    "fill_events_undo_list+undo_event_operation, get_current_states_modifiers_by_subject, "
-                    "get_events_current_row, checkSameEvent) on deterministic sorted LIVE observations; cold runs "
-                    "first with gc.collect() before each sample, warm runs subsequent samples; redo is 'N/A' "
+                    "undo_event_operation, get_current_states_modifiers_by_subject, "
+                    "get_events_current_row, checkSameEvent) on deterministic sorted LIVE observations; "
+                    "undo prepares the preceding edit's fill_events_undo_list snapshot and mutation in untimed setup "
+                    "and times only undo_event_operation; each cold sample builds a fresh isolated MainWindow, "
+                    "synthetic project, and loaded observation with gc.collect() before timing; warm samples run "
+                    "after 2 untimed warm-up iterations on a dedicated steady-state MainWindow; redo is 'N/A' "
                     "until Wave 2 adds QUndoStack."
                 ),
                 "project_io_50k": (
                     "Real project_functions.write_project_json (default indentation) and open_project_json on a "
-                    "50,000-event .boris project; cold uses distinct files with gc.collect(), warm reuses one file."
+                    "50,000-event .boris project; each cold save writes a fresh project dict to a distinct output "
+                    "path and each cold load reads a distinct pre-created input file with gc.collect() between "
+                    "samples (application/Python/Qt state and file paths are isolated per cold sample; OS page-cache "
+                    "dropping is not performed because it requires root); warm samples run after 2 untimed warm-up "
+                    "iterations on one reused path."
                 ),
                 "loc": (
                     "Recursive boris/**/*.py line count excluding __pycache__; generated excludes *_qrc.py, "

@@ -35,7 +35,6 @@ class EventsTableModel(QAbstractTableModel):
         self._events: list[list[Any]] = []
         self._before_listener: Callable[[str, tuple[int, ...]], None] | None = None
         self._after_listener: event_store_mod.EventListener | None = None
-        self._proxy_ref: weakref.ReferenceType[EventsFilterProxyModel] | None = None
         self._header: list[str] = []
         self._col_count: int = 0
         self._time_format: str = cfg.HHMMSS
@@ -88,17 +87,6 @@ class EventsTableModel(QAbstractTableModel):
         self._before_listener = None
         self._after_listener = None
 
-    def set_proxy(self, proxy: EventsFilterProxyModel | None) -> None:
-        self._proxy_ref = None if proxy is None else weakref.ref(proxy)
-
-    def _proxy(self) -> EventsFilterProxyModel | None:
-        return None if self._proxy_ref is None else self._proxy_ref()
-
-    def _notify_proxy_state_change(self) -> None:
-        proxy = self._proxy()
-        if proxy is not None and proxy.depends_on_state_type:
-            proxy.refresh_rows_filter()
-
     def bind(
         self,
         store: event_store_mod.EventStore | None,
@@ -120,8 +108,7 @@ class EventsTableModel(QAbstractTableModel):
                 if new_state_codes != self._state_codes:
                     self._state_codes = new_state_codes
                     self._fallback_rev = -1
-                    if self._emit_state_range(0, len(store.events) - 1):
-                        self._notify_proxy_state_change()
+                    self._emit_state_range(0, len(store.events) - 1)
                 if time_format != self._time_format:
                     self._time_format = time_format
                     if store.events:
@@ -304,32 +291,26 @@ class EventsTableModel(QAbstractTableModel):
 
         kind = change.kind
         if kind == "insert":
-            if self._emit_state_keys_from((idx + 1, self._state_key(row)) for idx, row in zip(change.indices, change.new_rows)):
-                self._notify_proxy_state_change()
+            self._emit_state_keys_from((idx + 1, self._state_key(row)) for idx, row in zip(change.indices, change.new_rows))
         elif kind == "delete":
             pairs = ((orig_idx - pos, self._state_key(row)) for pos, (orig_idx, row) in enumerate(zip(change.indices, change.old_rows)))
-            if self._emit_state_keys_from(pairs):
-                self._notify_proxy_state_change()
+            self._emit_state_keys_from(pairs)
         elif kind == "replace":
             idx = change.indices[0]
             if self._header:
                 self.dataChanged.emit(self.index(idx, 0), self.index(idx, len(self._header) - 1), _DISPLAY_ROLES)
             old_key = self._state_key(change.old_rows[0]) if change.old_rows else None
             new_key = self._state_key(change.new_rows[0]) if change.new_rows else None
-            state_changed = old_key != new_key and self._emit_state_keys_from(((idx + 1, old_key), (idx + 1, new_key)))
-            proxy = self._proxy()
-            if proxy is not None:
-                proxy.on_source_row_replaced(idx, state_changed=state_changed)
+            if old_key != new_key:
+                self._emit_state_keys_from(((idx + 1, old_key), (idx + 1, new_key)))
         elif kind == "move":
             old_idx, new_idx = change.indices[0], change.indices[1]
             old_key = self._state_key(change.old_rows[0]) if change.old_rows else None
             new_key = self._state_key(change.new_rows[0]) if change.new_rows else None
             if old_key is not None and old_key == new_key:
-                changed = self._emit_state_range(min(old_idx, new_idx), max(old_idx, new_idx))
+                self._emit_state_range(min(old_idx, new_idx), max(old_idx, new_idx))
             else:
-                changed = self._emit_state_keys_from(((old_idx, old_key), (new_idx, new_key)))
-            if changed:
-                self._notify_proxy_state_change()
+                self._emit_state_keys_from(((old_idx, old_key), (new_idx, new_key)))
 
 
 class EventsFilterProxyModel(QSortFilterProxyModel):
@@ -338,6 +319,7 @@ class EventsFilterProxyModel(QSortFilterProxyModel):
     def __init__(self, parent: Any = None) -> None:
         super().__init__(parent)
         self.setDynamicSortFilter(False)
+        self.setFilterKeyColumn(-1)
         self._subjects: frozenset[str] = frozenset()
         self._behaviors: frozenset[str] = frozenset()
         self._state_types: frozenset[str] = frozenset()
@@ -347,25 +329,9 @@ class EventsFilterProxyModel(QSortFilterProxyModel):
         self._predicate: Callable[[list[Any], str], bool] | None = None
         self._active: bool = False
 
-    def setSourceModel(self, source_model: Any) -> None:
-        prev = self.sourceModel()
-        if isinstance(prev, EventsTableModel):
-            prev.set_proxy(None)
-        super().setSourceModel(source_model)
-        if isinstance(source_model, EventsTableModel):
-            source_model.set_proxy(self)
-
     @property
     def is_filtered(self) -> bool:
         return self._active
-
-    @property
-    def depends_on_state_type(self) -> bool:
-        return bool(self._state_types or self._predicate is not None)
-
-    def refresh_rows_filter(self) -> None:
-        self.beginFilterChange()
-        self.endFilterChange(_ROW_FILTER_DIRECTION)
 
     def set_filters(
         self,
@@ -411,6 +377,7 @@ class EventsFilterProxyModel(QSortFilterProxyModel):
             self._predicate,
         ) = new_spec
         self._active = any(x is not None and x != "" and x != frozenset() for x in new_spec)
+        self.setDynamicSortFilter(self._active)
         self.endFilterChange(_ROW_FILTER_DIRECTION)
         return True
 
@@ -423,19 +390,6 @@ class EventsFilterProxyModel(QSortFilterProxyModel):
         if orientation == _VERTICAL:
             return str(section + 1)
         return super().headerData(section, orientation, role)
-
-    def on_source_row_replaced(self, source_row: int, *, state_changed: bool) -> None:
-        if not self._active:
-            return
-        if state_changed and self.depends_on_state_type:
-            self.refresh_rows_filter()
-            return
-        src = self.sourceModel()
-        if src is None:
-            return
-        was_visible = self.mapFromSource(src.index(source_row, 0)).isValid()
-        if was_visible != self.filterAcceptsRow(source_row, QModelIndex()):
-            self.refresh_rows_filter()
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
         if not self._active:

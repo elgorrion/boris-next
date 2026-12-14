@@ -14,10 +14,10 @@ from unittest.mock import patch
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtTest import QAbstractItemModelTester
-from PySide6.QtWidgets import QApplication, QTableView
+from PySide6.QtWidgets import QAbstractItemView, QApplication, QTableView
 
 from boris import config as cfg
-from boris import core, event_operations, event_store, events_table_model, observation_operations, write_event
+from boris import core, event_operations, event_store, events_table_model, observation_operations, state_events, write_event
 
 OBS_ID = "obs_model"
 
@@ -605,3 +605,190 @@ def test_mainwindow_teardown_leaves_zero_leaked_models_and_stores(qapp):
     assert sum(isinstance(o, core.MainWindow) for o in gc.get_objects()) == base_windows
     assert sum(isinstance(o, events_table_model.EventsTableModel) for o in gc.get_objects()) == base_models
     assert sum(isinstance(o, events_table_model.EventsFilterProxyModel) for o in gc.get_objects()) == base_proxies
+
+
+def test_f5_external_append_and_query_before_bind_syncs_proxy(qapp):
+    events = [[dec(i), "Alice", "Call", "", ""] for i in range(3)]
+    store = event_store.EventStore(events, cfg.LIVE)
+    model = events_table_model.EventsTableModel()
+    proxy = events_table_model.EventsFilterProxyModel()
+    proxy.setSourceModel(model)
+    header = [f.capitalize() for f in cfg.TW_EVENTS_FIELDS[cfg.LIVE]]
+    try:
+        model.bind(store, header=header, time_format=cfg.S, observation_type=cfg.LIVE, state_codes=())
+        assert proxy.rowCount() == 3
+
+        events.append([dec(3), "Alice", "Call", "", ""])
+        assert store.has_duplicate(dec(3), "Alice", "Call") is True
+        model.bind(store, header=header, time_format=cfg.S, observation_type=cfg.LIVE, state_codes=())
+        assert proxy.rowCount() == 4
+    finally:
+        model.detach()
+        store.detach()
+        proxy.deleteLater()
+        model.deleteLater()
+        qapp.processEvents()
+
+
+def test_f7_50k_filtered_single_row_edit_under_5ms_p95(qapp):
+    events = [[dec(i) / dec(10), "Alice", "Call", "", ""] for i in range(50_000)]
+    store = event_store.EventStore(events, cfg.LIVE)
+    view = QTableView()
+    view.resize(800, 400)
+    proxy = events_table_model.EventsFilterProxyModel(view)
+    model = events_table_model.EventsTableModel(proxy)
+    proxy.setSourceModel(model)
+    view.setModel(proxy)
+    header = [f.capitalize() for f in cfg.TW_EVENTS_FIELDS[cfg.LIVE]]
+    model.bind(store, header=header, time_format=cfg.S, observation_type=cfg.LIVE, state_codes=())
+    proxy.set_filters(subjects=("Alice",))
+    view.show()
+    view.verticalScrollBar().setValue(25_000)
+    qapp.processEvents()
+    try:
+        assert proxy.rowCount() == 50_000
+        mut_ms: list[float] = []
+        full_ms: list[float] = []
+        for i in range(22):
+            subj = "Bob" if i % 2 == 0 else "Alice"
+            t0 = time.perf_counter()
+            store.replace(25_000, [dec(25_000) / dec(10), subj, "Call", "", ""], keep_sorted=True)
+            t_mut = time.perf_counter()
+            qapp.processEvents()
+            t_done = time.perf_counter()
+            assert proxy.rowCount() == (49_999 if subj == "Bob" else 50_000)
+            if i >= 2:
+                mut_ms.append((t_mut - t0) * 1000.0)
+                full_ms.append((t_done - t0) * 1000.0)
+        assert _percentile(mut_ms, 95.0) < 5.0, f"50k filtered edit mut p95={_percentile(mut_ms, 95.0):.2f}ms"
+        paint_budget = 15.0 if os.environ.get("CI") == "true" else 5.0
+        assert _percentile(full_ms, 95.0) < paint_budget, f"50k filtered edit+paint p95={_percentile(full_ms, 95.0):.2f}ms"
+    finally:
+        model.detach()
+        store.detach()
+        view.setModel(None)
+        proxy.deleteLater()
+        view.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        qapp.processEvents()
+
+
+def test_f8_move_selection_images_delete_scroll_and_filtered_fix(qapp):
+    # (1) Moving selected LIVE row 1 from 3 s to 6 s preserves selection on moved row
+    win = _build_window(
+        qapp,
+        [
+            [dec("1.000"), "Alice", "Call", "", "a"],
+            [dec("3.000"), "Alice", "Call", "", "b"],
+            [dec("5.000"), "Alice", "Call", "", "c"],
+        ],
+    )
+    try:
+        win.tv_events.selectRow(1)
+        ev_move = {
+            cfg.TYPE: cfg.POINT_EVENT,
+            cfg.BEHAVIOR_CODE: "Call",
+            cfg.SUBJECT: "Alice",
+            cfg.MODIFIERS: {},
+            cfg.EXCLUDED: "",
+            cfg.COMMENT: "moved",
+            "row": 1,
+        }
+        assert write_event.write_event(win, ev_move, dec("6.000")) == 0
+        assert ev_move["row"] == 2
+        assert win.selected_event_indices() == [2]
+    finally:
+        _teardown_window(qapp, win)
+
+    # (2) Deleting last of 3 NaN-time IMAGES rows keeps untouched row 0 selected without model reset
+    img_events = [
+        [dec("NaN"), "Alice", "Rest", "", "a", 1, "i1.jpg"],
+        [dec("NaN"), "Alice", "Rest", "", "b", 2, "i2.jpg"],
+        [dec("NaN"), "Alice", "Rest", "", "c", 3, "i3.jpg"],
+    ]
+    img_store = event_store.EventStore(img_events, cfg.IMAGES)
+    view = QTableView()
+    proxy = events_table_model.EventsFilterProxyModel(view)
+    model = events_table_model.EventsTableModel(proxy)
+    proxy.setSourceModel(model)
+    view.setModel(proxy)
+    header = [f.capitalize() for f in cfg.TW_EVENTS_FIELDS[cfg.IMAGES]]
+    model.bind(img_store, header=header, time_format=cfg.S, observation_type=cfg.IMAGES, state_codes=("Rest",))
+    resets = 0
+    model.modelReset.connect(lambda: None)
+    orig_reset = model.beginResetModel
+
+    def _count_reset():
+        nonlocal resets
+        resets += 1
+        orig_reset()
+
+    model.beginResetModel = _count_reset  # type: ignore[method-assign]
+    try:
+        view.selectRow(0)
+        img_store.delete_indices([2])
+        model.bind(img_store, header=header, time_format=cfg.S, observation_type=cfg.IMAGES, state_codes=("Rest",))
+        assert resets == 0
+        assert [idx.row() for idx in view.selectionModel().selectedRows()] == [0]
+    finally:
+        model.detach()
+        img_store.detach()
+        view.setModel(None)
+        proxy.deleteLater()
+        view.deleteLater()
+        qapp.processEvents()
+
+    # (3) In-place edit at row 25,000 in 50k window with playback clock at 10 s keeps scroll position
+    big_events = [[dec(i) / dec(10), "Alice", "Call", "", ""] for i in range(50_000)]
+    win_big = _build_window(qapp, big_events)
+    try:
+        win_big.show()
+        win_big.tv_events.resize(800, 400)
+        win_big.tv_events.verticalScrollBar().setValue(24_983)
+        qapp.processEvents()
+        before_scroll = win_big.tv_events.verticalScrollBar().value()
+        win_big.getLaps = lambda _n=0: dec("10.000")
+        ev_edit = {
+            cfg.TYPE: cfg.POINT_EVENT,
+            cfg.BEHAVIOR_CODE: "Call",
+            cfg.SUBJECT: "Alice",
+            cfg.MODIFIERS: {},
+            cfg.EXCLUDED: "",
+            cfg.COMMENT: "edited",
+            "row": 25_000,
+        }
+        assert write_event.write_event(win_big, ev_edit, dec("2500.000")) == 0
+        qapp.processEvents()
+        assert abs(win_big.tv_events.verticalScrollBar().value() - before_scroll) < 50
+    finally:
+        _teardown_window(qapp, win_big)
+
+    # (4) Filtered fix_unpaired_events maps inserted stop row to valid proxy row (never -1)
+    win_f = _build_window(
+        qapp,
+        [
+            [dec("1.000"), "Bob", "Call", "", "b"],
+            [dec("2.000"), "Alice", "Rest", "", "a"],
+        ],
+    )
+    try:
+        win_f.filtered_subjects = ["Alice"]
+        win_f.load_tw_events(OBS_ID)
+        scrolled_rows: list[int] = []
+        orig_scroll = win_f.tv_events.scrollTo
+
+        def _capture_scroll(idx, hint=QAbstractItemView.ScrollHint.EnsureVisible):
+            scrolled_rows.append(idx.row())
+            orig_scroll(idx, hint)
+
+        win_f.tv_events.scrollTo = _capture_scroll  # type: ignore[method-assign]
+        with (
+            patch.object(state_events.dialog, "MessageDialog", return_value=cfg.YES),
+            patch.object(state_events.dialog, "Ask_time") as mock_ask,
+        ):
+            mock_ask.return_value.exec_.return_value = True
+            mock_ask.return_value.time_widget.get_time.return_value = dec("5.000")
+            state_events.fix_unpaired_events(win_f, silent_mode=True)
+        assert scrolled_rows == [1]
+    finally:
+        _teardown_window(qapp, win_f)

@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from boris import config as cfg
-from boris import core, event_operations, event_store, observation_operations, write_event
+from boris import core, event_operations, event_store, observation_operations, project_functions, write_event
 from boris import utilities as util
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -26,17 +26,15 @@ def _legacy_active_states_ref(
     subjects: dict[str, dict],
     time_: dec,
     include_modifiers: bool = False,
+    obs_type: str = cfg.LIVE,
 ) -> dict[str, list[str]]:
-    """Exact reference linear implementation of utilities.get_current_states_modifiers_by_subject."""
+    """Exact reference linear implementation aligned with master:boris/utilities.py:717-759."""
     if (isinstance(time_, dec) and time_.is_nan()) or (isinstance(time_, float) and math.isnan(time_)):
         return {idx: [] for idx in subjects}
 
-    if any(
+    if obs_type in (cfg.IMAGES, cfg.VIEWER_IMAGES) and any(
         len(x) > cfg.PJ_OBS_FIELDS[cfg.IMAGES][cfg.IMAGE_INDEX]
-        and (
-            (isinstance(x[0], float) and math.isnan(x[0]))
-            or (isinstance(x[0], dec) and x[0].is_nan())
-        )
+        and ((isinstance(x[0], float) and math.isnan(x[0])) or (isinstance(x[0], dec) and x[0].is_nan()))
         for x in events
     ):
         check_index = cfg.PJ_OBS_FIELDS[cfg.IMAGES][cfg.IMAGE_INDEX]
@@ -46,7 +44,10 @@ def _legacy_active_states_ref(
     if include_modifiers:
         current: dict[str, dict[tuple[str, str], bool]] = {subjects[idx]["name"]: {} for idx in subjects}
         for row in events:
-            if row[check_index] > time_:
+            k = row[check_index]
+            if (isinstance(k, dec) and k.is_nan()) or (isinstance(k, float) and math.isnan(k)):
+                continue
+            if k > time_:
                 break
             if row[2] in state_codes:
                 bm = (row[2], row[3])
@@ -58,7 +59,10 @@ def _legacy_active_states_ref(
 
     current_plain: dict[str, dict[str, bool]] = {subjects[idx]["name"]: {b: False for b in state_codes} for idx in subjects}
     for row in events:
-        if row[check_index] > time_:
+        k = row[check_index]
+        if (isinstance(k, dec) and k.is_nan()) or (isinstance(k, float) and math.isnan(k)):
+            continue
+        if k > time_:
             break
         if row[2] in state_codes:
             current_plain[row[1]][row[2]] = not current_plain[row[1]][row[2]]
@@ -268,7 +272,7 @@ def test_event_store_equal_timestamp_modifier_order_and_images_finite_time():
         for inc_mod in (False, True):
             assert img_store.active_states_at(
                 q, state_codes=["Walk", "Rest"], subjects=subjects, include_modifiers=inc_mod
-            ) == _legacy_active_states_ref(["Walk", "Rest"], img_events, subjects, q, include_modifiers=inc_mod)
+            ) == _legacy_active_states_ref(["Walk", "Rest"], img_events, subjects, q, include_modifiers=inc_mod, obs_type=cfg.IMAGES)
     img_store.detach()
 
 
@@ -351,7 +355,7 @@ def test_event_store_randomized_fuzz_parity():
 
             for q in query_positions:
                 for inc_mod in (False, True):
-                    expected = _legacy_active_states_ref(state_codes, events, subjects, q, include_modifiers=inc_mod)
+                    expected = _legacy_active_states_ref(state_codes, events, subjects, q, include_modifiers=inc_mod, obs_type=obs_type)
                     got_store = store.active_states_at(q, state_codes=state_codes, subjects=subjects, include_modifiers=inc_mod)
                     got_util = util.get_current_states_modifiers_by_subject(state_codes, events, subjects, q, include_modifiers=inc_mod)
                     assert got_store == expected, f"obs={obs_type} step={step} q={q} inc_mod={inc_mod}"
@@ -623,3 +627,138 @@ def test_no_bypassed_runtime_event_mutations_outside_event_store():
                 violations.append(f"{rel}:{lineno}: {line.strip()}")
 
     assert not violations, "Bypassed EVENTS mutations found:\n" + "\n".join(violations)
+
+
+def test_f3_images_empty_first_insert_and_nan_tie_edit_stability():
+    # Empty IMAGES store must not alias _times and _positions
+    store = event_store.EventStore([], cfg.IMAGES)
+    store.insert([dec("10.000"), "Alice", "Walk", "", "", 1, "img1.jpg"], keep_sorted=True)
+    assert store.cursor_row(dec("5.000")) == -1
+    assert store.cursor_row(dec("10.000")) == 1
+    assert store.has_duplicate(10, "Alice", "Walk") is False
+    assert store.has_duplicate(1, "Alice", "Walk") is True
+
+    # Editing comment on first of two NaN-time rows on image 1 must preserve [Walk, Rest] order
+    tie_events = [
+        [dec("NaN"), "Alice", "Walk", "", "c1", 1, "img1.jpg"],
+        [dec("NaN"), "Alice", "Rest", "", "c2", 1, "img1.jpg"],
+    ]
+    tie_store = event_store.EventStore(tie_events, cfg.IMAGES)
+    new_idx = tie_store.replace(0, [dec("NaN"), "Alice", "Walk", "", "edited", 1, "img1.jpg"], keep_sorted=True)
+    assert new_idx == 0
+    assert [r[2] for r in tie_store.events] == ["Walk", "Rest"]
+    assert tie_store.events[0][4] == "edited"
+
+
+def test_f4_canonical_media_nan_single_queries_no_exceptions():
+    fixture = PROJECT_ROOT / "tests" / "files" / "interchange" / "canonical_media_live.boris"
+    _, _, pj, msg = project_functions.open_project_json(str(fixture))
+    assert msg == ""
+    store = event_store.EventStore.for_observation(pj, "media_nan_single")
+    subjects = pj[cfg.SUBJECTS]
+    state_codes = [v[cfg.BEHAVIOR_CODE] for v in pj[cfg.ETHOGRAM].values() if v[cfg.TYPE] in cfg.STATE_EVENT_TYPES]
+
+    assert store.cursor_row(dec("1.000")) == -1
+    assert store.active_states_at(dec("1.000"), state_codes=state_codes, subjects=subjects, include_modifiers=False) == {
+        idx: [] for idx in subjects
+    }
+    assert store.active_states_at(dec("1.000"), state_codes=state_codes, subjects=subjects, include_modifiers=True) == {
+        idx: [] for idx in subjects
+    }
+    assert store.has_duplicate(dec("1.000"), "alpha", "jump") is False
+    store.detach()
+
+
+def test_f5_external_middle_row_edit_detected_and_reindexed():
+    events = [[dec(i), "Alice", "Walk", "", ""] for i in range(5)]
+    store = event_store.EventStore(events, cfg.LIVE)
+    subjects = {"0": {"name": "Alice"}}
+    assert store.active_states_at(dec("1.000"), state_codes=["Walk", "Rest"], subjects=subjects) == {"0": []}
+
+    events[1][2] = "Rest"
+    assert store.has_external_mutation() is True
+    assert store.active_states_at(dec("1.000"), state_codes=["Walk", "Rest"], subjects=subjects) == {"0": ["Walk", "Rest"]}
+    store.detach()
+
+
+def test_f6_50k_tied_timestamps_and_inverted_tail_latency():
+    subjects = {"0": {"name": "Alice"}}
+
+    # (a) 50,000 tied timestamps: O(1) duplicate miss and O(K log N) modifier state resolution
+    tied_events = [[dec("1.000"), "Alice", "Walk" if i < 49_999 else "Rest", "m1", ""] for i in range(50_000)]
+    tied_store = event_store.EventStore(tied_events, cfg.LIVE)
+    tied_store.has_duplicate(dec("1.000"), "Bob", "Jump")
+    tied_store.active_states_at(dec("1.000"), state_codes=["Walk", "Rest"], subjects=subjects, include_modifiers=True)
+
+    dup_ms, mod_ms = [], []
+    for _ in range(20):
+        t0 = time.perf_counter()
+        assert tied_store.has_duplicate(dec("1.000"), "Bob", "Jump") is False
+        dup_ms.append((time.perf_counter() - t0) * 1000.0)
+
+        t0 = time.perf_counter()
+        res = tied_store.active_states_at(dec("1.000"), state_codes=["Walk", "Rest"], subjects=subjects, include_modifiers=True)
+        mod_ms.append((time.perf_counter() - t0) * 1000.0)
+        assert res == {"0": ["Walk (m1)", "Rest (m1)"]}
+
+    assert _p95(dup_ms) < 0.5, f"50k tied has_duplicate p95={_p95(dup_ms):.3f}ms"
+    assert _p95(mod_ms) < 0.5, f"50k tied active_states_at(mod) p95={_p95(mod_ms):.3f}ms"
+    tied_store.detach()
+
+    # (b) 50,000 rows with last 2 timestamps inverted: O(log N) state and cursor queries
+    inv_events = [[dec(i), "Alice", "Walk", "m1", ""] for i in range(50_000)]
+    inv_events[-2][0], inv_events[-1][0] = dec(49_999), dec(49_998)
+    inv_store = event_store.EventStore(inv_events, cfg.LIVE)
+    inv_store.active_states_at(dec("49997.5"), state_codes=["Walk"], subjects=subjects)
+    inv_store.cursor_row(dec("49997.5"))
+
+    inv_state_ms, inv_cursor_ms = [], []
+    for _ in range(20):
+        t0 = time.perf_counter()
+        st = inv_store.active_states_at(dec("49997.5"), state_codes=["Walk"], subjects=subjects)
+        inv_state_ms.append((time.perf_counter() - t0) * 1000.0)
+        assert st == {"0": []}
+
+        t0 = time.perf_counter()
+        cur = inv_store.cursor_row(dec("49997.5"))
+        inv_cursor_ms.append((time.perf_counter() - t0) * 1000.0)
+        assert cur == 49_997
+
+    assert _p95(inv_state_ms) < 0.5, f"50k inverted active_states_at p95={_p95(inv_state_ms):.3f}ms"
+    assert _p95(inv_cursor_ms) < 0.5, f"50k inverted cursor_row p95={_p95(inv_cursor_ms):.3f}ms"
+    inv_store.detach()
+
+
+def test_f10_add_frame_indexes_supports_five_field_media_rows():
+    class _StubMediaWindow:
+        def __init__(self) -> None:
+            self.observationId = "obs_m"
+            self.playerType = cfg.MEDIA
+            self.pj = {
+                cfg.OBSERVATIONS: {
+                    "obs_m": {
+                        cfg.TYPE: cfg.MEDIA,
+                        cfg.EVENTS: [[dec("1.000"), "Alice", "Walk", "", "five fields"]],
+                    }
+                }
+            }
+            self.reloaded = False
+
+        def getLaps(self) -> dec:
+            return dec("0.000")
+
+        def seek_mediaplayer(self, _t: dec) -> int:
+            return 0
+
+        def get_frame_index(self) -> int:
+            return 42
+
+        def load_tw_events(self, _obs_id: str) -> None:
+            self.reloaded = True
+
+    win = _StubMediaWindow()
+    store = event_store.EventStore.for_observation(win.pj, "obs_m")
+    event_operations.add_frame_indexes(win)
+    assert win.reloaded is True
+    assert store.events == [[dec("1.000"), "Alice", "Walk", "", "five fields", 42]]
+    store.detach()

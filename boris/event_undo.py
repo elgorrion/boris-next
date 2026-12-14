@@ -25,6 +25,9 @@ def has_undo_stack(window: Any) -> bool:
 def _apply_delta(store: event_store_mod.EventStore, to_remove: tuple[DeltaRow, ...], to_insert: tuple[DeltaRow, ...]) -> None:
     if not to_remove and not to_insert:
         return
+    if len(to_remove) == len(store.events) and to_remove and to_remove[0][0] == 0 and to_remove[-1][0] == len(store.events) - 1:
+        store.replace_all([row[:] for _, row in to_insert])
+        return
     if 1 <= len(to_remove) <= 64 and len(to_remove) == len(to_insert) and all(r[0] == i[0] for r, i in zip(to_remove, to_insert)):
         for idx, row in to_insert:
             store.replace(idx, row[:])
@@ -91,7 +94,8 @@ def init_undo_stack(window: Any) -> QUndoStack:
     stack = QUndoStack(window)
     stack.setUndoLimit(max(DEFAULT_UNDO_LIMIT, cfg.MAX_UNDO_QUEUE))
     window.undo_stack = stack
-    window._project_dirty_before_undo = False
+    window._undo_external_dirty = False
+    window._undo_recording_depth = 0
     if hasattr(window, "actionUndo"):
         window.actionUndo.setShortcut(QKeySequence("Ctrl+Z"))
         window.actionUndo.setEnabled(False)
@@ -124,7 +128,7 @@ def init_undo_stack(window: Any) -> QUndoStack:
     def _sync_clean(is_clean: bool) -> None:
         if (win := win_ref()) is None:
             return
-        win.projectChanged = bool(getattr(win, "_project_dirty_before_undo", False) or not is_clean)
+        win.projectChanged = bool(getattr(win, "_undo_external_dirty", False) or not is_clean)
         if getattr(win, "project", False) and getattr(win, "pj", None):
             menu_options.update_windows_title(win)
 
@@ -137,7 +141,7 @@ def init_undo_stack(window: Any) -> QUndoStack:
 
 
 def reset_undo_stack(window: Any) -> None:
-    window._project_dirty_before_undo = bool(getattr(window, "projectChanged", False))
+    window._undo_external_dirty = bool(getattr(window, "projectChanged", False))
     if isinstance(stack := getattr(window, "undo_stack", None), QUndoStack):
         stack.clear()
         stack.setClean()
@@ -147,9 +151,23 @@ def reset_undo_stack(window: Any) -> None:
 
 
 def mark_undo_clean(window: Any) -> None:
-    window._project_dirty_before_undo = False
+    window._undo_external_dirty = False
     if isinstance(stack := getattr(window, "undo_stack", None), QUndoStack):
         stack.setClean()
+
+
+def mark_external_dirty(window: Any) -> None:
+    window._undo_external_dirty = True
+    window.projectChanged = True
+
+
+def mark_undoable_change(window: Any) -> None:
+    depth = getattr(window, "_undo_recording_depth", 0)
+    window._undo_recording_depth = depth + 1
+    try:
+        window.project_changed()
+    finally:
+        window._undo_recording_depth = depth
 
 
 def push_delta(window: Any, description: str, *, removed: Sequence[DeltaRow] = (), inserted: Sequence[DeltaRow] = ()) -> bool:
@@ -168,6 +186,8 @@ def _delta_from_change(change: event_store_mod.EventChange) -> tuple[tuple[Delta
         return ((change.indices[0], change.old_rows[0][:]),), ((change.indices[1], change.new_rows[0][:]),)
     if change.kind == "delete":
         return tuple((idx, row[:]) for idx, row in zip(change.indices, change.old_rows)), ()
+    if change.kind == "reset" and (change.old_rows or change.new_rows):
+        return tuple((i, r[:]) for i, r in enumerate(change.old_rows)), tuple((i, r[:]) for i, r in enumerate(change.new_rows))
     return None
 
 
@@ -187,9 +207,12 @@ def capture_deltas(window: Any, store: event_store_mod.EventStore, description: 
             deltas.append(delta)
 
     store.add_listener(_on_change)
+    depth = getattr(window, "_undo_recording_depth", 0)
+    window._undo_recording_depth = depth + 1
     try:
         yield
     finally:
+        window._undo_recording_depth = depth
         store.remove_listener(_on_change)
         if deltas and not had_reset:
             obs_id = window.observationId

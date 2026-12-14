@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import copy
 import gc
+import sys
 import tracemalloc
 from decimal import Decimal as dec
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pandas as pd
 from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtGui import QKeyEvent, QKeySequence
 
@@ -19,7 +21,7 @@ from boris import (
     event_operations,
     event_store,
     event_undo,
-    events_table_model,
+    import_observations,
     observation_operations,
     project_functions,
     state_events,
@@ -485,10 +487,11 @@ def test_clean_state_ui_actions_shortcuts_and_stack_clearing(qapp, tmp_path: Pat
 
 def test_undo_redo_zero_leaks_on_teardown(qapp):
     gc.collect()
+    etm = sys.modules.get("boris.events_table_model")
     base_stores = event_store.active_store_count()
     base_wins = sum(isinstance(o, core.MainWindow) for o in gc.get_objects())
-    base_models = sum(isinstance(o, events_table_model.EventsTableModel) for o in gc.get_objects())
-    base_proxies = sum(isinstance(o, events_table_model.EventsFilterProxyModel) for o in gc.get_objects())
+    base_models = sum(isinstance(o, etm.EventsTableModel) for o in gc.get_objects()) if etm is not None else 0
+    base_proxies = sum(isinstance(o, etm.EventsFilterProxyModel) for o in gc.get_objects()) if etm is not None else 0
 
     screen_conns: list[object] = []
 
@@ -525,7 +528,150 @@ def test_undo_redo_zero_leaks_on_teardown(qapp):
     del win
     gc.collect()
 
+    etm = sys.modules.get("boris.events_table_model")
     assert event_store.active_store_count() == base_stores
     assert sum(isinstance(o, core.MainWindow) for o in gc.get_objects()) == base_wins
-    assert sum(isinstance(o, events_table_model.EventsTableModel) for o in gc.get_objects()) == base_models
-    assert sum(isinstance(o, events_table_model.EventsFilterProxyModel) for o in gc.get_objects()) == base_proxies
+    if etm is not None:
+        assert sum(isinstance(o, etm.EventsTableModel) for o in gc.get_objects()) == base_models
+        assert sum(isinstance(o, etm.EventsFilterProxyModel) for o in gc.get_objects()) == base_proxies
+
+
+def test_f1_external_dirty_eof_autostop_live_restart_and_import(qapp):
+    ev_call = {cfg.TYPE: cfg.POINT_EVENT, cfg.BEHAVIOR_CODE: "Call", cfg.SUBJECT: "Alice", cfg.MODIFIERS: {}, cfg.EXCLUDED: "", cfg.COMMENT: ""}
+
+    # (1) Project name change + event edit + Undo keeps projectChanged == True
+    win = _build_window(qapp, [[dec("1.000"), "Alice", "Call", "", "a"]])
+    try:
+        assert write_event.write_event(win, ev_call, dec("2.000")) == 0
+        win.pj[cfg.PROJECT_NAME] = "renamed_project"
+        win.project_changed()
+        event_operations.undo_event_operation(win)
+        assert win.pj[cfg.PROJECT_NAME] == "renamed_project"
+        assert win.undo_stack.isClean() is True
+        assert win.projectChanged is True
+    finally:
+        _teardown_window(qapp, win)
+
+    # (2) mpv_eof_reached auto-stop is recorded in undo history and preserves dirty state
+    win = _build_window(qapp, [[dec("1.000"), "Alice", "Rest", "", "", cfg.NA]])
+    try:
+        win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.TYPE] = cfg.MEDIA
+        win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.CLOSE_BEHAVIORS_BETWEEN_VIDEOS] = True
+        win.playerType = cfg.MEDIA
+        win.state_behaviors_codes = ["Rest", "Move"]
+        win.dw_player = [
+            SimpleNamespace(
+                player=SimpleNamespace(eof_reached=True, core_idle=True, playlist_pos=0, playlist=[{"filename": "clip.mp4"}]),
+                cumul_media_durations_sec=[dec("0.000"), dec("10.000")],
+            )
+        ]
+        win.pause_video = lambda: None
+        win.update_visualizations = lambda: None
+        ev_media = {**ev_call, cfg.FRAME_INDEX: cfg.NA}
+        assert write_event.write_event(win, ev_media, dec("5.000")) == 0
+        assert win.undo_stack.count() == 1
+        win.mpv_eof_reached()
+        assert win.undo_stack.count() == 2
+        assert [r[0] for r in win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]] == [dec("1.000"), dec("5.000"), dec("10.000")]
+        event_operations.undo_event_operation(win)
+        assert [r[0] for r in win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]] == [dec("1.000"), dec("5.000")]
+        assert win.projectChanged is True
+        event_operations.undo_event_operation(win)
+        assert [r[0] for r in win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]] == [dec("1.000")]
+        assert win.projectChanged is False
+    finally:
+        _teardown_window(qapp, win)
+
+    # (3) LIVE restart clear resets undo stack so Undo never raises IndexError
+    win = _build_window(qapp, [[dec("1.000"), "Alice", "Call", "", "a"]])
+    try:
+        win.liveObservationStarted = False
+        assert write_event.write_event(win, ev_call, dec("2.000")) == 0
+        assert win.undo_stack.count() == 1
+        with patch.object(core.dialog, "MessageDialog", return_value=cfg.YES):
+            win.start_live_observation()
+        win.live_timer.stop()
+        assert win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS] == []
+        assert win.undo_stack.count() == 0
+        assert not win.undo_stack.canUndo()
+        assert win.projectChanged is True
+        event_operations.undo_event_operation(win)
+    finally:
+        _teardown_window(qapp, win)
+
+    # (4) Spreadsheet import into active observation resets stack and marks project dirty
+    win = _build_window(qapp, [[dec("1.000"), "Alice", "Call", "", "a"]])
+    try:
+        assert write_event.write_event(win, ev_call, dec("2.000")) == 0
+        df = pd.DataFrame([{"TIME": dec("3.000"), "SUBJECT": "Alice", "CODE": "Call", "MODIFIER": "", "COMMENT": "imp"}])
+        with (
+            patch.object(import_observations.pd, "read_excel", return_value=df),
+            patch.object(import_observations.QMessageBox, "information", return_value=None),
+        ):
+            import_observations.load_observations_from_spreadsheet(win, "dummy.xlsx")
+        assert len(win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]) == 3
+        assert win.undo_stack.count() == 0
+        assert win.projectChanged is True
+    finally:
+        _teardown_window(qapp, win)
+
+
+def test_f2_unsorted_images_timed_and_live_exact_undo_redo_order(qapp):
+    # (1) Canonical images_timed rows [1, 0, 2] -> sorted insert [0, 1, 2, 3] -> Undo [1, 0, 2]
+    fixture = Path(__file__).resolve().parent / "files" / "interchange" / "canonical_images_v86.boris"
+    _, _, pj_img, msg = project_functions.open_project_json(str(fixture))
+    assert msg == ""
+    orig_rows = [r[:] for r in pj_img[cfg.OBSERVATIONS]["images_timed"][cfg.EVENTS]]
+    assert [r[5] for r in orig_rows] == [1, 0, 2]
+
+    win = _build_window(qapp, [])
+    try:
+        win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.TYPE] = cfg.IMAGES
+        win.playerType = cfg.IMAGES
+        store = event_store.EventStore(orig_rows, cfg.IMAGES)
+        win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS] = store.events
+        event_undo.reset_undo_stack(win)
+        with event_undo.capture_deltas(win, store, "insert image"):
+            store.insert([dec("4.000"), "alpha", "jump", "", "", 3, "img_003.jpg"], keep_sorted=True)
+        assert [r[5] for r in store.events] == [0, 1, 2, 3]
+        event_operations.undo_event_operation(win)
+        assert [r[5] for r in store.events] == [1, 0, 2]
+        assert win.undo_stack.isClean() is True
+        event_operations.redo_event_operation(win)
+        assert [r[5] for r in store.events] == [0, 1, 2, 3]
+        store.detach()
+    finally:
+        _teardown_window(qapp, win)
+
+    # (2) Unsorted LIVE [3, 1] + write_event(2) -> Undo [3, 1] -> Redo [1, 2, 3]
+    win = _build_window(qapp, [[dec("3.000"), "Alice", "Call", "", "a"], [dec("1.000"), "Alice", "Call", "", "b"]])
+    try:
+        ev = {cfg.TYPE: cfg.POINT_EVENT, cfg.BEHAVIOR_CODE: "Call", cfg.SUBJECT: "Alice", cfg.MODIFIERS: {}, cfg.EXCLUDED: "", cfg.COMMENT: "c"}
+        assert write_event.write_event(win, ev, dec("2.000")) == 0
+        assert [r[0] for r in win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]] == [dec("1.000"), dec("2.000"), dec("3.000")]
+        event_operations.undo_event_operation(win)
+        assert [r[0] for r in win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]] == [dec("3.000"), dec("1.000")]
+        assert win.projectChanged is False
+        event_operations.redo_event_operation(win)
+        assert [r[0] for r in win.pj[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS]] == [dec("1.000"), dec("2.000"), dec("3.000")]
+    finally:
+        _teardown_window(qapp, win)
+
+
+def test_f9_undo_and_redo_refresh_active_state_display(qapp):
+    win = _build_window(qapp, [])
+    try:
+        ev_state = {cfg.TYPE: cfg.STATE_EVENT, cfg.BEHAVIOR_CODE: "Rest", cfg.SUBJECT: "Alice", cfg.MODIFIERS: {}, cfg.EXCLUDED: "", cfg.COMMENT: ""}
+        assert write_event.write_event(win, ev_state, dec("1.000")) == 0
+        assert win.currentStates["0"] == ["Rest ()"]
+        assert "Rest ()" in win.lbCurrentStates.text()
+
+        event_operations.undo_event_operation(win)
+        assert win.currentStates["0"] == []
+        assert "Rest" not in win.lbCurrentStates.text()
+
+        event_operations.redo_event_operation(win)
+        assert win.currentStates["0"] == ["Rest ()"]
+        assert "Rest ()" in win.lbCurrentStates.text()
+    finally:
+        _teardown_window(qapp, win)

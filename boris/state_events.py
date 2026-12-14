@@ -138,24 +138,17 @@ def fix_unpaired_events(self, silent_mode: bool = False):
                 self.seek_mediaplayer(mem_time)
 
             store = event_store.for_window(self)
-            inserted_indices = store.insert_many(events_to_add, keep_sorted=True)
-            event_undo.push_delta(
-                self,
-                "'Fix unpaired state events'",
-                inserted=sorted((idx, store.events[idx][:]) for idx in inserted_indices),
-            )
-            self.project_changed()
+            with event_undo.capture_deltas(self, store, "'Fix unpaired state events'"):
+                inserted_indices = store.insert_many(events_to_add, keep_sorted=True)
+                self.project_changed()
             self.load_tw_events(self.observationId)
 
-            index = self.tv_events.model().index(
-                [
-                    event_idx
-                    for event_idx, event in enumerate(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS])
-                    if event[cfg.PJ_OBS_FIELDS[self.playerType][cfg.TIME]] == fix_at_time
-                ][0],
-                0,
-            )
-            self.tv_events.scrollTo(index, QAbstractItemView.EnsureVisible)
+            if inserted_indices and self.tv_events.model() is not None:
+                src_row = min(inserted_indices)
+                tv_row = self.map_event_idx_to_tv_row(src_row) if hasattr(self, "map_event_idx_to_tv_row") else src_row
+                if tv_row >= 0:
+                    index = self.tv_events.model().index(tv_row, 0)
+                    self.tv_events.scrollTo(index, QAbstractItemView.EnsureVisible)
 
     # selected observations
     else:
@@ -186,6 +179,8 @@ def fix_unpaired_events(self, silent_mode: bool = False):
                         store.replace_all(events_backup)
                     else:
                         out += f"<b>{obs_id}</b><br>"
+                        if obs_id == getattr(self, "observationId", ""):
+                            event_undo.reset_undo_stack(self)
                         self.project_changed()
         if out:
             out = "The following observations were modified to fix the unpaired state events:<br><br>" + out

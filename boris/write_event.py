@@ -452,18 +452,29 @@ def write_event(self, event: dict, mem_time: dec) -> int:
             new_row.append(frame_idx)
         elif obs_type == cfg.IMAGES:
             new_row.extend((image_idx, image_path))
+        old_row_idx = event["row"] if editing_event else -1
+        was_selected = False
+        if editing_event and (tv := getattr(self, "tv_events", None)) is not None and (sel := tv.selectionModel()) is not None:
+            old_tv = self.map_event_idx_to_tv_row(old_row_idx) if hasattr(self, "map_event_idx_to_tv_row") else old_row_idx
+            was_selected = old_tv >= 0 and sel.isRowSelected(old_tv)
         if obs_type in (cfg.MEDIA, cfg.LIVE, cfg.IMAGES):
             if editing_event:
-                store.replace(event["row"], new_row, keep_sorted=True)
+                event["row"] = store.replace(old_row_idx, new_row, keep_sorted=True)
             else:
                 store.insert(new_row, keep_sorted=True)
 
     # reload all events in tw
     self.load_tw_events(self.observationId)
 
-    self.project_changed()
+    event_undo.mark_undoable_change(self)
 
-    self.get_events_current_row()
+    if editing_event:
+        if was_selected and event["row"] != old_row_idx and (tv := getattr(self, "tv_events", None)) is not None:
+            new_tv = self.map_event_idx_to_tv_row(event["row"]) if hasattr(self, "map_event_idx_to_tv_row") else event["row"]
+            if new_tv >= 0:
+                tv.selectRow(new_tv)
+    else:
+        self.get_events_current_row()
 
     # index of current subject selected by observer
     subject_idx = self.subject_name_index[self.currentSubject] if self.currentSubject else ""

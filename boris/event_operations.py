@@ -251,10 +251,35 @@ def fill_events_undo_list(self, operation_description: str) -> None:
         self.undo_description.popleft()
 
 
+def _refresh_active_states(self) -> None:
+    if not getattr(self, "observationId", "") or not hasattr(self, "getLaps") or not hasattr(self, "pj"):
+        return
+    obs = self.pj.get(cfg.OBSERVATIONS, {}).get(self.observationId)
+    if obs is None:
+        return
+    time_pos = self.getLaps()
+    if obs.get(cfg.TYPE) == cfg.IMAGES and hasattr(self, "image_idx") and isinstance(time_pos, dec) and time_pos.is_nan():
+        time_pos = dec(self.image_idx)
+    self.currentStates = util.get_current_states_modifiers_by_subject(
+        getattr(self, "state_behaviors_codes", []),
+        obs[cfg.EVENTS],
+        dict(self.pj.get(cfg.SUBJECTS, {}), **{"": {"name": ""}}),
+        time_pos,
+        include_modifiers=True,
+    )
+    current_subj = getattr(self, "currentSubject", "")
+    subject_idx = getattr(self, "subject_name_index", {}).get(current_subj, "") if current_subj else ""
+    if hasattr(self, "lbCurrentStates"):
+        self.lbCurrentStates.setText(f"Observed behaviors: {', '.join(self.currentStates.get(subject_idx, ()))}")
+    if hasattr(self, "show_current_states_in_subjects_table"):
+        self.show_current_states_in_subjects_table()
+
+
 def _finish_undo_redo(self, message: str) -> None:
     self.statusbar.showMessage(message, 5000)
     logger.debug(message)
     self.load_tw_events(self.observationId)
+    _refresh_active_states(self)
     if hasattr(self, "update_realtime_plot"):
         self.update_realtime_plot(force_plot=True)
 
@@ -326,7 +351,7 @@ def delete_all_events(self):
 
         self.update_realtime_plot(force_plot=True)
 
-        self.project_changed()
+        event_undo.mark_undoable_change(self)
         self.load_tw_events(self.observationId)
 
 
@@ -356,7 +381,7 @@ def delete_selected_events(self):
 
         self.update_realtime_plot(force_plot=True)
 
-        self.project_changed()
+        event_undo.mark_undoable_change(self)
         self.load_tw_events(self.observationId)
 
 
@@ -699,7 +724,7 @@ def edit_event(self):
     flag_ok = False  # for looping until event is OK or Cancel pressed
     while True:
         if edit_window.exec():  # button OK
-            self.project_changed()
+            event_undo.mark_undoable_change(self)
 
             new_time = edit_window.time_widget.get_time()
 
@@ -742,11 +767,14 @@ def edit_event(self):
 
                         r = write_event.write_event(self, event, new_time)
 
-                        # scroll tv events
-                        tv_row = self.map_event_idx_to_tv_row(pj_event_idx) if hasattr(self, "map_event_idx_to_tv_row") else pj_event_idx
+                        # scroll tv events to updated row index
+                        target_idx = event["row"]
+                        tv_row = self.map_event_idx_to_tv_row(target_idx) if hasattr(self, "map_event_idx_to_tv_row") else target_idx
                         if tv_row >= 0 and self.tv_events.model() is not None:
                             index = self.tv_events.model().index(tv_row, 0)
                             self.tv_events.scrollTo(index, QAbstractItemView.ScrollHint.EnsureVisible)
+                            if target_idx != pj_event_idx:
+                                self.tv_events.selectRow(tv_row)
 
                         if r == 1:  # same event already present
                             continue
@@ -859,7 +887,6 @@ def edit_time_selected_events(self):
             elif len(updated) == 5:
                 updated.append(frame_idx)
         updated_rows.append(updated)
-        self.project_changed()
 
     if self.playerType == cfg.MEDIA:
         self.seek_mediaplayer(mem_time)
@@ -880,6 +907,8 @@ def edit_time_selected_events(self):
         if before is not None:
             diff = [(i, before[i], store.events[i][:]) for i in range(len(before)) if before[i] != store.events[i]]
             event_undo.push_delta(self, "'Edit time'", removed=[(i, o) for i, o, _ in diff], inserted=[(i, n) for i, _, n in diff])
+    if updated_rows:
+        event_undo.mark_undoable_change(self)
     self.load_tw_events(self.observationId)
     self.update_realtime_plot(force_plot=True)
 
@@ -960,15 +989,10 @@ def paste_clipboard_to_events(self):
 
         rows_to_add.append(event)
 
-        self.project_changed()
-
     if rows_to_add:
-        inserted_indices = store.insert_many(rows_to_add, keep_sorted=True)
-        event_undo.push_delta(
-            self,
-            "'Paste events'",
-            inserted=sorted((idx, store.events[idx][:]) for idx in inserted_indices),
-        )
+        with event_undo.capture_deltas(self, store, "'Paste events'"):
+            store.insert_many(rows_to_add, keep_sorted=True)
+            self.project_changed()
     else:
         store.sort()
     self.load_tw_events(self.observationId)
@@ -1007,6 +1031,8 @@ def add_frame_indexes(self):
             if not self.seek_mediaplayer(event[0]):
                 time.sleep(0.1)
                 updated = list(event)
+                if len(updated) <= frame_col:
+                    updated.extend([cfg.NA] * (frame_col - len(updated) + 1))
                 updated[frame_col] = self.get_frame_index()
                 store.replace(idx, updated)
 

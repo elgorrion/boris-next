@@ -509,6 +509,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
         project was changed
         """
+        if not getattr(self, "_undo_recording_depth", 0):
+            event_undo.mark_external_dirty(self)
         self.projectChanged = True
         menu_options.update_windows_title(self)
 
@@ -3636,6 +3638,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]:
                 if dialog.MessageDialog(cfg.programName, "Delete the current events?", (cfg.YES, cfg.NO)) == cfg.YES:
                     event_store_mod.for_window(self).replace_all([])
+                    event_undo.reset_undo_stack(self)
+                    event_undo.mark_external_dirty(self)
                 self.project_changed()
                 self.load_tw_events(self.observationId)
 
@@ -4378,23 +4382,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         ):
             min_ = self.dw_player[0].cumul_media_durations_sec[self.dw_player[0].player.playlist_pos - 1]
             max_ = self.dw_player[0].cumul_media_durations_sec[self.dw_player[0].player.playlist_pos]
-
-            events = [event for event in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS] if min_ <= event[0] < max_]
-
-            time_to_stop = self.dw_player[0].cumul_media_durations_sec[self.dw_player[0].player.playlist_pos] - dec("0.001")
-
-            events_to_add = project_functions.fix_unpaired_state_events2(self.pj[cfg.ETHOGRAM], events, time_to_stop)
-
-            if events_to_add:
-                self.statusbar.showMessage("The media changed. Some ongoing state events were stopped automatically", 0)
-
-                event_store_mod.for_window(self).insert_many(events_to_add, keep_sorted=True)
-                self.project_changed()
-
-                self.load_tw_events(self.observationId)
-
+            time_to_stop = max_ - dec("0.001")
+            if self._auto_stop_unpaired_states(
+                min_, max_, time_to_stop, "The media changed. Some ongoing state events were stopped automatically"
+            ):
                 self.pause_video()
-
                 self.update_visualizations()
 
         self.mem_media_name = current_media_name
@@ -4447,6 +4439,26 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             if scroll_slider and not self.user_move_slider and current_media_time_pos is not None and current_media_duration is not None:
                 self.video_slider.setValue(round(current_media_time_pos / current_media_duration * (cfg.SLIDER_MAXIMUM - 1)))
 
+    def _auto_stop_unpaired_states(self, min_time, max_time, time_to_stop, status_msg: str) -> bool:
+        """Close ongoing state events in [min_time, max_time) via EventStore and record undo deltas."""
+        store = event_store_mod.for_window(self)
+        state_codes = getattr(self, "state_behaviors_codes", None) or [
+            v[cfg.BEHAVIOR_CODE] for v in self.pj[cfg.ETHOGRAM].values() if v.get(cfg.TYPE) in cfg.STATE_EVENT_TYPES
+        ]
+        unpaired = store.unpaired_states_in_range(state_codes, min_time, max_time)
+        if not unpaired:
+            return False
+        events_to_add = [
+            [time_to_stop, subj, code, mod, "Event automatically added by the fix unpaired state events function", cfg.NA]
+            for subj, code, mod in unpaired
+        ]
+        self.statusbar.showMessage(status_msg, 0)
+        with event_undo.capture_deltas(self, store, "Auto-stop state event"):
+            store.insert_many(events_to_add, keep_sorted=True)
+            self.project_changed()
+        self.load_tw_events(self.observationId)
+        return True
+
     def mpv_eof_reached(self):
         """
         mpv file or playlist is at end
@@ -4467,21 +4479,10 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                     self.lb_player_status.setText("End of playlist reached")
 
                     min_ = self.dw_player[0].cumul_media_durations_sec[self.dw_player[0].player.playlist_pos]
-
-                    events = [event for event in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS] if min_ <= event[0]]
-
                     time_to_stop = self.dw_player[0].cumul_media_durations_sec[-1]
-
-                    events_to_add = project_functions.fix_unpaired_state_events2(self.pj[cfg.ETHOGRAM], events, time_to_stop)
-
-                    if events_to_add:
-                        self.statusbar.showMessage("The playlist has finished. Some ongoing state events were stopped automatically", 0)
-
-                        event_store_mod.for_window(self).insert_many(events_to_add, keep_sorted=True)
-                        self.project_changed()
-
-                        self.load_tw_events(self.observationId)
-
+                    if self._auto_stop_unpaired_states(
+                        min_, None, time_to_stop, "The playlist has finished. Some ongoing state events were stopped automatically"
+                    ):
                         self.update_visualizations()
 
     def load_behaviors_in_twEthogram(self, behaviors_to_show: list) -> None:

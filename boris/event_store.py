@@ -60,31 +60,23 @@ def _match_key(value: Any, sample: Any) -> Any:
     return value
 
 
-def _bin_closed_spans(ts: list[Any], lo_c: int, hi_c: int, view_start: Any, view_end: Any, max_bins: int) -> list[tuple[Any, Any, bool]]:
-    v0, v1 = float(view_start), float(view_end)
+def _bin_closed_spans(ts_f: list[float], lo_c: int, hi_c: int, v0: float, v1: float, max_bins: int) -> list[tuple[Any, Any, bool]]:
     if (span := v1 - v0) <= 0.0:
         return []
     n_bins = max(1, int(max_bins))
     bin_w, inv_bin_w, last_b = span / n_bins, n_bins / span, n_bins - 1
-    use_dec = isinstance(ts[0], dec)
-    d0 = _match_key(view_start, ts[0]) if use_dec else None
-    d_bin = ((_match_key(view_end, ts[0]) - d0) / n_bins) if use_dec else None
-    if use_dec and (q_bin := d_bin.quantize(dec("0.000001"))) > 0:
-        d_bin = q_bin
-    d_cur = d0
-
     spans: list[tuple[Any, Any, bool]] = []
     b, cur, run_start, run_end, _bisect = 0, lo_c, None, 0.0, bisect_left
     while b < n_bins:
         b_start, b_end = v0 + b * bin_w, v1 if b == last_b else v0 + (b + 1) * bin_w
-        idx = cur = _bisect(ts, d_cur if use_dec else b_start, cur, hi_c)
-        if idx & 1 or (idx < hi_c and (next_t := float(ts[idx])) <= b_end):
-            end_t = float(ts[idx if (idx & 1) else idx + 1])
+        idx = cur = _bisect(ts_f, b_start, cur, hi_c)
+        if idx & 1 or (idx < hi_c and (next_t := ts_f[idx]) <= b_end):
+            end_t = ts_f[idx if (idx & 1) else idx + 1]
             eb = last_b if end_t >= v1 else int((end_t - v0) * inv_bin_w)
             end_b = b if eb < b else min(eb, last_b)
             if run_start is None:
                 run_start = b_start
-            run_end, nxt_b = v1 if end_b == last_b else v0 + (end_b + 1) * bin_w, end_b + 1
+            run_end, b = v1 if end_b == last_b else v0 + (end_b + 1) * bin_w, end_b + 1
         elif idx >= hi_c:
             break
         else:
@@ -92,41 +84,24 @@ def _bin_closed_spans(ts: list[Any], lo_c: int, hi_c: int, view_start: Any, view
                 spans.append((run_start, run_end, False))
                 run_start = None
             nb = int((next_t - v0) * inv_bin_w)
-            nxt_b = nb if nb > b else b + 1
-        if use_dec:
-            d_cur = (d_cur + d_bin) if nxt_b == b + 1 else (d0 + d_bin * nxt_b)
-        b = nxt_b
+            b = nb if nb > b else b + 1
     if run_start is not None:
         spans.append((run_start, run_end, False))
     return spans
 
 
-def _bin_point_timestamps(ts: list[Any], lo: int, hi: int, view_start: Any, view_end: Any, max_bins: int) -> list[Any]:
-    v0, v1 = float(view_start), float(view_end)
+def _bin_point_timestamps(ts_f: list[float], ts_orig: list[Any], lo: int, hi: int, v0: float, v1: float, max_bins: int) -> list[Any]:
     if (span := v1 - v0) <= 0.0:
-        return [ts[lo]] if lo < hi else []
+        return [ts_orig[lo]] if lo < hi else []
     n_bins = max(1, int(max_bins))
     bin_w, inv_bin_w, last_b = span / n_bins, n_bins / span, n_bins - 1
-    use_dec = isinstance(ts[lo], dec)
-    d0 = _match_key(view_start, ts[lo]) if use_dec else None
-    d_bin = ((_match_key(view_end, ts[lo]) - d0) / n_bins) if use_dec else None
-    if use_dec and (q_bin := d_bin.quantize(dec("0.000001"))) > 0:
-        d_bin = q_bin
-
-    out, cur, prev_b, d_next, _bisect = [], lo, -1, d0, bisect_left
+    out, cur, _bisect = [], lo, bisect_left
     while cur < hi:
-        t = ts[cur]
-        out.append(t)
-        b = max(int((float(t) - v0) * inv_bin_w), 0)
+        out.append(ts_orig[cur])
+        b = max(int((ts_f[cur] - v0) * inv_bin_w), 0)
         if b >= last_b:
             break
-        next_b = b + 1
-        if use_dec:
-            d_next = (d_next + d_bin) if next_b == prev_b + 1 else (d0 + d_bin * next_b)
-            prev_b = next_b
-            cur = _bisect(ts, d_next, cur + 1, hi)
-        else:
-            cur = _bisect(ts, v0 + next_b * bin_w, cur + 1, hi)
+        cur = _bisect(ts_f, v0 + (b + 1) * bin_w, cur + 1, hi)
     return out
 
 
@@ -248,7 +223,7 @@ class EventStore:
         "_registered_id", "_revision", "_sig", "_state_key_col", "_state_keys", "_state_prefix_max",
         "_state_sorted", "_subj_code_mod_times", "_subj_code_times", "_time_sorted", "_times",
         "_unsorted_has_skipped", "_unsorted_ready", "_unsorted_scmt", "_unsorted_sct",
-        "_unsorted_time_scmt", "_weak_self",
+        "_unsorted_time_scmt", "_weak_self", "_float_cache_rev", "_lane_float_cache",
     )
 
     def __init__(self, events: list[list[Any]], obs_type: str = cfg.LIVE) -> None:
@@ -266,6 +241,7 @@ class EventStore:
         self._subj_code_times, self._subj_code_mod_times = {}, {}
         self._unsorted_sct, self._unsorted_scmt, self._unsorted_time_scmt = {}, {}, None
         self._first_row, self._event_key_counts = {}, {}
+        self._float_cache_rev, self._lane_float_cache = -1, {}
         self._registered_id = self._weak_self = None
         self._register()
         self.rebuild_indices(bump_revision=False)
@@ -419,6 +395,7 @@ class EventStore:
         self._subj_code_times, self._subj_code_mod_times = {}, {}
         self._unsorted_sct, self._unsorted_scmt, self._unsorted_time_scmt = {}, {}, None
         self._first_row, self._event_key_counts = {}, {}
+        self._lane_float_cache.clear()
         self._state_prefix_max, self._cursor_xs, self._cursor_vals = [], [], []
 
         if not events:
@@ -1093,6 +1070,15 @@ class EventStore:
             ts.sort()
         return list(grouped.items())
 
+    def _lane_floats(self, ts: list[Any]) -> list[float]:
+        if self._float_cache_rev != self._revision:
+            self._lane_float_cache.clear()
+            self._float_cache_rev = self._revision
+        tid = id(ts)
+        if (ts_f := self._lane_float_cache.get(tid)) is None:
+            ts_f = self._lane_float_cache[tid] = [float(x) for x in ts]
+        return ts_f
+
     def visible_state_spans(
         self, state_codes: Iterable[str], view_start: Any, view_end: Any, *, include_modifiers: bool = False, open_end_time: Any = None, max_bins: int = 0
     ) -> dict[tuple[str, str, str], list[tuple[Any, Any, bool]]]:
@@ -1101,7 +1087,7 @@ class EventStore:
         state_set = state_codes if isinstance(state_codes, (set, frozenset)) else set(state_codes)
         if not self._events or not state_set or not _is_orderable_number(view_start) or not _is_orderable_number(view_end) or view_end < view_start:
             return {}
-        out: dict[tuple[str, str, str], list[tuple[Any, Any, bool]]] = {}
+        v0, v1, out = float(view_start), float(view_end), {}
         for lane, ts in self._iter_lane_series(include_modifiers=include_modifiers):
             if lane[1] not in state_set or not ts:
                 continue
@@ -1110,7 +1096,7 @@ class EventStore:
             lo_c = bisect_left(ts, s_key, 0, k_closed)
             hi_c = bisect_right(ts, e_key, lo_c, k_closed)
             if max_bins > 0 and (hi_c - lo_c) > 2 * max_bins:
-                spans = _bin_closed_spans(ts, lo_c, hi_c, view_start, view_end, max_bins)
+                spans = _bin_closed_spans(self._lane_floats(ts), lo_c, hi_c, v0, v1, max_bins)
             else:
                 spans = [(ts[i], ts[i + 1], False) for i in range(lo_c - 1 if (lo_c & 1) else lo_c, hi_c, 2)]
             if k & 1:
@@ -1129,14 +1115,14 @@ class EventStore:
         state_set = state_codes if isinstance(state_codes, (set, frozenset)) else set(state_codes)
         if not self._events or not _is_orderable_number(view_start) or not _is_orderable_number(view_end) or view_end < view_start:
             return {}
-        out: dict[tuple[str, str, str], list[Any]] = {}
+        v0, v1, out = float(view_start), float(view_end), {}
         for lane, ts in self._iter_lane_series(include_modifiers=include_modifiers):
             if lane[1] in state_set or not ts:
                 continue
             sample = ts[0]
             lo = bisect_left(ts, _match_key(view_start, sample))
             hi = bisect_right(ts, _match_key(view_end, sample), lo)
-            out[lane] = _bin_point_timestamps(ts, lo, hi, view_start, view_end, max_bins) if (max_bins > 0 and (hi - lo) > 2 * max_bins) else ts[lo:hi]
+            out[lane] = _bin_point_timestamps(self._lane_floats(ts), ts, lo, hi, v0, v1, max_bins) if (max_bins > 0 and (hi - lo) > 2 * max_bins) else ts[lo:hi]
         return out
 
 

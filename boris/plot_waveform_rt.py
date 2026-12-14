@@ -69,7 +69,7 @@ class Plot_waveform_RT(QWidget):
         self.pyramid, self.frame_rate, self.media_length = None, 0, 0.0
         if not media_path or not Path(media_path).is_file():
             return {"error": f"File not found: {media_path}"}
-        info = self.loader.start(media_path, ffmpeg_bin or "ffmpeg", cache_dir=cache_dir, stream_idx=stream_idx)
+        info = self.loader.start(media_path, "" if ffmpeg_bin == "" else (ffmpeg_bin or "ffmpeg"), cache_dir=cache_dir, stream_idx=stream_idx)
         self.media_path = self.wav_file_path = str(media_path)
         if not info.has_audio:
             return {"error": f"unknown format for file {media_path}"}

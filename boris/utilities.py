@@ -30,7 +30,6 @@ import math
 import os
 import platform
 import re
-import socket
 import subprocess
 import sys
 import wave
@@ -51,14 +50,6 @@ from . import media_backend, version
 logger = logging.getLogger(__name__)
 
 
-def mpv_ipc_mode_required(argv=None) -> bool:
-    """
-    returns True if mpv must be used in IPC mode: requested by the user (-i/--ipc)
-    or libmpv not available on macOS
-    """
-    return media_backend.mpv_ipc_mode_required(argv)
-
-
 def is_subdir(a: Path, b: Path) -> bool:
     """
     Return True if directory A is inside directory B.
@@ -66,22 +57,6 @@ def is_subdir(a: Path, b: Path) -> bool:
     a = a.resolve()
     b = b.resolve()
     return a.is_relative_to(b)
-
-
-def test_mpv_ipc(socket_path: str = cfg.MPV_SOCKET) -> bool:
-    """
-    test if socket available
-    """
-    if not os.path.exists(socket_path):
-        return False
-
-    try:
-        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        client.connect(socket_path)
-        client.close()
-        return True
-    except Exception:  # noqa: BLE001
-        return False
 
 
 def require_optional_package(pkg: str, extra: str = "analysis", *, parent: Any = None, feature: str = "") -> Any:
@@ -132,35 +107,62 @@ def extract_exif_DateTimeOriginal(file_path: str) -> int:
     return -1
 
 
+def _parse_creation_time(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(str(raw).strip())
+    except ValueError:
+        return None
+    if parsed.year == 1904 and parsed.month == 1 and parsed.day == 1:
+        return None
+    return parsed.timestamp()
+
+
 def extract_video_creation_date(file_path: str, ffmpeg_bin: str = "ffmpeg") -> float | None:
-    """Return the media creation_time epoch timestamp via ffprobe (None if absent or 1904-01-01 default)."""
+    """Return the media creation_time epoch timestamp via ffprobe or ffmpeg -i fallback (None if absent or 1904-01-01)."""
     logger.debug(f"extract_video_creation_date for {file_path}")
     if not Path(file_path).is_file():
         logger.debug(f"{file_path} not found")
         return None
-    ffprobe_bin = ffmpeg_bin.replace("ffmpeg", "ffprobe") if ffmpeg_bin else "ffprobe"
-    if not Path(ffprobe_bin).is_file() and which(ffprobe_bin) is None:
-        ffprobe_bin = which("ffprobe") or ""
+    ffprobe_bin = ""
+    if ffmpeg_bin:
+        cand = ffmpeg_bin.replace("ffmpeg", "ffprobe")
+        if cand != ffmpeg_bin and (Path(cand).is_file() or which(cand) is not None):
+            ffprobe_bin = cand
     if not ffprobe_bin:
+        ffprobe_bin = which("ffprobe") or ""
+    if ffprobe_bin:
+        try:
+            proc = subprocess.run(
+                [ffprobe_bin, "-hide_banner", "-v", "error", "-print_format", "json", "-show_format", str(file_path)],
+                capture_output=True,
+                text=True,
+                shell=False,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                tags = (json.loads(proc.stdout).get("format") or {}).get("tags") or {}
+                raw = next((v for k, v in tags.items() if k.lower() == "creation_time" and v), None)
+                return _parse_creation_time(raw)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("ffprobe creation_time lookup failed for %s: %s", file_path, exc)
+    ff_bin = ffmpeg_bin if (ffmpeg_bin and (Path(ffmpeg_bin).is_file() or which(ffmpeg_bin) is not None)) else (which("ffmpeg") or "")
+    if not ff_bin:
+        ok, cand = check_ffmpeg_path()
+        ff_bin = cand if ok else ""
+    if not ff_bin:
         return None
     try:
         proc = subprocess.run(
-            [ffprobe_bin, "-hide_banner", "-v", "error", "-print_format", "json", "-show_format", str(file_path)],
+            [ff_bin, "-hide_banner", "-i", str(file_path)],
             capture_output=True,
             text=True,
             shell=False,
             check=False,
         )
-        if proc.returncode != 0 or not proc.stdout.strip():
-            return None
-        tags = (json.loads(proc.stdout).get("format") or {}).get("tags") or {}
-        raw = next((v for k, v in tags.items() if k.lower() == "creation_time" and v), None)
-        if not raw:
-            return None
-        parsed = datetime.datetime.fromisoformat(str(raw).strip())
-        if parsed.year == 1904 and parsed.month == 1 and parsed.day == 1:
-            return None
-        return parsed.timestamp()
+        m = re.search(r"^\s*creation_time\s*:\s*(.+)$", proc.stderr or "", re.IGNORECASE | re.MULTILINE)
+        return _parse_creation_time(m.group(1)) if m else None
     except Exception:  # noqa: BLE001
         return None
 
@@ -193,41 +195,13 @@ def extract_date_time_from_file_name(file_path: str) -> int | None:
 
 
 def mpv_lib_version(argv=None) -> tuple[str, str, str]:
-    """
-    Version of MPV library
-
-    Returns:
-        tuple[str, str, str]: MPV library version, library path, API version
-    """
-    if mpv_ipc_mode_required(argv):
-        return "MPV IPC mode", "", ""
-
-    mpv = media_backend.probe_mpv(allow_interactive_recovery=False)
-    if mpv is None:
-        return "Not found", "", ""
-
-    mpv_lib_file = ""
-    if sys.platform.startswith("linux") or sys.platform.startswith("darwin"):
-        mpv_lib_file = mpv.sofile
-    if sys.platform.startswith("win"):
-        mpv_lib_file = mpv.dll
-
-    return (".".join([str(x) for x in mpv._mpv_client_api_version()]), mpv_lib_file, mpv.MPV_VERSION)
-
-
-def python_mpv_script_version(argv=None) -> str:
-    """
-    version of python-mpv script
-    """
-    if mpv_ipc_mode_required(argv):
-        return "Not found"
-    mpv = media_backend.probe_mpv(allow_interactive_recovery=False)
-    if mpv is None:
-        return "Not found"
-    try:
-        return mpv.__version__
-    except Exception:  # noqa: BLE001
-        return "Not found"
+    """Return active media backend metadata as (backend_name, qt_media_backend, versions)."""
+    info = media_backend.backend_info()
+    return (
+        info["name"],
+        info["qt_media_backend"],
+        f"Qt {info['qt_version']} / PySide6 {info['pyside6_version']}",
+    )
 
 
 def error_info(exc_info: tuple) -> tuple:
@@ -965,53 +939,73 @@ def oriented_angle_trigo(B: tuple[float, float], A: tuple[float, float], C: tupl
 
 
 def mem_info():
-    """
-    get info about total mem, used mem and available mem using:
-       "free -m" command on Linux
-       "top -l 1 -s 0" command in MacOS
-       "systeminfo" command on Windows
-
-    Returns:
-        bool: True if error
-        dict: values ("total_memory", "used_memory", "free_memory")
-    """
+    """Return RAM stats (total_memory, used_memory, free_memory in MiB) without spawning subprocesses."""
 
     if sys.platform.startswith("linux"):
         try:
-            process = subprocess.run(["free", "-m"], stdout=subprocess.PIPE)
-            # out, err = process.communicate()
-            out = process.stdout
-            _, tot_mem, used_mem, _, _, _, available_mem = [x.decode("utf-8") for x in out.split(b"\n")[1].split(b" ") if x != b""]
+            info: dict[str, int] = {}
+            with open("/proc/meminfo", encoding="utf-8") as fh:
+                for line in fh:
+                    if ":" in line:
+                        key, rest = line.split(":", 1)
+                        parts = rest.split()
+                        if parts and parts[0].isdigit():
+                            info[key] = int(parts[0])
+            tot_mb = info["MemTotal"] // 1024
+            avail_mb = info.get("MemAvailable", info.get("MemFree", 0)) // 1024
             return False, {
-                "total_memory": int(tot_mem),
-                "used_memory": int(used_mem),
-                "free_memory": int(available_mem),
+                "total_memory": tot_mb,
+                "used_memory": max(0, tot_mb - avail_mb),
+                "free_memory": avail_mb,
             }
         except Exception:
             return True, {"msg": error_info(sys.exc_info())[0]}
 
     if sys.platform.startswith("darwin"):
         try:
-            output = subprocess.check_output(("top", "-l", "1", "-s", "0"))
-            r = [x.decode("utf-8") for x in output.split(b"\n") if b"PhysMem" in x][0].split(" ")
-            used_mem, free_mem = int(r[1].replace("M", "")), int(r[5].replace("M", ""))
-            return False, {"total_memory": used_mem + free_mem, "used_memory": used_mem, "free_memory": free_mem}
+            import ctypes
+            import ctypes.util
+
+            libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.dylib")
+            total = ctypes.c_uint64(0)
+            size = ctypes.c_size_t(ctypes.sizeof(total))
+            if libc.sysctlbyname(b"hw.memsize", ctypes.byref(total), ctypes.byref(size), None, 0) != 0:
+                total.value = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            free_pages = ctypes.c_uint64(0)
+            fsize = ctypes.c_size_t(ctypes.sizeof(free_pages))
+            free_bytes = (
+                free_pages.value * page_size
+                if libc.sysctlbyname(b"vm.page_free_count", ctypes.byref(free_pages), ctypes.byref(fsize), None, 0) == 0
+                else 0
+            )
+            tot_mb, free_mb = total.value // (1024 * 1024), free_bytes // (1024 * 1024)
+            return False, {"total_memory": tot_mb, "used_memory": max(0, tot_mb - free_mb), "free_memory": free_mb}
         except Exception:
             return True, {"msg": error_info(sys.exc_info())[0]}
 
     if sys.platform.startswith("win"):
         try:
-            output = subprocess.run(["wmic", "computersystem", "get", "TotalPhysicalMemory", "/", "Value"], stdout=subprocess.PIPE)
-            tot_mem = int(output.stdout.strip().split(b"=")[-1].decode("utf-8")) / 1024 / 1024
+            import ctypes
 
-            output = subprocess.run(["wmic", "OS", "get", "FreePhysicalMemory", "/", "Value"], stdout=subprocess.PIPE)
-            free_mem = int(output.stdout.strip().split(b"=")[-1].decode("utf-8")) / 1024
-            return False, {"total_memory": tot_mem, "free_memory": free_mem}
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_uint32), ("dwMemoryLoad", ctypes.c_uint32)] + [
+                    (f, ctypes.c_uint64)
+                    for f in ("ullTotalPhys", "ullAvailPhys", "ullTotalPageFile", "ullAvailPageFile", "ullTotalVirtual", "ullAvailVirtual", "ullAvailExtendedVirtual")
+                ]
 
+            stat = _MEMORYSTATUSEX(dwLength=ctypes.sizeof(_MEMORYSTATUSEX))
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                raise OSError("GlobalMemoryStatusEx failed")
+            tot_mb, free_mb = stat.ullTotalPhys / (1024 * 1024), stat.ullAvailPhys / (1024 * 1024)
+            return False, {"total_memory": tot_mb, "used_memory": max(0.0, tot_mb - free_mb), "free_memory": free_mb}
         except Exception:
             return True, {"msg": error_info(sys.exc_info())[0]}
 
     return True, {"msg": "Unknown operating system"}
+
+
+get_memory = mem_info
 
 
 def polygon_area(poly: list) -> float:
@@ -1197,34 +1191,30 @@ def test_ffmpeg_path(FFmpegPath: str) -> tuple[bool, str]:
 
 
 def check_ffmpeg_path() -> tuple[bool, str]:
-    """
-    check for ffmpeg path
-    firstly search for embedded version
-    if not found search for system wide version (must be in the path)
+    """Resolve an FFmpeg binary lazily via BORIS_FFMPEG_BIN, embedded misc/, PATH, then bundled imageio-ffmpeg."""
+    seen: set[str] = set()
 
-    Returns:
-        bool: True if ffmpeg path found else False
-        str: if bool True returns ffmpegpath else returns error message
-    """
+    def _try(cand: str | None) -> str | None:
+        if not cand or cand in seen:
+            return None
+        seen.add(cand)
+        return cand if test_ffmpeg_path(cand)[0] else None
 
-    # search embedded ffmpeg
-    if sys.platform.startswith("linux") or sys.platform.startswith("darwin"):
-        ffmpeg_executable = Path("ffmpeg")
-    elif sys.platform.startswith("win"):
-        ffmpeg_executable = Path("ffmpeg.exe")
+    if (env_bin := os.environ.get("BORIS_FFMPEG_BIN", "").strip()) and (Path(env_bin).is_file() or which(env_bin) is not None) and (valid := _try(env_bin)):
+        return True, valid
+    embedded = Path(__file__).parent / "misc" / ("ffmpeg.exe" if sys.platform.startswith("win") else "ffmpeg")
+    if embedded.is_file() and (valid := _try(str(embedded))):
+        return True, valid
+    if (sys_ffmpeg := which("ffmpeg")) and (valid := _try(sys_ffmpeg)):
+        return True, valid
+    try:
+        import imageio_ffmpeg
 
-    ffmpeg_path = Path(__file__).parent / "misc" / ffmpeg_executable
-
-    if not ffmpeg_path.is_file():
-        # search global ffmpeg
-        ffmpeg_path = ffmpeg_executable
-
-    # test ffmpeg
-    r, msg = test_ffmpeg_path(str(ffmpeg_path))
-    if r:
-        return True, str(ffmpeg_path)
-    else:
-        return False, "FFmpeg is not available"
+        if (bundled := imageio_ffmpeg.get_ffmpeg_exe()) and Path(bundled).is_file() and (valid := _try(bundled)):
+            return True, valid
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("imageio-ffmpeg lookup unavailable: %s", exc)
+    return False, "FFmpeg is not available"
 
 
 def smart_size_format(n: float | int | str | None) -> str:
@@ -1251,7 +1241,7 @@ def get_systeminfo(argv=None) -> str:
     returns info about the system
     """
 
-    mpv_lib_version_, mpv_lib_file_path, mpv_api_version = mpv_lib_version(argv)
+    backend_name, qt_media_backend, backend_versions = mpv_lib_version(argv)
 
     system_info = (
         f"BORIS version: {version.__version__}\n"
@@ -1259,9 +1249,8 @@ def get_systeminfo(argv=None) -> str:
         f"CPU: {platform.uname().machine} {platform.uname().processor}\n"
         f"Python {platform.python_version()} ({'64-bit' if sys.maxsize > 2**32 else '32-bit'})\n"
         f"Qt {qVersion()} - PySide {pyside6_version}\n"
-        f"MPV library version: {mpv_lib_version_}\n"
-        f"MPV API version: {mpv_api_version}\n"
-        f"MPV library file path: {mpv_lib_file_path}\n\n"
+        f"Media backend: {backend_name}\n"
+        f"Media backend driver: {qt_media_backend} ({backend_versions})\n\n"
     )
 
     r, memory = mem_info()

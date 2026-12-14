@@ -214,7 +214,7 @@ def test_pyproject_slimmed_dependencies_and_extras():
     for forbidden in ("scipy", "scikit-learn", "exifread", "hachoir", "pandas", "matplotlib", "pyreadr", "pytest", "pytest-cov"):
         assert forbidden not in core_names, f"{forbidden} must not be in core dependencies"
 
-    for required in ("pillow", "numpy", "pyqtgraph", "pyside6", "tablib"):
+    for required in ("imageio-ffmpeg", "pillow", "numpy", "pyqtgraph", "pyside6", "tablib"):
         assert required in core_names, f"{required} must be in core dependencies"
 
     tablib_specs = [dep for dep in core_specs if _normalize_dep_name(dep) == "tablib"]

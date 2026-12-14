@@ -1,4 +1,4 @@
-"""Headless tests for live OpenGL vector geometric annotations in VideoRenderWidget."""
+"""Headless tests for live Qt6 vector geometric annotations in QtVideoCanvas."""
 
 from decimal import Decimal as dec
 from types import SimpleNamespace
@@ -13,8 +13,8 @@ from boris import config as cfg
 from boris import core, geometric_measurement, menu_options
 from boris import utilities as util
 from boris.player_dock_widget import Clickable_label, Clickable_video_frame
-from boris.video_render_widget import (
-    VideoRenderWidget,
+from boris.qt_media_player import (
+    QtVideoCanvas,
     compute_video_viewport,
     paint_geometric_vectors,
     video_to_widget_px,
@@ -34,7 +34,7 @@ def _make_mouse_event(pos: QPointF, button: Qt.MouseButton = Qt.MouseButton.Left
 def _make_gl_dock(qapp, player_id: int, *, video_w: int = 1920, video_h: int = 1080, filename: str = "cam1.mp4", dpr: float = 1.0):
     container = QWidget()
     stack = QStackedWidget(container)
-    vf = VideoRenderWidget(container, id_=player_id)
+    vf = QtVideoCanvas(container, id_=player_id)
     vf.resize(800, 600)
     vf.devicePixelRatioF = lambda: dpr
 

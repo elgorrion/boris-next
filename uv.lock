@@ -11,7 +11,7 @@ resolution-markers = [
 ]
 
 [[package]]
-name = "boris"
+name = "boris-next"
 version = "10.0.4"
 source = { editable = "." }
 dependencies = [

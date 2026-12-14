@@ -52,6 +52,85 @@ def _is_orderable_number(value: Any) -> bool:
     )
 
 
+def _match_key(value: Any, sample: Any) -> Any:
+    if isinstance(sample, dec) and isinstance(value, float):
+        if math.isnan(value):
+            return value
+        return (dec("Infinity") if value > 0 else _NEG_INF) if math.isinf(value) else dec(str(value))
+    return value
+
+
+def _bin_closed_spans(ts: list[Any], lo_c: int, hi_c: int, view_start: Any, view_end: Any, max_bins: int) -> list[tuple[Any, Any, bool]]:
+    v0, v1 = float(view_start), float(view_end)
+    if (span := v1 - v0) <= 0.0:
+        return []
+    n_bins = max(1, int(max_bins))
+    bin_w, inv_bin_w, last_b = span / n_bins, n_bins / span, n_bins - 1
+    use_dec = isinstance(ts[0], dec)
+    d0 = _match_key(view_start, ts[0]) if use_dec else None
+    d_bin = ((_match_key(view_end, ts[0]) - d0) / n_bins) if use_dec else None
+    if use_dec and (q_bin := d_bin.quantize(dec("0.000001"))) > 0:
+        d_bin = q_bin
+    d_cur = d0
+
+    spans: list[tuple[Any, Any, bool]] = []
+    b, cur, run_start, run_end = 0, lo_c, None, 0.0
+    while b < n_bins:
+        b_start, b_end = v0 + b * bin_w, v1 if b == last_b else v0 + (b + 1) * bin_w
+        idx = cur = bisect_left(ts, d_cur if use_dec else b_start, cur, hi_c)
+        if idx & 1:
+            end_t = float(ts[idx])
+            end_b = last_b if end_t >= v1 else min(last_b, max(b, int((end_t - v0) * inv_bin_w)))
+            run_start = b_start if run_start is None else run_start
+            run_end, nxt_b = v1 if end_b == last_b else v0 + (end_b + 1) * bin_w, end_b + 1
+        elif idx >= hi_c:
+            break
+        elif (next_t := float(ts[idx])) <= b_end:
+            end_t = float(ts[idx + 1])
+            end_b = last_b if end_t >= v1 else min(last_b, max(b, int((end_t - v0) * inv_bin_w)))
+            run_start = b_start if run_start is None else run_start
+            run_end, nxt_b = v1 if end_b == last_b else v0 + (end_b + 1) * bin_w, end_b + 1
+        else:
+            if run_start is not None:
+                spans.append((run_start, run_end, False))
+                run_start = None
+            nxt_b = max(b + 1, int((next_t - v0) * inv_bin_w))
+        if use_dec:
+            d_cur = (d_cur + d_bin) if nxt_b == b + 1 else (d0 + d_bin * nxt_b)
+        b = nxt_b
+    if run_start is not None:
+        spans.append((run_start, run_end, False))
+    return spans
+
+
+def _bin_point_timestamps(ts: list[Any], lo: int, hi: int, view_start: Any, view_end: Any, max_bins: int) -> list[Any]:
+    v0, v1 = float(view_start), float(view_end)
+    if (span := v1 - v0) <= 0.0:
+        return [ts[lo]] if lo < hi else []
+    n_bins = max(1, int(max_bins))
+    bin_w, inv_bin_w, last_b = span / n_bins, n_bins / span, n_bins - 1
+    use_dec = isinstance(ts[lo], dec)
+    d0 = _match_key(view_start, ts[lo]) if use_dec else None
+    d_bin = ((_match_key(view_end, ts[lo]) - d0) / n_bins) if use_dec else None
+    if use_dec and (q_bin := d_bin.quantize(dec("0.000001"))) > 0:
+        d_bin = q_bin
+
+    out, cur, prev_b, d_next = [], lo, -1, d0
+    while cur < hi:
+        t = ts[cur]
+        out.append(t)
+        if (b := max(0, int((float(t) - v0) * inv_bin_w))) >= last_b:
+            break
+        next_b = b + 1
+        if use_dec:
+            d_next = (d_next + d_bin) if next_b == prev_b + 1 else (d0 + d_bin * next_b)
+            prev_b = next_b
+            cur = bisect_left(ts, d_next, cur + 1, hi)
+        else:
+            cur = bisect_left(ts, v0 + next_b * bin_w, cur + 1, hi)
+    return out
+
+
 def _media_sort_key(row: list[Any]) -> tuple[Any, Any, Any]:
     return (row[_TIME_COL], row[_SUBJECT_COL], row[_CODE_COL])
 
@@ -950,6 +1029,116 @@ class EventStore:
             return (position, subject, code) in self._event_key_counts
         pos_col = self._pos_col
         return (position, subject, code) in ((row[pos_col], row[_SUBJECT_COL], row[_CODE_COL]) for row in self._events)
+
+    def time_range_indices(self, start_time: Any, end_time: Any) -> tuple[int, int]:
+        """Return [lo, hi) index bounds for events in [start_time, end_time] in O(log N) when sorted."""
+        self._ensure_fresh()
+        n = len(self._events)
+        if n == 0 or not _is_orderable_number(start_time) or not _is_orderable_number(end_time) or end_time < start_time:
+            return (0, 0)
+        if self._index_valid and self._time_sorted:
+            times = self._times
+            lo = bisect_left(times, _match_key(start_time, times[0]))
+            return (lo, bisect_right(times, _match_key(end_time, times[0]), lo))
+        return (0, n)
+
+    def find_row_index(self, time_: Any, subject: str, code: str, modifier: str | None = None) -> int | None:
+        """Return the row index matching (time_, subject, code[, modifier]) in O(log N) when sorted."""
+        self._ensure_fresh()
+        events = self._events
+        if not events or not _is_orderable_number(time_):
+            return None
+        if self._index_valid and self._time_sorted:
+            times = self._times
+            key = _match_key(time_, times[0])
+            lo, hi = bisect_left(times, key), bisect_right(times, key)
+            for i in range(lo, hi):
+                r = events[i]
+                if r[_SUBJECT_COL] == subject and r[_CODE_COL] == code and (modifier is None or r[_MODIFIER_COL] == modifier):
+                    return i
+            if isinstance(time_, float):
+                for i in range(max(0, lo - 1), min(len(events), hi + 1)):
+                    r = events[i]
+                    if r[_SUBJECT_COL] == subject and r[_CODE_COL] == code and (modifier is None or r[_MODIFIER_COL] == modifier) and abs(float(r[_TIME_COL]) - time_) <= 1e-9:
+                        return i
+            return None
+
+        t_float, near = (float(time_) if isinstance(time_, float) else None), None
+        for i, r in enumerate(events):
+            if not (isinstance(r, list) and len(r) >= 4 and _is_orderable_number(rt := r[_TIME_COL])):
+                continue
+            if r[_SUBJECT_COL] == subject and r[_CODE_COL] == code and (modifier is None or r[_MODIFIER_COL] == modifier):
+                if rt == time_ or _match_key(time_, rt) == rt:
+                    return i
+                if t_float is not None and near is None and abs(float(rt) - t_float) <= 1e-9:
+                    near = i
+        return near
+
+    def _iter_lane_series(self, *, include_modifiers: bool) -> list[tuple[tuple[str, str, str], list[Any]]]:
+        """Yield ((subject, code, mod_or_empty), sorted_times) using existing indices with safe fallback."""
+        if self._index_valid and self._state_key_col == _TIME_COL:
+            if self._state_sorted:
+                if include_modifiers:
+                    return [((s, c, m), ts) for s, cm in self._subj_code_mod_times.items() for c, mm in cm.items() for m, ts in mm.items()]
+                return [((s, c, ""), ts) for s, cm in self._subj_code_times.items() for c, ts in cm.items()]
+            if self._unsorted_ready:
+                uscmt = self._ensure_unsorted_time_scmt()
+                if include_modifiers:
+                    return [((s, c, m), pair[0]) for s, cm in uscmt.items() for c, mm in cm.items() for m, pair in mm.items()]
+                return [((s, c, ""), sorted(t for pair in mm.values() for t in pair[0])) for s, cm in uscmt.items() for c, mm in cm.items()]
+        grouped: dict[tuple[str, str, str], list[Any]] = {}
+        for r in self._events:
+            if isinstance(r, list) and len(r) >= 4 and _is_orderable_number(r[_TIME_COL]):
+                grouped.setdefault((r[_SUBJECT_COL], r[_CODE_COL], r[_MODIFIER_COL] if include_modifiers else ""), []).append(r[_TIME_COL])
+        for ts in grouped.values():
+            ts.sort()
+        return list(grouped.items())
+
+    def visible_state_spans(
+        self, state_codes: Iterable[str], view_start: Any, view_end: Any, *, include_modifiers: bool = False, open_end_time: Any = None, max_bins: int = 0
+    ) -> dict[tuple[str, str, str], list[tuple[Any, Any, bool]]]:
+        """Return visible (start, end, is_unpaired) spans per state lane in O(lanes * max_bins * log K)."""
+        self._ensure_fresh()
+        state_set = state_codes if isinstance(state_codes, (set, frozenset)) else set(state_codes)
+        if not self._events or not state_set or not _is_orderable_number(view_start) or not _is_orderable_number(view_end) or view_end < view_start:
+            return {}
+        out: dict[tuple[str, str, str], list[tuple[Any, Any, bool]]] = {}
+        for lane, ts in self._iter_lane_series(include_modifiers=include_modifiers):
+            if lane[1] not in state_set or not ts:
+                continue
+            k, sample = len(ts), ts[0]
+            s_key, e_key, k_closed = _match_key(view_start, sample), _match_key(view_end, sample), k - (k & 1)
+            lo_c = bisect_left(ts, s_key, 0, k_closed)
+            hi_c = bisect_right(ts, e_key, lo_c, k_closed)
+            if max_bins > 0 and (hi_c - lo_c) > 2 * max_bins:
+                spans = _bin_closed_spans(ts, lo_c, hi_c, view_start, view_end, max_bins)
+            else:
+                spans = [(ts[i], ts[i + 1], False) for i in range(lo_c - 1 if (lo_c & 1) else lo_c, hi_c, 2)]
+            if k & 1:
+                u_start = ts[k - 1]
+                eff_end = e_key if (open_end_time is None or not _is_orderable_number(open_end_time)) else _match_key(open_end_time, sample)
+                if u_start <= e_key and (eff_end >= s_key or u_start >= s_key):
+                    spans.append((u_start, max(eff_end, u_start), True))
+            out[lane] = spans
+        return out
+
+    def visible_point_events(
+        self, state_codes: Iterable[str], view_start: Any, view_end: Any, *, include_modifiers: bool = False, max_bins: int = 0
+    ) -> dict[tuple[str, str, str], list[Any]]:
+        """Return visible point-event timestamps per non-state lane in O(lanes * max_bins * log K)."""
+        self._ensure_fresh()
+        state_set = state_codes if isinstance(state_codes, (set, frozenset)) else set(state_codes)
+        if not self._events or not _is_orderable_number(view_start) or not _is_orderable_number(view_end) or view_end < view_start:
+            return {}
+        out: dict[tuple[str, str, str], list[Any]] = {}
+        for lane, ts in self._iter_lane_series(include_modifiers=include_modifiers):
+            if lane[1] in state_set or not ts:
+                continue
+            sample = ts[0]
+            lo = bisect_left(ts, _match_key(view_start, sample))
+            hi = bisect_right(ts, _match_key(view_end, sample), lo)
+            out[lane] = _bin_point_timestamps(ts, lo, hi, view_start, view_end, max_bins) if (max_bins > 0 and (hi - lo) > 2 * max_bins) else ts[lo:hi]
+        return out
 
 
 def lookup_store(events: list[list[Any]]) -> EventStore | None:

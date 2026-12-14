@@ -120,7 +120,7 @@ observation_operations = _LazyModule(".observation_operations")
 otx_parser = _LazyModule(".otx_parser")
 param_panel = _LazyModule(".param_panel")
 plot_events = _LazyModule(".plot_events")
-plot_events_rt = _LazyModule(".plot_events_rt")
+timeline_widget = _LazyModule(".timeline_widget")
 plugins = _LazyModule(".plugins")
 project = _LazyModule(".project")
 project_functions = _LazyModule(".project_functions")
@@ -963,11 +963,13 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         if plot_type == cfg.EVENTS_PLOT:
             if hasattr(self, "plot_events"):
+                self._bind_timeline_widget(self.plot_events)
                 self.plot_events.show()
+                self.update_realtime_plot(force_plot=True)
             else:
-                logger.debug("create real-time events plot widget")
+                logger.debug("create real-time events timeline widget")
 
-                self.plot_events = plot_events_rt.Plot_events_RT()
+                self.plot_events = timeline_widget.TimelineWidget()
 
                 self.plot_events.setWindowFlags(Qt.WindowType.WindowStaysOnTopHint)
                 self.plot_events.setWindowFlags(self.plot_events.windowFlags() & ~Qt.WindowMinimizeButtonHint)
@@ -981,27 +983,15 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 self.plot_events.point_event_plot_color = cfg.POINT_EVENT_PLOT_COLOR
 
                 self.plot_events.state_events_list = util.state_behavior_codes(self.pj[cfg.ETHOGRAM])
-
-                self.plot_events.events_list = self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]
-                self.plot_events.events = self.plot_events.aggregate_events(
-                    self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS], 0, 60
-                )
-
-                # behavior colors
-                self.plot_events.behav_color = {}
-
-                for idx, behavior in enumerate(util.all_behaviors(self.pj[cfg.ETHOGRAM])):
-                    """
-                    behav_key = [
-                        k for k in self.pj[cfg.ETHOGRAM] if self.pj[cfg.ETHOGRAM][k][cfg.BEHAVIOR_CODE] == behavior
-                    ][0]
-                    """
-
-                    col = util.behavior_user_color(self.pj[cfg.ETHOGRAM], behavior)
-                    if col is not None:
-                        self.plot_events.behav_color[behavior] = col
-                    else:
-                        self.plot_events.behav_color[behavior] = cfg.BEHAVIORS_PLOT_COLORS[idx]
+                self.plot_events.behav_color = {
+                    behavior: (
+                        col
+                        if (col := util.behavior_user_color(self.pj[cfg.ETHOGRAM], behavior)) is not None
+                        else cfg.BEHAVIORS_PLOT_COLORS[idx % len(cfg.BEHAVIORS_PLOT_COLORS)]
+                    )
+                    for idx, behavior in enumerate(util.all_behaviors(self.pj[cfg.ETHOGRAM]))
+                }
+                self._bind_timeline_widget(self.plot_events)
 
                 self.plot_events.sendEvent.connect(self.signal_from_widget)
 
@@ -1009,17 +999,54 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
                 self.update_realtime_plot(force_plot=True)
 
-                if not self.dw_player[0].player.pause:
+                if self.playerType == cfg.MEDIA and self.dw_player and not self.dw_player[0].player.pause:
                     self.plot_timer.start()
+
+    def _timeline_seek(self, obs_local_time: dec) -> None:
+        if self.playerType == cfg.MEDIA and self.observationId:
+            self.seek_mediaplayer(obs_local_time)
+            self.update_visualizations()
+
+    def _timeline_commit_edit(self, row_idx: int, new_time: dec) -> None:
+        if not self.observationId or self.observationId not in self.pj.get(cfg.OBSERVATIONS, {}):
+            return
+        store = event_store_mod.for_window(self)
+        if row_idx < 0 or row_idx >= len(store.events):
+            return
+        quantized = new_time.quantize(dec("0.001"))
+        old_row = store.events[row_idx]
+        if old_row[cfg.EVENT_TIME_FIELD_IDX] == quantized:
+            return
+        updated_row = old_row[:]
+        updated_row[cfg.EVENT_TIME_FIELD_IDX] = quantized
+        with event_undo.capture_deltas(self, store, "Move event"):
+            store.replace(row_idx, updated_row, keep_sorted=True)
+        event_undo.mark_undoable_change(self)
+
+    def _bind_timeline_widget(self, widget) -> None:
+        if not self.observationId or self.observationId not in self.pj.get(cfg.OBSERVATIONS, {}):
+            return
+        obs = self.pj[cfg.OBSERVATIONS][self.observationId]
+        widget.observation_type = self.playerType
+        widget.set_event_store(
+            event_store_mod.for_window(self),
+            time_offset=dec(obs.get(cfg.TIME_OFFSET, 0)),
+            seek_cb=self._timeline_seek,
+            commit_edit_cb=self._timeline_commit_edit,
+        )
 
     def update_realtime_plot(self, force_plot: bool = False):
         """
         update real-time events plot (if any)
         """
-        if hasattr(self, "plot_events"):
-            if not self.plot_events.visibleRegion().isEmpty():
-                self.plot_events.events_list = self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]
-                self.plot_events.plot_events(float(self.getLaps()), force_plot)
+        if hasattr(self, "plot_events") and self.observationId and self.plot_events.isVisible():
+            obs = self.pj[cfg.OBSERVATIONS][self.observationId]
+            store = event_store_mod.for_window(self)
+            if getattr(self.plot_events, "event_store", None) is not store:
+                self._bind_timeline_widget(self.plot_events)
+            ct = self.getLaps()
+            if not ct.is_nan():
+                self.plot_events.plot_events(float(ct + dec(obs.get(cfg.TIME_OFFSET, 0))), force_plot)
 
     def plot_timer_out(self):
         """
@@ -4029,6 +4056,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
             if self.geometric_measurements_mode:
                 geometric_measurement.refresh_overlays_if_changed(self)
+
+            if hasattr(self, "plot_events") and self.plot_events.isVisible():
+                self.plot_events.plot_events(float(currentTimeOffset))
 
             if scroll_slider and not self.user_move_slider and current_media_time_pos is not None and current_media_duration:
                 self.video_slider.setValue(round(current_media_time_pos / current_media_duration * (cfg.SLIDER_MAXIMUM - 1)))

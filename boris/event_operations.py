@@ -32,7 +32,7 @@ from PySide6.QtGui import QClipboard
 from PySide6.QtWidgets import QAbstractItemView, QApplication, QInputDialog, QLineEdit, QMessageBox
 
 from . import config as cfg
-from . import dialog, event_store, event_undo, select_modifiers, select_subj_behav, write_event
+from . import dialog, event_store, event_undo, select_modifiers, select_subj_behav, theme, write_event
 from . import utilities as util
 from .edit_event import DlgEditEvent, EditSelectedEvents
 
@@ -274,7 +274,7 @@ def _refresh_active_states(self) -> None:
     current_subj = getattr(self, "currentSubject", "")
     subject_idx = getattr(self, "subject_name_index", {}).get(current_subj, "") if current_subj else ""
     if hasattr(self, "lbCurrentStates"):
-        self.lbCurrentStates.setText(f"Observed behaviors: {', '.join(self.currentStates.get(subject_idx, ()))}")
+        self.lbCurrentStates.setText(theme.format_state_badges_html(self.currentStates.get(subject_idx, ()), getattr(self, "_active_theme", None)))
     if hasattr(self, "show_current_states_in_subjects_table"):
         self.show_current_states_in_subjects_table()
 

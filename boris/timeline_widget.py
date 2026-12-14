@@ -10,11 +10,12 @@ from decimal import Decimal as dec
 from typing import Any
 
 from PySide6.QtCore import QEvent, QLineF, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QFontMetrics, QPainter, QPalette, QPen, QPolygonF
+from PySide6.QtGui import QBrush, QColor, QFontMetrics, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from . import config as cfg
 from . import event_store as event_store_mod
+from . import theme
 
 _RULER_H, _AUDIO_H, _BAR_H, _RIGHT_PAD, _HIT_TOL_PX = 24, 32, 30, 8, 6.0
 _MIN_INTERVAL, _MAX_INTERVAL = 0.5, 86400.0 * 365.0
@@ -360,20 +361,20 @@ class TimelineWidget(QWidget):
                 idx, px = min(n_peaks - 1, int(t_local / dur * n_peaks)), x0 + col
                 lines.append(QLineF(px, cy - max(-1.0, min(1.0, float(p_max[idx]))) * half_h, px, cy - max(-1.0, min(1.0, float(p_min[idx]))) * half_h))
         if lines:
-            painter.setPen(QPen(QColor("#3b82f6"), 1.0))
+            painter.setPen(QPen(theme.timeline_palette()["accent"], 1.0))
             painter.drawLines(lines)
-        painter.setPen(QPen(self.palette().color(QPalette.ColorRole.Mid), 1.0))
+        painter.setPen(QPen(theme.timeline_palette()["border"], 1.0))
         painter.drawLine(QLineF(0.0, y1, float(self.width()), y1))
 
     def paintEvent(self, _event: Any) -> None:
-        painter, pal = QPainter(self), self.palette()
+        painter, tp = QPainter(self), theme.timeline_palette()
         label_w, x0, tw, ty0, th, plot_h = self._geometry_metrics()
         width_f, v0, v1 = float(self.width()), self._view_start, self._view_end
         scale, x_right = (tw / span if (span := v1 - v0) > 0.0 else 1.0), x0 + tw
-        mid_col, text_col = pal.color(QPalette.ColorRole.Mid), pal.color(QPalette.ColorRole.Text)
-        grid_pen = QPen(_rgba(mid_col, 60), 1.0)
-        painter.fillRect(QRectF(0.0, 0.0, width_f, plot_h), pal.color(QPalette.ColorRole.Base))
-        painter.fillRect(QRectF(0.0, 0.0, width_f, float(_RULER_H)), pal.color(QPalette.ColorRole.Window))
+        mid_col, text_col, muted_col = tp["border"], tp["text"], tp["text_muted"]
+        grid_pen = QPen(_rgba(mid_col, 90), 1.0)
+        painter.fillRect(QRectF(0.0, 0.0, width_f, plot_h), tp["surface"])
+        painter.fillRect(QRectF(0.0, 0.0, width_f, float(_RULER_H)), tp["bg"])
         step = _nice_step(span, tw)
         tick, guard, grid_lines, tick_lines = math.ceil(v0 / step) * step, 0, [], []
         painter.setPen(QPen(text_col, 1.0))
@@ -395,7 +396,7 @@ class TimelineWidget(QWidget):
         self._ensure_visible_data(tw)
         if lanes := self._cached_lanes:
             lane_h, fm, store, include_mods = th / len(lanes), QFontMetrics(painter.font()), self._resolve_store(), self.groupby == "modifiers"
-            bar_h, alt_col, lane_lines = max(4.0, min(26.0, lane_h * 0.65)), pal.color(QPalette.ColorRole.AlternateBase), []
+            bar_h, alt_col, lane_lines = max(4.0, min(26.0, lane_h * 0.65)), tp["surface_alt"], []
             for idx, (subj, code, mod) in enumerate(lanes):
                 ly = ty0 + idx * lane_h
                 if idx & 1:
@@ -467,7 +468,8 @@ class TimelineWidget(QWidget):
                             painter.setBrush(col)
                             painter.drawRects(rects)
                     else:
-                        stem_pen, outline_pen, r = QPen(col, 1.0), QPen(QColor(self.point_event_plot_color), 1.0), min(4.5, 0.35 * bar_h)
+                        pt_outline = text_col if self.point_event_plot_color == cfg.POINT_EVENT_PLOT_COLOR else QColor(self.point_event_plot_color)
+                        stem_pen, outline_pen, r = QPen(col, 1.0), QPen(pt_outline, 1.0), min(4.5, 0.35 * bar_h)
                         for t in pts:
                             if x0 - r <= (px := x0 + (float(t) - v0) * scale) <= x_right + r:
                                 painter.setPen(stem_pen)
@@ -477,12 +479,12 @@ class TimelineWidget(QWidget):
                                 painter.drawPolygon(_diamond(px, cy, r))
             painter.restore()
         else:
-            painter.setPen(mid_col)
+            painter.setPen(muted_col)
             painter.drawText(QRectF(x0, ty0, tw, th), Qt.AlignmentFlag.AlignCenter, "No events")
         painter.setPen(QPen(mid_col, 1.0))
         painter.drawLine(QLineF(label_w, 0.0, label_w, plot_h))
         if self._drag_mode == "event" and (ds := self._drag_state) is not None:
-            px, accent = x0 + (float(ds.preview_time) - v0) * scale, QColor("#f97316")
+            px, accent = x0 + (float(ds.preview_time) - v0) * scale, tp["accent"]
             if ds.lane in lanes and ds.other_time is not None:
                 lane_h, bar_h = th / len(lanes), max(4.0, min(26.0, (th / len(lanes)) * 0.65))
                 by, ox = ty0 + lanes.index(ds.lane) * lane_h + 0.5 * (lane_h - bar_h), x0 + (ds.other_time - v0) * scale
@@ -491,7 +493,7 @@ class TimelineWidget(QWidget):
             painter.drawLine(QLineF(px, float(_RULER_H), px, plot_h))
             bx = max(x0, min(width_f - 76.0, px - 36.0))
             painter.fillRect(QRectF(bx, 2.0, 72.0, float(_RULER_H - 4)), accent)
-            painter.setPen(QColor("#ffffff"))
+            painter.setPen(tp["accent_fg"])
             painter.drawText(QRectF(bx, 2.0, 72.0, float(_RULER_H - 4)), Qt.AlignmentFlag.AlignCenter, f"{ds.preview_time:.3f}s")
         if x0 <= (cx := x0 + (self._current_time - v0) * scale) <= x_right:
             cur_col = c if (c := QColor(self.cursor_color)).isValid() else QColor("red")

@@ -75,6 +75,7 @@ from . import (
     menu_options,
     playback_sync,
     project_persistence,
+    theme,
     version,
 )
 from . import config as cfg
@@ -338,6 +339,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         ):
             w.clear()
             w.setFont(font)
+        self.lb_current_media_time.setFont(theme.tabular_monospace_font(font, 15))
         self.lbFocalSubject.setText(cfg.NO_FOCAL_SUBJECT)
 
         # statusbat font
@@ -379,6 +381,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         self.config_param = dict(cfg.INIT_PARAM)
         config_file.read(self)
+        self._applying_theme = False
+        self._active_theme = theme.apply_theme(self, self.config_param.get(cfg.UI_THEME, cfg.UI_THEME_DEFAULT))
+        self._disconnect_theme_cb = theme.install_os_theme_tracker(self)
         connections.connections(self)
         menu_options.update_menu(self)
 
@@ -390,6 +395,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         self._plugins_loaded = False
         self.menu_plugins.aboutToShow.connect(self._ensure_plugins_loaded)
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event is not None and event.type() in (QEvent.Type.ThemeChange, QEvent.Type.PaletteChange):
+            theme.sync_system_theme(self, from_palette_event=(event.type() == QEvent.Type.PaletteChange))
 
     def _ensure_plugins_loaded(self):
         if self._plugins_loaded:
@@ -1573,7 +1583,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             include_modifiers=True,
         )
 
-        self.lbCurrentStates.setText(f"Observed behaviors: {', '.join(self.currentStates[subject_idx])}")
+        self.lbCurrentStates.setText(theme.format_state_badges_html(self.currentStates[subject_idx], getattr(self, "_active_theme", None)))
         # show current states in subjects table
         self.show_current_states_in_subjects_table()
 
@@ -3267,7 +3277,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         # show current states
         # index of current subject
         idx = self.subject_name_index[self.currentSubject] if self.currentSubject else ""
-        self.lbCurrentStates.setText(f"Observed behaviors: {', '.join(self.currentStates[idx])}")
+        self.lbCurrentStates.setText(theme.format_state_badges_html(self.currentStates[idx], getattr(self, "_active_theme", None)))
         self.show_current_states_in_subjects_table()
 
         self.plot_timer_out()
@@ -3934,7 +3944,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 currentTimeOffset,
                 include_modifiers=True,
             )
-            self.lbCurrentStates.setText(f"Observed behaviors: <b>{', '.join(self.currentStates[subject_idx])}</b>")
+            self.lbCurrentStates.setText(theme.format_state_badges_html(self.currentStates[subject_idx], getattr(self, "_active_theme", None)))
             self.show_current_states_in_subjects_table()
 
             current_playlist_index, current_media_path_ = self.current_media_path(player=0)
@@ -5214,6 +5224,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if "refresh_preferences" not in self.config_param:
             config_file.save(self)
 
+        if (cb := getattr(self, "_disconnect_theme_cb", None)) is not None:
+            cb()
+            self._disconnect_theme_cb = None
         event_undo.reset_undo_stack(self)
         self.detach_event_store()
         self.close_tool_windows()

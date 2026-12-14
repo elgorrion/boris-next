@@ -24,18 +24,17 @@ import pathlib as pl
 
 from PySide6.QtCore import QRect, QSettings
 from PySide6.QtGui import QGuiApplication, QIcon
-from PySide6.QtWidgets import QApplication, QDockWidget, QWidget
+from PySide6.QtWidgets import QDockWidget, QWidget
+
+from . import theme
 
 logger = logging.getLogger(__name__)
 
 
-def theme_mode() -> str:
-    """
-    return the theme mode (dark or light) of the OS
-    """
-    palette = QApplication.instance().palette()
-    color = palette.window().color()
-    return "dark" if color.value() < 128 else "light"  # Dark mode if the color value is less than 128
+def theme_mode(self=None) -> str:
+    """Return icon theme mode ('dark' or 'light') honoring active theme or OS scheme."""
+    active = getattr(self, "_active_theme", None) if self is not None else None
+    return theme.icon_theme_mode(active)
 
 
 def save_geometry(widget: QWidget, widget_name: str):

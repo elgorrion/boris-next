@@ -11,10 +11,13 @@ from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyMod
 
 from . import config as cfg
 from . import event_store as event_store_mod
+from . import theme
 from . import utilities as util
 
-_DISPLAY_ROLE = Qt.ItemDataRole.DisplayRole
-_DISPLAY_ROLES = [_DISPLAY_ROLE]
+_DISPLAY_ROLE, _FONT_ROLE, _BG_ROLE, _FG_ROLE = (
+    Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.FontRole, Qt.ItemDataRole.BackgroundRole, Qt.ItemDataRole.ForegroundRole,
+)
+_DISPLAY_ROLES, _STATE_ROLES = [_DISPLAY_ROLE], [_DISPLAY_ROLE, _BG_ROLE, _FG_ROLE]
 _HORIZONTAL = Qt.Orientation.Horizontal
 _VERTICAL = Qt.Orientation.Vertical
 _INVALID_INDEX = QModelIndex()
@@ -39,7 +42,7 @@ class EventsTableModel(QAbstractTableModel):
         self._col_count, self._time_format, self._observation_type = 0, cfg.HHMMSS, cfg.LIVE
         self._state_codes: frozenset[str] = frozenset()
         self._col_map: tuple[int | None, ...] = ()
-        self._type_col = self._frame_idx = self._synced_revision = self._fallback_rev = -1
+        self._type_col = self._frame_col = self._frame_idx = self._synced_revision = self._fallback_rev = -1
         self._is_media, self._pending_op, self._fallback_states = False, "", []
         self._proxy_ref: weakref.ReferenceType[EventsFilterProxyModel] | None = None
 
@@ -54,6 +57,7 @@ class EventsTableModel(QAbstractTableModel):
         pj_fields = cfg.PJ_OBS_FIELDS[observation_type]
         self._col_map = tuple(None if f == "type" else pj_fields[f] for f in fields)
         self._type_col = fields.index("type") if "type" in fields else -1
+        self._frame_col = fields.index(cfg.FRAME_INDEX) if cfg.FRAME_INDEX in fields else -1
         self._is_media = observation_type in (cfg.MEDIA, cfg.VIEWER_MEDIA)
         self._frame_idx = pj_fields.get(cfg.FRAME_INDEX, -1)
 
@@ -206,21 +210,29 @@ class EventsTableModel(QAbstractTableModel):
         return (row[:] + [dec("NaN"), state]) if (self._is_media and len(row) == 5) else (row[:] + [state])
 
     def data(self, index: QModelIndex, role: int = _DISPLAY_ROLE) -> Any:
-        if role != _DISPLAY_ROLE or not index.isValid() or self._store is None:
+        if not index.isValid() or self._store is None:
             return None
         row_idx, col_idx = index.row(), index.column()
         events = self._store.events
         if row_idx < 0 or row_idx >= len(events) or col_idx < 0 or col_idx >= len(self._col_map):
             return None
-        event_col = self._col_map[col_idx]
-        if event_col is None:
-            return self.state_for_row(row_idx)
-        row = events[row_idx]
-        if col_idx == 0:
-            return util.convertTime(self._time_format, row[event_col])
-        if event_col < len(row):
-            return row[event_col]
-        return dec("NaN") if (self._is_media and event_col == self._frame_idx) else ""
+        if role == _DISPLAY_ROLE:
+            event_col = self._col_map[col_idx]
+            if event_col is None:
+                return self.state_for_row(row_idx)
+            row = events[row_idx]
+            if col_idx == 0:
+                return util.convertTime(self._time_format, row[event_col])
+            if event_col < len(row):
+                return row[event_col]
+            return dec("NaN") if (self._is_media and event_col == self._frame_idx) else ""
+        if role == _FONT_ROLE:
+            return theme.cached_tabular_font() if (col_idx == 0 or col_idx == self._frame_col) else None
+        if (role == _BG_ROLE or role == _FG_ROLE) and col_idx == self._type_col:
+            state = self.state_for_row(row_idx)
+            if state == cfg.START or state == cfg.STOP:
+                return theme.state_cell_brush(state, is_bg=(role == _BG_ROLE))
+        return None
 
     def _emit_state_range(self, first_row: int, last_row: int) -> bool:
         n = 0 if self._store is None else len(self._store.events)
@@ -234,7 +246,7 @@ class EventsTableModel(QAbstractTableModel):
         if suppress:
             proxy.setDynamicSortFilter(False)
         try:
-            self.dataChanged.emit(self.index(lo, self._type_col), self.index(hi, self._type_col), _DISPLAY_ROLES)
+            self.dataChanged.emit(self.index(lo, self._type_col), self.index(hi, self._type_col), _STATE_ROLES)
         finally:
             if suppress:
                 proxy.setDynamicSortFilter(True)

@@ -48,7 +48,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
 )
 
-from . import async_workers, dialog, event_undo, gui_utilities, menu_options, project_functions
+from . import async_workers, dialog, event_undo, gui_utilities, menu_options, project_functions, theme
 from . import config as cfg
 from . import utilities as util
 
@@ -1613,7 +1613,7 @@ def initialize_new_media_observation(self) -> bool:
 
     font = QFont()
     font.setPointSize(15)
-    self.lb_current_media_time.setFont(font)
+    self.lb_current_media_time.setFont(theme.tabular_monospace_font(font, 15))
     self.lb_video_info.setFont(font)
     self.lb_zoom_level.setFont(font)
 
@@ -2037,9 +2037,7 @@ def initialize_new_live_observation(self):
 
     self.pb_live_obs.setMinimumHeight(60)
 
-    font = QFont()
-    font.setPointSize(48)
-    self.lb_current_media_time.setFont(font)
+    self.lb_current_media_time.setFont(theme.tabular_monospace_font(point_size=48))
 
     for dw in (self.dwEthogram, self.dwSubjects, self.dwEvents, self.dw_info):
         dw.setVisible(True)

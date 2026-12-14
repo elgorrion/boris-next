@@ -52,8 +52,8 @@ def read(self) -> None:
         except Exception:  # noqa: BLE001
             self.config_param = {}
 
-        if self.config_param == {}:
-            self.config_param = cfg.INIT_PARAM
+        if not isinstance(self.config_param, dict) or self.config_param == {}:
+            self.config_param = dict(cfg.INIT_PARAM)
 
             # for back compatibility
             # display subtitles
@@ -310,6 +310,11 @@ def read(self) -> None:
             self.config_param["behav_category_colors"] = cfg.CATEGORY_COLORS_LIST
         logger.debug(f"behav_category_colors: {self.config_param['behav_category_colors']}")
 
+        # UI theme
+        if self.config_param.get(cfg.UI_THEME) is None:
+            ui_theme = settings.value(cfg.UI_THEME)
+            self.config_param[cfg.UI_THEME] = ui_theme if ui_theme in ("system", "light", "dark", "high_contrast") else cfg.UI_THEME_DEFAULT
+
     else:  # no .boris file found
         logger.info("No config file found")
         # ask user for checking for new version
@@ -330,7 +335,7 @@ def read(self) -> None:
         else:
             self.checkForNewVersion = False
 
-        self.config_param = cfg.INIT_PARAM
+        self.config_param = dict(cfg.INIT_PARAM)
 
     # recent projects
     logger.debug("read recent projects")
@@ -400,6 +405,7 @@ def save(self, lastCheckForNewVersion=0):
     settings.setValue("plot_colors", "|".join(self.config_param["plot_colors"]))
     # behavioral categories colors
     settings.setValue("behav_category_colors", "|".join(self.config_param["behav_category_colors"]))
+    settings.setValue(cfg.UI_THEME, self.config_param.get(cfg.UI_THEME, cfg.UI_THEME_DEFAULT))
 
     # recent projects
     logger.debug("Save recent projects")

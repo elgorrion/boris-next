@@ -119,7 +119,7 @@ def test_read_restores_saved_values_timer_update_check_and_recent_projects(confi
     assert window.config_param == full_config()
     assert window.restored_geometry == [QByteArray(b"stored geometry")]
     assert window.saved_state == QByteArray(b"stored docks")
-    assert window.automaticBackupTimer.calls == [("start", 180000)]
+    assert window.automaticBackupTimer.calls == [("start", 60000)]
     assert window.ffmpeg_cache_dir == "/tmp/cache"
     assert window.checkForNewVersion is True
     assert window.update_checks == [{"flagMsgOnlyIfNew": True}]

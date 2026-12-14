@@ -456,6 +456,7 @@ def test_clean_state_ui_actions_shortcuts_and_stack_clearing(qapp, tmp_path: Pat
 
         # Save marks clean; undo past save marks dirty; Ctrl+Y returns to clean
         assert win.save_project_json(str(save_path)) == 0
+        assert win.persistence.flush_and_wait() == (True, "")
         assert win.undo_stack.isClean()
         assert win.projectChanged is False
 

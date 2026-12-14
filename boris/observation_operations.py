@@ -168,28 +168,6 @@ def close_observation(self):
                         release_video_output=getattr(player_dock, "release_video_output", None),
                     )
 
-        # for i, player in enumerate(self.dw_player):
-        #    if (
-        #        str(i + 1) in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE]
-        #        and self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE][str(i + 1)]
-        #    ):
-        #        logging.info(f"Stop player #{i + 1}")
-        #        player.player.stop()
-        #
-        #        if self.MPV_IPC_MODE:
-        #            try:
-        #                if hasattr(player.player, "close"):
-        #                    player.player.close()
-        #                player.player.process.terminate()
-        #                try:
-        #                    player.player.process.wait(timeout=3)  # wait up to 3s
-        #                except subprocess.TimeoutExpired:
-        #                    player.player.process.kill()  # force if still alive
-        #            except Exception as e:
-        #                logging.warning(f"Error stopping MPV process #{i}: {e}")
-        # if player_number in observation_files and observation_files[player_number]:
-
-        # self.verticalLayout_3.removeWidget(self.video_slider)
         self.verticalLayout_9.removeWidget(self.video_slider)
 
         if self.video_slider is not None:
@@ -1175,8 +1153,6 @@ def new_observation(self, mode: str = cfg.NEW, obsId: str = "") -> None:
     gui_utilities.save_geometry(observationWindow, "new observation")
 
     if rv:
-        self.project_changed()
-
         new_obs_id = observationWindow.leObservationId.text().strip()
 
         if mode == cfg.NEW:
@@ -1376,6 +1352,8 @@ def new_observation(self, mode: str = cfg.NEW, obsId: str = "") -> None:
                     observationWindow.twVideo1.item(row, cfg.MEDIA_FILE_PATH_IDX).text()
                 ] = observationWindow.twVideo1.cellWidget(row, cfg.PLAYER_DISPLAY_IDX).currentText()
 
+        self.project_changed()
+
         if rv == 1:  # save
             self.observationId = ""
             menu_options.update_menu(self)
@@ -1428,17 +1406,6 @@ def check_creation_date(self) -> tuple[int, dict]:
                 else:
                     creation_time_epoch = int(dt.datetime.strptime(media_info[cfg.MEDIA_CREATION_TIME], "%Y-%m-%d %H:%M:%S").timestamp())
                     media_creation_time[media_path] = creation_time_epoch
-
-    """
-    for row in range(self.twVideo1.rowCount()):
-        if self.twVideo1.item(row, 2).text() not in media_not_found_list:
-            media_info = util.accurate_media_analysis(self.ffmpeg_bin, self.twVideo1.item(row, 2).text())
-            if cfg.MEDIA_CREATION_TIME not in media_info or media_info[cfg.MEDIA_CREATION_TIME] == cfg.NA:
-                not_tagged_media_list.append(self.twVideo1.item(row, 2).text())
-            else:
-                creation_time_epoch = int(dt.datetime.strptime(media_info[cfg.MEDIA_CREATION_TIME], "%Y-%m-%d %H:%M:%S").timestamp())
-                self.media_creation_time[self.twVideo1.item(row, 2).text()] = creation_time_epoch
-    """
 
     if not_tagged_media_list:
         dlg = dialog.Results_dialog()
@@ -1519,17 +1486,6 @@ def initialize_new_media_observation(self) -> bool:
     # add all media files to media lists
     self.setDockOptions(QMainWindow.DockOption.AnimatedDocks | QMainWindow.DockOption.AllowNestedDocks)
     self.dw_player = []
-
-    # check if media creation time used as offset
-    # TODO check if cfg.MEDIA_CREATION_TIME dict is present
-    """
-    if self.pj[cfg.OBSERVATIONS][self.observationId].get(cfg.MEDIA_CREATION_DATE_AS_OFFSET, False):
-        r, media_creation_time = check_creation_date(self)
-
-        if r:
-            return False
-        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO][cfg.MEDIA_CREATION_TIME] = dict(media_creation_time)
-    """
 
     # create dock widgets for players
     from . import player_dock_widget
@@ -2416,15 +2372,6 @@ def initialize_new_media_observation(self) -> bool:
 
     self.mpv_timer_out(value=0.0)
 
-    """
-    if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO].get(cfg.OVERLAY, {}):
-        for i in range(cfg.N_PLAYER):
-            # restore overlays
-            if str(i + 1) in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO][cfg.OVERLAY]:
-                self.overlays[i] = self.dw_player[i].player.create_image_overlay()
-                self.resize_dw(i)
-    """
-
     return True
 
 
@@ -2644,16 +2591,6 @@ def event2media_file_name(observation: dict, timestamp: dec) -> str | None:
                 cumul_media_durations.append(floor((cumul_media_durations[-1] + media_duration) * 10**3) / dec(10**3))
             except KeyError:
                 return None
-
-        """
-        cumul_media_durations: list = [dec(0)]
-        for media_file in observation[cfg.FILE][cfg.PLAYER1]:
-            try:
-                media_duration = dec(str(observation[cfg.MEDIA_INFO][cfg.LENGTH][media_file]))
-                cumul_media_durations.append(round(cumul_media_durations[-1] + media_duration, 3))
-            except KeyError:
-                return None
-        """
 
         cumul_media_durations.remove(dec(0))
 

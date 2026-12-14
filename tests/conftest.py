@@ -37,6 +37,7 @@ def test_directory(tmp_path, input_files, monkeypatch, qapp):
     except OSError:
         shutil.copytree(input_files, tmp_path / "files")
     (tmp_path / "output").mkdir()
+    monkeypatch.setenv("BORIS_JOURNAL_DIR", str(tmp_path / "boris_journals"))
     monkeypatch.chdir(tmp_path)
     yield tmp_path
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)

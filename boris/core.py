@@ -20,6 +20,7 @@ This file is part of BORIS.
 
 """
 
+import copy
 import datetime
 import importlib
 import json
@@ -73,6 +74,7 @@ from . import (
     gui_utilities,
     media_backend,
     menu_options,
+    project_persistence,
     version,
 )
 from . import config as cfg
@@ -294,41 +296,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     data: list = []
     not_paired: list = []
 
-    '''
-    def add_button_menu(self, data, menu_obj):
-        """
-        add menu option from dictionary
-        """
-        if isinstance(data, dict):
-            for k, v in data.items():
-                sub_menu = QMenu(k, menu_obj)
-                menu_obj.addMenu(sub_menu)
-                self.add_button_menu(v, sub_menu)
-        elif isinstance(data, list):
-            for element in data:
-                self.add_button_menu(element, menu_obj)
-        else:
-            action = menu_obj.addAction(data.split("|")[1])
-            # tips are used to discriminate the menu option
-            action.setStatusTip(data.split("|")[0])
-            action.setIconVisibleInMenu(False)
-
-    def behavior(self, action: str):
-        """
-        behavior menu
-        """
-        if action == "new":
-            self.add_behavior()
-        if action == "clone":
-            self.clone_behavior()
-        if action == "remove":
-            self.remove_behavior()
-        if action == "remove all":
-            self.remove_all_behaviors()
-        if action == "lower":
-            self.convert_behaviors_keys_to_lower_case()
-    '''
-
     def __init__(self, ffmpeg_bin, parent=None, no_first_launch_dialog: bool = False):
         super(MainWindow, self).__init__(parent)
         self.no_first_launch_dialog = no_first_launch_dialog
@@ -339,25 +306,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.ffmpeg_bin = ffmpeg_bin
         # set icons
         self.setWindowIcon(QIcon(":/small_logo"))
-        """
-        self.tb_export = QToolButton()
-        self.tb_export.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
-        self.tb_export.setIcon(QIcon(":/export"))
-        self.tb_export.setFocusPolicy(Qt.NoFocus)
-        self.toolBar.addWidget(self.tb_export)
-
-        behavior_button_items = [
-            "new|Add new behavior",
-            "clone|Clone behavior",
-            "remove|Remove behavior",
-            "remove all|Remove all behaviors",
-            "lower|Convert keys to lower case",
-        ]
-        self.menu = QMenu()
-        self.menu.triggered.connect(lambda x: self.behavior(action=x.statusTip()))
-        self.add_button_menu(behavior_button_items, self.menu)
-        self.tb_export.setMenu(self.menu)
-        """
 
         gui_utilities.set_icons(self, theme_mode=gui_utilities.theme_mode())
 
@@ -421,6 +369,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.event_store = None
         self._event_store_obs_id = ""
         event_undo.init_undo_stack(self)
+        self.persistence = project_persistence.ProjectSaveCoordinator(self)
 
         self.automaticBackupTimer = QTimer(self)
         self.automaticBackupTimer.timeout.connect(self.automatic_backup)
@@ -518,84 +467,51 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
         project was changed
         """
-        if not getattr(self, "_undo_recording_depth", 0):
+        in_event_mutation = bool(getattr(self, "_undo_recording_depth", 0))
+        if not in_event_mutation:
             event_undo.mark_external_dirty(self)
         self.projectChanged = True
+        if hasattr(self, "persistence"):
+            if not in_event_mutation and getattr(self, "project", False) and isinstance(getattr(self, "pj", None), dict):
+                self.persistence.record_metadata_change(self.pj)
+            else:
+                self.persistence.schedule_autosave()
         menu_options.update_windows_title(self)
 
-    def remove_media_files_path(self):
-        """
-        remove path of media files and images directories
-        """
-
-        if (
-            dialog.MessageDialog(
-                cfg.programName,
-                (
-                    "Removing the path of media files and image directories from the project file is irreversible.<br>"
-                    "Are you sure to continue?"
-                ),
-                (cfg.YES, cfg.NO),
-            )
-            == cfg.NO
-        ):
-            return
-
-        if project_functions.remove_media_files_path(self.pj, self.projectFileName):
+    def _confirm_path_transform(self, prompt: str, fn, *args) -> None:
+        if dialog.MessageDialog(cfg.programName, prompt, (cfg.YES, cfg.NO)) != cfg.NO and fn(*args):
             self.project_changed()
+
+    def remove_media_files_path(self):
+        self._confirm_path_transform(
+            "Removing the path of media files and image directories from the project file is irreversible.<br>Are you sure to continue?",
+            project_functions.remove_media_files_path,
+            self.pj,
+            self.projectFileName,
+        )
 
     def remove_data_files_path(self):
-        """
-        remove data files path
-        """
-
-        if (
-            dialog.MessageDialog(
-                cfg.programName,
-                ("Removing the path of external data files is irreversible.<br>Are you sure to continue?"),
-                (cfg.YES, cfg.NO),
-            )
-            == cfg.NO
-        ):
-            return
-
-        if project_functions.remove_data_files_path(self.pj):
-            self.project_changed()
+        self._confirm_path_transform(
+            "Removing the path of external data files is irreversible.<br>Are you sure to continue?",
+            project_functions.remove_data_files_path,
+            self.pj,
+        )
 
     def set_media_files_path_relative_to_project_dir(self):
-        """
-        ask user confirmation for setting path from media files and path of images directory relative to the project directory
-        """
-
-        if (
-            dialog.MessageDialog(
-                cfg.programName,
-                ("Are you sure to continue?"),
-                (cfg.YES, cfg.NO),
-            )
-            == cfg.NO
-        ):
-            return
-        if project_functions.set_media_paths_relative_to_project_dir(self.pj, self.projectFileName):
-            self.project_changed()
+        self._confirm_path_transform(
+            "Are you sure to continue?",
+            project_functions.set_media_paths_relative_to_project_dir,
+            self.pj,
+            self.projectFileName,
+        )
 
     def set_data_files_path_relative_to_project_dir(self):
-        """
-        ask user confirmation for setting path from data files and path of images directory relative to the project directory
-        """
-
-        if (
-            dialog.MessageDialog(
-                cfg.programName,
-                ("Are you sure to continue?"),
-                (cfg.YES, cfg.NO),
-            )
-            == cfg.NO
-        ):
-            return
-
-        if project_functions.set_data_paths_relative_to_project_dir(self.pj, self.projectFileName):
-            self.project_changed()
+        self._confirm_path_transform(
+            "Are you sure to continue?",
+            project_functions.set_data_paths_relative_to_project_dir,
+            self.pj,
+            self.projectFileName,
+        )
 
     def view_behavior(self):
         """
@@ -917,43 +833,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 ]
                 self.subjects_pad.compose()
 
-    def generate_wav_file_from_media(self, player: str = cfg.PLAYER1) -> None:
-        """
-        extract wav from all media files loaded in player
-        default to player #1 for back compatibility
-        """
-
-        logger.debug("function: create wav file from media")
-
-        # check temp dir for images from ffmpeg
-        tmp_dir = self.ffmpeg_cache_dir if self.ffmpeg_cache_dir and os.path.isdir(self.ffmpeg_cache_dir) else tempfile.gettempdir()
-
-        w = dialog.Info_widget()
-        w.lwi.setVisible(False)
-        w.resize(350, 100)
-        w.setWindowFlags(Qt.WindowType.WindowStaysOnTopHint)
-        w.setWindowTitle(cfg.programName)
-        w.label.setText("Extracting WAV from media files...")
-
-        for media in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE][player]:
-            media_file_path = project_functions.full_path(media, self.projectFileName)
-            if Path(media_file_path).is_file():
-                w.show()
-                QApplication.processEvents()
-
-                if util.extract_wav(self.ffmpeg_bin, media_file_path, tmp_dir) == "":
-                    QMessageBox.critical(
-                        self,
-                        cfg.programName,
-                        f"Error during extracting WAV of the media file {media_file_path}",
-                    )
-                    break
-
-                w.hide()
-
-            else:
-                QMessageBox.warning(self, cfg.programName, f"<b>{media_file_path}</b> file not found")
-
     def generate_wav_file_from_media_file(self, media: str) -> str | None:
         """
         extract wav from all media file
@@ -1147,37 +1026,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if self.playerType != cfg.MEDIA:
             return
 
-        current_media_time = self.dw_player[0].player.time_pos
-
-        tmp_dir = self.ffmpeg_cache_dir if self.ffmpeg_cache_dir and os.path.isdir(self.ffmpeg_cache_dir) else tempfile.gettempdir()
-
-        # unique waveform
-        """
-        if self.pj[cfg.OBSERVATIONS][self.observationId].get(cfg.VISUALIZE_WAVEFORM, False) and not self.pj[cfg.OBSERVATIONS][
-            self.observationId
-        ][cfg.MEDIA_INFO].get(cfg.PLAYER_PLOT_DISPLAY, {}):
-            if not self.waveform:
-                return
-
-            if not self.waveform[cfg.PLAYER1].visibleRegion().isEmpty():
-                try:
-                    wav_file_path = str(
-                        Path(tmp_dir)
-                        / Path(self.dw_player[0].player.playlist[self.dw_player[0].player.playlist_pos]["filename"] + ".wav").name
-                    )
-                except Exception:
-                    return
-
-                if self.waveform[cfg.PLAYER1].wav_file_path == wav_file_path:
-                    self.waveform[cfg.PLAYER1].plot_waveform(current_media_time, window_title=f"Waveform of {self.mem_media_name}")
-                else:
-                    r = self.waveform[cfg.PLAYER1].load_wav(wav_file_path)
-                    if "error" not in r:
-                        self.waveform[cfg.PLAYER1].plot_waveform(current_media_time, window_title=f"Waveform of {self.mem_media_name}")
-                    else:
-                        logger.warning(f"waveform_load_wav error: {r['error']}")
-        """
-
         # multiple waveform
         if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO].get(cfg.PLAYER_PLOT_DISPLAY, {}):
             if not self.actionShow_the_sound_waveform.isChecked():
@@ -1201,33 +1049,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                             self.waveform[media].show()
                     else:
                         self.waveform[media].hide()
-
-        # unique spectrogram
-        """
-        if self.pj[cfg.OBSERVATIONS][self.observationId].get(cfg.VISUALIZE_SPECTROGRAM, False) and not self.pj[cfg.OBSERVATIONS][
-            self.observationId
-        ][cfg.MEDIA_INFO].get(cfg.PLAYER_PLOT_DISPLAY, {}):
-            if not self.spectro:
-                return
-
-            if not self.spectro[cfg.PLAYER1].visibleRegion().isEmpty():
-                try:
-                    wav_file_path = str(
-                        Path(tmp_dir)
-                        / Path(self.dw_player[0].player.playlist[self.dw_player[0].player.playlist_pos]["filename"] + ".wav").name
-                    )
-                except Exception:
-                    return
-
-                if self.spectro[cfg.PLAYER1].wav_file_path == wav_file_path:
-                    self.spectro[cfg.PLAYER1].plot_spectro(current_media_time, window_title=f"Spectrogram of {self.mem_media_name}")
-                else:
-                    r = self.spectro[cfg.PLAYER1].load_wav(wav_file_path)
-                    if "error" not in r:
-                        self.spectro[cfg.PLAYER1].plot_spectro(current_media_time, window_title=f"Spectrogram of {self.mem_media_name}")
-                    else:
-                        logger.warning(f"spectro_load_wav error: {r['error']}")
-        """
 
         # multiple spectrogram
         if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO].get(cfg.PLAYER_PLOT_DISPLAY, {}):
@@ -1315,6 +1136,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 if bcm["name"] == behav_coding_map["name"]:
                     break
             self.pj[cfg.BEHAVIORS_CODING_MAP][idx] = dict(behav_coding_map)
+            self.project_changed()
             return
 
         self.pj[cfg.BEHAVIORS_CODING_MAP].append(behav_coding_map)
@@ -1639,7 +1461,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
 
         if self.observationId and self.projectFileName:
-            if not self.save_project_activated():
+            if not self.save_project_json(self.projectFileName, is_autosave=True):
                 logger.info("project autosaved")
             else:
                 logger.warning("Error autosaving project")
@@ -1660,27 +1482,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         else:
             self.currentSubject = subject
             self.lbFocalSubject.setText(f" Focal subject: <b>{self.currentSubject}</b>")
-
-    def getCurrentMediaByFrame(self, player: str, requiredFrame: int, fps: float) -> tuple[str, int]:
-        """
-        Args:
-            player (str): player
-            requiredFrame (int): required frame
-            fps (float): FPS
-
-        returns:
-            currentMedia
-            frameCurrentMedia
-        """
-        currentMedia: str = ""
-        frameCurrentMedia: int = 0
-        frameMs = 1000 / fps
-        for idx, media in enumerate(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE][player]):
-            if requiredFrame * frameMs < sum(self.dw_player[int(player) - 1].media_durations[0 : idx + 1]):
-                currentMedia = media
-                frameCurrentMedia = requiredFrame - sum(self.dw_player[int(player) - 1].media_durations[0:idx]) / frameMs
-                break
-        return currentMedia, round(frameCurrentMedia)
 
     def extract_frame(self, dw) -> None:
         """
@@ -2338,6 +2139,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             and self.event_store.events is events
             and self.event_store.obs_type == obs_type
         ):
+            if hasattr(self, "persistence"):
+                self.persistence.attach_event_store(self.event_store, target_obs_id)
             return self.event_store
         if target_obs_id == self.observationId:
             if self.event_store is not None:
@@ -2345,11 +2148,18 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             store = event_store_mod.EventStore(events, obs_type)
             self.event_store = store
             self._event_store_obs_id = target_obs_id
+            if hasattr(self, "persistence"):
+                self.persistence.attach_event_store(store, target_obs_id)
             return store
-        return event_store_mod.EventStore.for_observation(self.pj, target_obs_id)
+        store = event_store_mod.EventStore.for_observation(self.pj, target_obs_id)
+        if hasattr(self, "persistence"):
+            self.persistence.track_store(store, target_obs_id)
+        return store
 
     def detach_event_store(self) -> None:
         """Detach and release the active observation EventStore."""
+        if hasattr(self, "persistence"):
+            self.persistence.detach_event_store()
         source_model = self._events_source_model()
         if source_model is not None:
             source_model.detach()
@@ -2830,42 +2640,33 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if "error" in r:
             QMessageBox.warning(self, cfg.programName, r.get("message", "Error on time budget bar plot"))
 
-    def load_project(self, project_path: str, project_changed, pj: dict):
-        """
-        load project into widgets from pj dict
+    def _maybe_recover_project(self, project_path: str, pj: dict) -> tuple[bool, int | None, int | None]:
+        """Detect unmerged crash-recovery journal records and offer one-click recovery."""
+        plan = project_persistence.inspect_recovery(project_path, pj)
+        if plan is None:
+            return False, None, None
+        if plan.external_modification:
+            msg = (
+                "A crash-recovery journal was found for this project, but the project file on disk was modified outside BORIS."
+                f"<br><br>{plan.summary}<br><br>Discard the stale journal or keep it on disk?"
+            )
+            if dialog.MessageDialog(cfg.programName, msg, ("Discard journal", "Keep journal")) == "Discard journal":
+                self.persistence.journal.discard_journal(plan.project_id, project_path, project_persistence.sha256_file(project_path))
+            return False, None, None
+        if not plan.has_pending:
+            return False, None, None
+        msg = f"Unmerged crash-recovery edits were found for this project.<br><br>{plan.summary}<br><br>What do you want to do?"
+        response = dialog.MessageDialog(cfg.programName, msg, ("Recover", cfg.DISCARD, "Keep journal"))
+        if response == "Recover":
+            return True, project_persistence.apply_recovery(pj, plan), plan.loaded_revision
+        if response == cfg.DISCARD:
+            self.persistence.journal.discard_journal(
+                plan.project_id, project_path, project_persistence.sha256_file(project_path), revision=plan.loaded_revision
+            )
+        return False, None, None
 
-        Args:
-            project_path (str): path of project file
-            project_changed (bool): project has changed?
-            pj (dict): BORIS project
-
-        Returns:
-            None
-        """
-        self.detach_event_store()
-        self.pj = dict(pj)
-        self.clear_interface()
-        self.projectChanged = project_changed
-        event_undo.reset_undo_stack(self)
-        self.load_behaviors_in_twEthogram([self.pj[cfg.ETHOGRAM][x][cfg.BEHAVIOR_CODE] for x in self.pj[cfg.ETHOGRAM]])
-        self.load_subjects_in_twSubjects([self.pj[cfg.SUBJECTS][x][cfg.SUBJECT_NAME] for x in self.pj[cfg.SUBJECTS]])
-        self.projectFileName = str(Path(project_path).absolute())
-        self.project = True
-        if str(self.projectFileName) not in self.recent_projects:
-            self.recent_projects = [str(self.projectFileName)] + self.recent_projects
-            self.recent_projects = self.recent_projects[:10]
-            self.set_recent_projects_menu()
-        menu_options.update_menu(self)
-
-    def open_project_activated(self):
-        """
-        open a project
-        triggered by Open project menu and recent projects submenu
-        """
-
-        action = self.sender()
-
-        # check if current observation
+    def _confirm_close_current_project(self) -> bool:
+        """Close active observation and handle unsaved changes before switching/closing project."""
         if self.observationId:
             if (
                 dialog.MessageDialog(
@@ -2877,7 +2678,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             ):
                 observation_operations.close_observation(self)
             else:
-                return
+                return False
 
         if self.projectChanged:
             response = dialog.MessageDialog(
@@ -2885,13 +2686,63 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 "What to do about the current unsaved project?",
                 (cfg.SAVE, cfg.DISCARD, cfg.CANCEL),
             )
-
             if response == cfg.SAVE:
-                if self.save_project_activated() == "not saved":
-                    return
-
+                if self.save_project_activated() in ("not saved", "Not saved", 1, 2, 4):
+                    return False
+                ok, _ = self.persistence.flush_and_wait()
+                if not ok:
+                    return False
             if response == cfg.CANCEL:
-                return
+                return False
+
+        self.persistence.flush_and_wait()
+        return True
+
+    def load_project(
+        self,
+        project_path: str,
+        project_changed,
+        pj: dict,
+        *,
+        recovered_revision: int | None = None,
+        loaded_revision: int | None = None,
+    ):
+        """
+        load project into widgets from pj dict
+        """
+        self.detach_event_store()
+        self.pj = dict(pj)
+        self.clear_interface()
+        self.projectChanged = project_changed
+        event_undo.reset_undo_stack(self)
+        self.load_behaviors_in_twEthogram([self.pj[cfg.ETHOGRAM][x][cfg.BEHAVIOR_CODE] for x in self.pj[cfg.ETHOGRAM]])
+        self.load_subjects_in_twSubjects([self.pj[cfg.SUBJECTS][x][cfg.SUBJECT_NAME] for x in self.pj[cfg.SUBJECTS]])
+        self.projectFileName = str(Path(project_path).absolute()) if project_path else ""
+        self.project = True
+        if hasattr(self, "persistence"):
+            self.persistence.bind_project(
+                self.projectFileName,
+                self.pj,
+                recovered_revision=recovered_revision,
+                loaded_revision=loaded_revision,
+            )
+            if project_changed:
+                event_undo.mark_external_dirty(self)
+                self.persistence.schedule_autosave()
+        if self.projectFileName and str(self.projectFileName) not in self.recent_projects:
+            self.recent_projects = [str(self.projectFileName)] + self.recent_projects
+            self.recent_projects = self.recent_projects[:10]
+            self.set_recent_projects_menu()
+        menu_options.update_menu(self)
+
+    def open_project_activated(self):
+        """
+        open a project
+        triggered by Open project menu and recent projects submenu
+        """
+        action = self.sender()
+        if not self._confirm_close_current_project():
+            return
 
         if action.text() == "Open project":
             file_name, _ = QFileDialog.getOpenFileName(
@@ -2921,8 +2772,12 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             if msg:
                 QMessageBox.information(self, cfg.programName, msg)
 
+            recovered, recovered_rev, loaded_rev = self._maybe_recover_project(project_path, pj)
+            if recovered:
+                project_changed = True
+
             # check behavior keys
-            if project_changed:
+            if project_changed and not recovered:
                 flag_all_upper = True
                 if pj[cfg.ETHOGRAM]:
                     for idx in pj[cfg.ETHOGRAM]:
@@ -2983,40 +2838,21 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                     self.results_objects[-1].ptText.appendHtml(f"Some issues were found in the project<br><br>{msg}")
                     self.results_objects[-1].show()
 
-            self.load_project(project_path, project_changed, pj)
+            self.load_project(
+                project_path,
+                project_changed,
+                pj,
+                recovered_revision=recovered_rev,
+                loaded_revision=loaded_rev,
+            )
             del pj
 
     def import_project_from_observer_template(self):
         """
         import a project from a Noldus Observer (OTX/OTB or ODX)
         """
-        # check if current observation
-        if self.observationId:
-            if (
-                dialog.MessageDialog(
-                    cfg.programName,
-                    "There is a current observation. What do you want to do?",
-                    ("Close observation", "Continue observation"),
-                )
-                == "Close observation"
-            ):
-                observation_operations.close_observation(self)
-            else:
-                return
-
-        if self.projectChanged:
-            response = dialog.MessageDialog(
-                cfg.programName,
-                "What to do about the current unsaved project?",
-                (cfg.SAVE, cfg.DISCARD, cfg.CANCEL),
-            )
-
-            if response == cfg.SAVE:
-                if self.save_project_activated() == "not saved":
-                    return
-
-            if response == cfg.CANCEL:
-                return
+        if not self._confirm_close_current_project():
+            return
 
         file_name, _ = QFileDialog.getOpenFileName(
             self,
@@ -3056,38 +2892,18 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
         close current project
         """
-
-        # check if current observation
-        if self.observationId:
-            response = dialog.MessageDialog(
-                cfg.programName,
-                "There is a current observation. What do you want to do?",
-                ("Close observation", "Continue observation"),
-            )
-            if response == "Close observation":
-                observation_operations.close_observation(self)
-            if response == "Continue observation":
-                return
-
-        if self.projectChanged:
-            response = dialog.MessageDialog(
-                cfg.programName,
-                "What to do about the current unsaved project?",
-                (cfg.SAVE, cfg.DISCARD, cfg.CANCEL),
-            )
-            if response == cfg.SAVE:
-                if self.save_project_activated() == "not saved":
-                    return
-
-            if response == cfg.CANCEL:
-                return
+        if not self._confirm_close_current_project():
+            return
 
         self.projectChanged = False
+        self.projectFileName = ""
         self.setWindowTitle(cfg.programName)
 
-        self.pj = dict(cfg.EMPTY_PROJECT)
+        self.pj = copy.deepcopy(cfg.EMPTY_PROJECT)
 
         self.project = False
+        if hasattr(self, "persistence"):
+            self.persistence.bind_project("", self.pj)
         config_file.read(self)
         menu_options.update_menu(self)
 
@@ -3134,10 +2950,14 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 )
 
                 if response == cfg.SAVE:
-                    self.save_project_activated()
+                    if self.save_project_activated() in ("not saved", "Not saved", 1, 2, 4):
+                        return
+                    self.persistence.flush_and_wait()
 
                 if response == cfg.CANCEL:
                     return
+
+            self.persistence.flush_and_wait()
 
             # empty main window tables
             for w in (self.twEthogram, self.twSubjects):
@@ -3145,8 +2965,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         newProjectWindow = project.projectDialog()
 
-        # pass copy of self.pj
-        newProjectWindow.pj = dict(self.pj)
+        # pass deep copy of self.pj so Cancel never mutates live state and diffs are exact
+        newProjectWindow.pj = copy.deepcopy(self.pj)
 
         # pass config_param
         newProjectWindow.config_param = dict(self.config_param)
@@ -3275,7 +3095,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         newProjectWindow.dteDate.setDisplayFormat("yyyy-MM-dd hh:mm:ss")
 
         if mode == cfg.NEW:
-            newProjectWindow.pj = dict(cfg.EMPTY_PROJECT)
+            newProjectWindow.pj = copy.deepcopy(cfg.EMPTY_PROJECT)
 
         # warning
         if mode == cfg.EDIT and self.pj[cfg.OBSERVATIONS]:
@@ -3295,17 +3115,19 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 return
 
         if newProjectWindow.exec_():  # button OK returns True
-            if mode == cfg.NEW:
-                self.projectFileName = ""
-                self.project_changed()
-
-            if mode == cfg.EDIT:
-                if not self.projectChanged:
-                    self.projectChanged = dict(self.pj) != dict(newProjectWindow.pj)
+            changed = mode == cfg.NEW or (self.pj != newProjectWindow.pj)
 
             # retrieve project dict from window
-            self.pj = dict(newProjectWindow.pj)
+            self.pj = copy.deepcopy(newProjectWindow.pj)
             self.project = True
+
+            if mode == cfg.NEW:
+                self.projectFileName = ""
+                if hasattr(self, "persistence"):
+                    self.persistence.bind_project("", self.pj)
+                self.project_changed()
+            elif changed:
+                self.project_changed()
 
             # time format
             if newProjectWindow.rbSeconds.isChecked():
@@ -3331,18 +3153,10 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         del newProjectWindow
 
-    def save_project_json(self, project_file_name: str) -> int | None:
+    def save_project_json(self, project_file_name: str, *, is_autosave: bool = False, wait: bool = False) -> int | None:
         """
-        save project to JSON file
-        convert Decimal type in float
-
-        Args:
-            project_file_name (str): path of project to save
-
-        Returns:
-            str:
+        Save project to JSON/.boris.gz file via revision-tracked background atomic QSaveFile.
         """
-
         logger.debug(f"init save_project_json function {project_file_name}")
 
         if self.save_project_json_started:
@@ -3352,51 +3166,48 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.save_project_json_started = True
 
         try:
-            # check if project contains IMAGES observations
-            flag_images_obs = False
-            for obs_id in self.pj[cfg.OBSERVATIONS]:
-                if self.pj[cfg.OBSERVATIONS][obs_id][cfg.TYPE] == cfg.IMAGES:
-                    flag_images_obs = True
-                    break
-
-            if flag_images_obs:
-                self.pj[cfg.PROJECT_VERSION] = ".".join((str(x) for x in cfg.IMAGES_OBS_PROJECT_MIN_VERSION))
-            else:
-                self.pj[cfg.PROJECT_VERSION] = cfg.project_format_version
-
-            # project file indentation
             file_indentation = self.config_param.get(cfg.PROJECT_FILE_INDENTATION, cfg.PROJECT_FILE_INDENTATION_DEFAULT_VALUE)
-            project_functions.write_project_json(project_file_name, self.pj, file_indentation)
-
-            self.projectChanged = False
-            event_undo.mark_undo_clean(self)
-            menu_options.update_windows_title(self)
-
+            rc = self.persistence.save_project(project_file_name, self.pj, file_indentation, is_autosave=is_autosave, wait=wait)
             logger.debug("end save_project_json function")
-            return 0
-
+            return rc
         except PermissionError:
-            QMessageBox.critical(
-                None,
-                cfg.programName,
-                "Permission denied to save the project file. Try another directory",
-                QMessageBox.StandardButton.Ok,
-                QMessageBox.StandardButton.NoButton,
-            )
+            if not is_autosave:
+                QMessageBox.critical(
+                    None, cfg.programName, "Permission denied to save the project file. Try another directory",
+                    QMessageBox.StandardButton.Ok, QMessageBox.StandardButton.NoButton,
+                )
             return 1
-
-        except OSError:
-            _, value, _ = sys.exc_info()
-            QMessageBox.critical(None, cfg.programName, f"Error saving the project file: {value}", QMessageBox.StandardButton.Ok)
-            return 4
-
-        except Exception:
-            _, value, _ = sys.exc_info()
-            QMessageBox.critical(None, cfg.programName, f"Error saving the project file: {value}", QMessageBox.StandardButton.Ok)
-            return 2
-
+        except Exception as exc:  # noqa: BLE001
+            if not is_autosave:
+                QMessageBox.critical(None, cfg.programName, f"Error saving the project file: {exc}", QMessageBox.StandardButton.Ok)
+            return 4 if isinstance(exc, OSError) else 2
         finally:
             self.save_project_json_started = False
+
+    def _resolve_save_path(self, title: str, initial_path: str) -> str:
+        """Prompt for a .boris / .boris.gz destination path and confirm overwrite when extension is appended."""
+        file_name, filtr = QFileDialog().getSaveFileName(
+            self,
+            title,
+            initial_path,
+            "Project files (*.boris);;Compressed project files (*.boris.gz);;All files (*)",
+        )
+        if not file_name:
+            return ""
+        ext_map = {"Project files (*.boris)": ".boris", "Compressed project files (*.boris.gz)": ".boris.gz"}
+        target_ext = ext_map.get(filtr, "")
+        if target_ext and not file_name.endswith(target_ext):
+            for other_ext in (".boris.gz", ".boris"):
+                if file_name.endswith(other_ext):
+                    file_name = file_name[: -len(other_ext)]
+                    break
+            file_name += target_ext
+            if (
+                Path(file_name).is_file()
+                and dialog.MessageDialog(cfg.programName, f"The file {file_name} already exists.", (cfg.CANCEL, cfg.OVERWRITE)) == cfg.CANCEL
+            ):
+                return ""
+        return file_name
 
     def save_project_as_activated(self):
         """
@@ -3404,58 +3215,17 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
         logger.debug("function: save_project_as_activated")
 
-        project_new_file_name, filtr = QFileDialog().getSaveFileName(
-            self,
-            "Save project as",
-            os.path.dirname(self.projectFileName),
-            ("Project files (*.boris);;Compressed project files (*.boris.gz);;All files (*)"),
-        )
-
+        self.persistence.flush_and_wait()
+        project_new_file_name = self._resolve_save_path("Save project as", os.path.dirname(self.projectFileName))
         if not project_new_file_name:
             return "Not saved"
+
+        if self.save_project_json(project_new_file_name, wait=True) == 0:
+            self.projectFileName = project_new_file_name
+            self.check_project_integrity_open_save()
+            menu_options.update_windows_title(self)
         else:
-            # add .boris if filter is .boris
-            if filtr == "Project files (*.boris)" and os.path.splitext(project_new_file_name)[1] != ".boris":
-                if project_new_file_name.endswith(".boris.gz"):
-                    project_new_file_name = os.path.splitext(os.path.splitext(project_new_file_name)[0])[0]
-                project_new_file_name += ".boris"
-                # check if file name with extension already exists
-                if Path(project_new_file_name).is_file():
-                    if (
-                        dialog.MessageDialog(
-                            cfg.programName,
-                            f"The file {project_new_file_name} already exists.",
-                            (cfg.CANCEL, cfg.OVERWRITE),
-                        )
-                        == cfg.CANCEL
-                    ):
-                        return "Not saved"
-            # add .boris.gz if filter is .boris.gz
-            if filtr == "Compressed project files (*.boris.gz)" and os.path.splitext(project_new_file_name)[1] != ".boris.gz":
-                if project_new_file_name.endswith(".boris"):
-                    project_new_file_name = os.path.splitext(project_new_file_name)[0]
-                project_new_file_name += ".boris.gz"
-                # check if file name with extension already exists
-                if Path(project_new_file_name).is_file():
-                    if (
-                        dialog.MessageDialog(
-                            cfg.programName,
-                            f"The file {project_new_file_name} already exists.",
-                            (cfg.CANCEL, cfg.OVERWRITE),
-                        )
-                        == cfg.CANCEL
-                    ):
-                        return "Not saved"
-
-            if self.save_project_json(project_new_file_name) == 0:
-                self.projectFileName = project_new_file_name
-
-                self.check_project_integrity_open_save()
-
-                # update windows title
-                menu_options.update_windows_title(self)
-            else:
-                return "Not saved"
+            return "Not saved"
 
     def check_project_integrity_open_save(self) -> None:
         """
@@ -3464,13 +3234,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
 
         logger.debug("check project integrity open save")
-
-        if self.config_param["automatic_backup"]:
-            return
-
-        logger.debug(
-            f"{self.config_param[cfg.CHECK_PROJECT_INTEGRITY] if cfg.CHECK_PROJECT_INTEGRITY in self.config_param else 'Check project integrity config NOT FOUND'=}"
-        )
 
         if self.config_param.get(cfg.CHECK_PROJECT_INTEGRITY, True):
             msg = project_functions.check_project_integrity(
@@ -3495,70 +3258,22 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         logger.debug(f"Project file name: {self.projectFileName}")
 
         if not self.projectFileName:
-            if not self.pj[cfg.PROJECT_NAME]:
-                txt = "NONAME.boris"
-            else:
-                txt = self.pj[cfg.PROJECT_NAME] + ".boris"
+            txt = (self.pj[cfg.PROJECT_NAME] or "NONAME") + ".boris"
             os.chdir(os.path.expanduser("~"))
-
-            self.projectFileName, filtr = QFileDialog().getSaveFileName(
-                self,
-                "Save project",
-                txt,
-                ("Project files (*.boris);;Compressed project files (*.boris.gz);;All files (*)"),
-            )
-
-            if not self.projectFileName:
+            chosen_path = self._resolve_save_path("Save project", txt)
+            if not chosen_path:
                 return "not saved"
-
-            # add .boris if filter = 'Projects file (*.boris)'
-            if filtr == "Project files (*.boris)" and os.path.splitext(self.projectFileName)[1] != ".boris":
-                if self.projectFileName.endswith(".boris.gz"):
-                    self.projectFileName = os.path.splitext(os.path.splitext(self.projectFileName)[0])[0]
-                self.projectFileName += ".boris"
-                # check if file name with extension already exists
-                if Path(self.projectFileName).is_file():
-                    if (
-                        dialog.MessageDialog(
-                            cfg.programName,
-                            f"The file {self.projectFileName} already exists.",
-                            (cfg.CANCEL, cfg.OVERWRITE),
-                        )
-                        == cfg.CANCEL
-                    ):
-                        self.projectFileName = ""
-                        return ""
-
-            # add .boris.gz if filter is .boris.gz
-            if filtr == "Compressed project files (*.boris.gz)" and os.path.splitext(self.projectFileName)[1] != ".boris.gz":
-                if self.projectFileName.endswith(".boris"):
-                    self.projectFileName = os.path.splitext(self.projectFileName)[0]
-
-                self.projectFileName += ".boris.gz"
-                # check if file name with extension already exists
-                if Path(self.projectFileName).is_file() and (
-                    dialog.MessageDialog(
-                        cfg.programName,
-                        f"The file {self.projectFileName} already exists.",
-                        (cfg.CANCEL, cfg.OVERWRITE),
-                    )
-                    == cfg.CANCEL
-                ):
-                    self.projectFileName = ""
-                    return ""
-
-            r = self.save_project_json(self.projectFileName)
+            r = self.save_project_json(chosen_path, wait=True)
             if r:
-                self.projectFileName = ""
                 return r
+            self.projectFileName = chosen_path
+            menu_options.update_windows_title(self)
             self.check_project_integrity_open_save()
+            return ""
 
-        else:
-            r = self.save_project_json(self.projectFileName)
-            self.check_project_integrity_open_save()
-            return r
-
-        return ""
+        r = self.save_project_json(self.projectFileName)
+        self.check_project_integrity_open_save()
+        return r
 
     def live_timer_out(self):
         """
@@ -3835,85 +3550,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         QMessageBox.warning(self, cfg.programName, "Function not yet implemented")
         return
 
-        # if not self.observationId:
-        #    self.no_observation()
-        #    return
-
-    #
-    # if self.twEvents.selectedItems():
-    #    row_s = self.twEvents.selectedItems()[0].row()
-    #    row_e = self.twEvents.selectedItems()[-1].row()
-    #    eventtime_s = self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][row_s][0]
-    #    eventtime_e = self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][row_e][0]
-    #
-    #    durations = []  # in seconds
-    #
-    #    # TODO: check for 2nd player
-    #    for mediaFile in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE][cfg.PLAYER1]:
-    #        durations.append(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO]["length"][mediaFile])
-    #
-    #    mediaFileIdx_s = [idx1 for idx1, x in enumerate(durations) if eventtime_s >= sum(durations[0:idx1])][-1]
-    #    media_path_s = self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE][cfg.PLAYER1][mediaFileIdx_s]
-    #
-    #    mediaFileIdx_e = [idx1 for idx1, x in enumerate(durations) if eventtime_e >= sum(durations[0:idx1])][-1]
-    #    media_path_e = self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE][cfg.PLAYER1][mediaFileIdx_e]
-    #
-    #    # calculate time for current media file in case of many queued media files
-    #
-    #    eventtime_onmedia_s = round(eventtime_s - util.float2decimal(sum(durations[0:mediaFileIdx_s])), 3)
-    #    eventtime_onmedia_e = round(eventtime_e - util.float2decimal(sum(durations[0:mediaFileIdx_e])), 3)
-    #
-    #    if media_path_s != media_path_e:
-    #        return
-    #
-    #    media_path = media_path_s
-    #
-    #    # example of external command defined in environment:
-    #    # export BORISEXTERNAL="myprog -i {MEDIA_PATH} -s {START_S} -e {END_S} {DURATION_MS} --other"
-    #
-    #    if "BORISEXTERNAL" in os.environ:
-    #        external_command_template = os.environ["BORISEXTERNAL"]
-    #    else:
-    #        return
-    #
-    #    external_command = external_command_template.format(
-    #        OBS_ID=self.observationId,
-    #        MEDIA_PATH=f'"{media_path}"',
-    #        MEDIA_BASENAME=f'"{os.path.basename(media_path)}"',
-    #        START_S=eventtime_onmedia_s,
-    #        END_S=eventtime_onmedia_e,
-    #        START_MS=eventtime_onmedia_s * 1000,
-    #        END_MS=eventtime_onmedia_e * 1000,
-    #        DURATION_S=eventtime_onmedia_e - eventtime_onmedia_s,
-    #        DURATION_MS=(eventtime_onmedia_e - eventtime_onmedia_s) * 1000,
-    #    )
-    #
-    #    print(external_command)
-    #    """
-    #    p = subprocess.Popen(external_command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True)
-    #    """
-    #    """
-    #    if eventtimeS == eventtimeE:
-    #        q = []
-    #    else:
-    #        durationsec = eventtimeE-eventtimeS
-    #        q = ["--durationmsec",str(int(durationsec*1000))]
-    #    args = [ex, "-f",os.path.abspath(fn),"--seekmsec",str(int(eventtimeS*1000)),*q,*("--size 1 --track 1 --redetect 100")
-    #    .split(" ")]
-    #    if os.path.split(fn)[1].split("_")[0] in set(["A1","A2","A3","A4","A5","A6","A7","A8","A9","A10"]):
-    #        args.append("--flip")
-    #        args.append("2")
-    #    print (os.path.split(fn)[1].split("_")[0])
-    #    print ("running",ex,"with",args,"in",os.path.split(ex)[0])
-    #    #pid = subprocess.Popen(args,executable=ex,cwd=os.path.split(ex)[0])
-    #    """
-
-    def no_media(self):
-        QMessageBox.warning(self, cfg.programName, "There is no media available")
-
-    def no_project(self):
-        QMessageBox.warning(self, cfg.programName, "There is no project")
-
     def no_observation(self):
         QMessageBox.warning(self, cfg.programName, "There is no current observation")
 
@@ -4020,12 +3656,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 write_event.write_event(self, event, time_)
             else:
                 write_event.write_event(self, event, cumulative_time)
-
-    def keypress_signal_from_behaviors_coding_map(self, event):
-        """
-        receive signal from behaviors coding map
-        """
-        self.keyPressEvent(event)
 
     def video_slider_sliderMoved(self):
         """
@@ -5357,28 +4987,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.find_dialog.lb_message.setText('<font color="red">Nothing to search!</font>')
             return
 
-        # search in twevents
-
-        # for event_idx in range(self.twEvents.rowCount()):
-        #    if event_idx <= self.find_dialog.currentIdx:
-        #        continue
-        #
-        #    if (not self.find_dialog.cbFindInSelectedEvents.isChecked()) or (
-        #        self.find_dialog.cbFindInSelectedEvents.isChecked() and event_idx in self.find_dialog.rowsToFind
-        #    ):
-        #        for idx in fields_list:
-        #            if (
-        #                self.find_dialog.cb_case_sensitive.isChecked()
-        #                and self.find_dialog.findText.text() in self.twEvents.item(event_idx, idx).text()
-        #            ) or (
-        #                not self.find_dialog.cb_case_sensitive.isChecked()
-        #                and self.find_dialog.findText.text().upper() in self.twEvents.item(event_idx, idx).text().upper()
-        #            ):
-        #                self.find_dialog.currentIdx = event_idx
-        #                self.twEvents.scrollToItem(self.twEvents.item(event_idx, 0))
-        #                self.twEvents.selectRow(event_idx)
-        #                return
-
         for event_idx, event in enumerate(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]):
             if event_idx <= self.find_dialog.currentIdx:
                 continue
@@ -5669,8 +5277,13 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             )
 
             if response == cfg.SAVE:
-                if self.save_project_activated() == "not saved":
+                if self.save_project_activated() in ("not saved", "Not saved", 1, 2, 4):
                     event.ignore()
+                    return
+                ok, _ = self.persistence.flush_and_wait()
+                if not ok:
+                    event.ignore()
+                    return
 
             if response == cfg.CANCEL:
                 try:
@@ -5678,6 +5291,10 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 except KeyError:
                     logger.warning("no refresh_preferences key")
                 event.ignore()
+                return
+
+        self.persistence.flush_and_wait()
+        self.persistence.shutdown()
 
         if "refresh_preferences" not in self.config_param:
             config_file.save(self)
@@ -6069,7 +5686,16 @@ def main(argv=None):
         else:
             if msg:
                 QMessageBox.information(window, cfg.programName, msg)
-            window.load_project(project_path, project_changed, pj)
+            recovered, recovered_rev, loaded_rev = window._maybe_recover_project(project_path, pj)
+            if recovered:
+                project_changed = True
+            window.load_project(
+                project_path,
+                project_changed,
+                pj,
+                recovered_revision=recovered_rev,
+                loaded_revision=loaded_rev,
+            )
 
         # check project integrity
         # read config
@@ -6115,23 +5741,6 @@ def main(argv=None):
                 QMessageBox.StandardButton.NoButton,
             )
             sys.exit()
-
-    """
-    if sys.platform.startswith("darwin"):
-        msg = "This version of BORIS for macOS is still EXPERIMENTAL and should be used at your own risk."
-        if window.MPV_IPC_MODE and not options.ipc:
-            msg += (
-                "<br><br>The MPV library (libmpv) was not found: the video will be displayed in separate mpv windows.<br>"
-                "Install mpv with Homebrew (<b>brew install mpv</b>) to display the video in the BORIS window."
-            )
-        QMessageBox.warning(
-            None,
-            cfg.programName,
-            msg,
-            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
-            QMessageBox.StandardButton.NoButton,
-        )
-    """
 
     window.show()
     window.raise_()  # for overlapping widget (?)

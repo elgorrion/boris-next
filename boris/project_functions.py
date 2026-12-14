@@ -475,19 +475,6 @@ def check_project_integrity(
             if not timestamp.is_nan() and not (-2147483647 <= timestamp <= 2147483647):
                 out_events += f"Observation: <b>{obs_id}</b><br>The timestamp {timestamp} is not between -2147483647 and 2147483647.<br>"
 
-        """
-        # check if media length available
-        if pj[cfg.OBSERVATIONS][obs_id][cfg.TYPE] == cfg.MEDIA:
-            for nplayer in cfg.ALL_PLAYERS:
-                if nplayer in pj[cfg.OBSERVATIONS][obs_id][cfg.FILE]:
-                    for media_file in pj[cfg.OBSERVATIONS][obs_id][cfg.FILE][nplayer]:
-                        try:
-                            pj[cfg.OBSERVATIONS][obs_id][cfg.MEDIA_INFO][cfg.LENGTH][media_file]
-                        except KeyError:
-                            out += "<br><br>" if out else ""
-                            out += f"Observation: <b>{obs_id}</b><br>Length not available for media file <b>{media_file}</b>"
-        """
-
     out += "<br><br>" if out else ""
     out += out_events
 
@@ -1659,83 +1646,10 @@ def event_type(code: str, ethogram: dict) -> str | None:
     return None
 
 
-def fix_unpaired_state_events(ethogram: dict, observation: dict, fix_at_time: dec) -> list:
-    """
-    fix unpaired state events in observation
-
-    Args:
-        ethogram (dict): ethogram dictionary
-        observation (dict): observation dictionary
-        fix_at_time (Decimal): time to fix the unpaired events
-
-    Returns:
-        list: list of events with state events fixed
-    """
-
-    closing_events_to_add: list = []
-    subjects: list = [event[cfg.EVENT_SUBJECT_FIELD_IDX] for event in observation[cfg.EVENTS]]
-    ethogram_behaviors: dict = {ethogram[idx][cfg.BEHAVIOR_CODE] for idx in ethogram}
-
-    for subject in sorted(set(subjects)):
-        behaviors: list = [
-            event[cfg.EVENT_BEHAVIOR_FIELD_IDX] for event in observation[cfg.EVENTS] if event[cfg.EVENT_SUBJECT_FIELD_IDX] == subject
-        ]
-
-        for behavior in sorted(set(behaviors)):
-            if (behavior in ethogram_behaviors) and (event_type(behavior, ethogram) in cfg.STATE_EVENT_TYPES):
-                lst, memTime = [], {}
-                for event in [
-                    event
-                    for event in observation[cfg.EVENTS]
-                    if event[cfg.EVENT_BEHAVIOR_FIELD_IDX] == behavior and event[cfg.EVENT_SUBJECT_FIELD_IDX] == subject
-                ]:
-                    behav_modif = [
-                        event[cfg.EVENT_BEHAVIOR_FIELD_IDX],
-                        event[cfg.EVENT_MODIFIER_FIELD_IDX],
-                    ]
-
-                    if behav_modif in lst:
-                        lst.remove(behav_modif)
-                        del memTime[str(behav_modif)]
-                    else:
-                        lst.append(behav_modif)
-                        memTime[str(behav_modif)] = event[cfg.EVENT_TIME_FIELD_IDX]
-
-                for event in lst:
-                    last_event_time = max([fix_at_time] + [x[0] for x in closing_events_to_add])
-
-                    closing_events_to_add.append(
-                        [
-                            last_event_time + dec("0.001"),
-                            subject,
-                            behavior,
-                            event[1],  # modifiers
-                            "Event automatically added by the fix unpaired state events function",
-                            cfg.NA,  # frame index
-                        ]
-                    )
-
-    return closing_events_to_add
-
-
-def fix_unpaired_state_events2(ethogram: dict, events: list, fix_at_time: dec) -> list:
-    """
-    fix unpaired state events in events list
-
-    Args:
-        ethogram (dict): ethogram dictionary
-        events (list): list of events
-        fix_at_time (Decimal): time to fix the unpaired events
-
-    Returns:
-        list: list of events with state events fixed
-    """
-
-    logger.debug("fix_unpaired_state_events2 function")
-
+def _fix_unpaired_state_events(ethogram: dict, events: list, fix_at_time: dec, time_increment: dec = dec(0)) -> list:
     closing_events_to_add: list = []
     subjects: list = [event[cfg.EVENT_SUBJECT_FIELD_IDX] for event in events]
-    ethogram_behaviors: dict = {ethogram[idx][cfg.BEHAVIOR_CODE] for idx in ethogram}
+    ethogram_behaviors: set = {ethogram[idx][cfg.BEHAVIOR_CODE] for idx in ethogram}
 
     for subject in sorted(set(subjects)):
         behaviors: list = [event[cfg.EVENT_BEHAVIOR_FIELD_IDX] for event in events if event[cfg.EVENT_SUBJECT_FIELD_IDX] == subject]
@@ -1743,31 +1657,20 @@ def fix_unpaired_state_events2(ethogram: dict, events: list, fix_at_time: dec) -
         for behavior in sorted(set(behaviors)):
             if (behavior in ethogram_behaviors) and (event_type(behavior, ethogram) in cfg.STATE_EVENT_TYPES):
                 lst: list = []
-                memTime: dict = {}
-                for event in [
-                    event
-                    for event in events
-                    if event[cfg.EVENT_BEHAVIOR_FIELD_IDX] == behavior and event[cfg.EVENT_SUBJECT_FIELD_IDX] == subject
-                ]:
-                    behav_modif = [
-                        event[cfg.EVENT_BEHAVIOR_FIELD_IDX],
-                        event[cfg.EVENT_MODIFIER_FIELD_IDX],
-                    ]
-
+                for event in events:
+                    if event[cfg.EVENT_BEHAVIOR_FIELD_IDX] != behavior or event[cfg.EVENT_SUBJECT_FIELD_IDX] != subject:
+                        continue
+                    behav_modif = [event[cfg.EVENT_BEHAVIOR_FIELD_IDX], event[cfg.EVENT_MODIFIER_FIELD_IDX]]
                     if behav_modif in lst:
                         lst.remove(behav_modif)
-                        del memTime[str(behav_modif)]
                     else:
                         lst.append(behav_modif)
-                        memTime[str(behav_modif)] = event[cfg.EVENT_TIME_FIELD_IDX]
 
                 for event in lst:
                     last_event_time = max([fix_at_time] + [x[0] for x in closing_events_to_add])
-
                     closing_events_to_add.append(
                         [
-                            # last_event_time + dec("0.001"),
-                            last_event_time,
+                            last_event_time + time_increment,
                             subject,
                             behavior,
                             event[1],  # modifiers
@@ -1777,6 +1680,17 @@ def fix_unpaired_state_events2(ethogram: dict, events: list, fix_at_time: dec) -
                     )
 
     return closing_events_to_add
+
+
+def fix_unpaired_state_events(ethogram: dict, observation: dict, fix_at_time: dec) -> list:
+    """Fix unpaired state events in observation."""
+    return _fix_unpaired_state_events(ethogram, observation[cfg.EVENTS], fix_at_time, dec("0.001"))
+
+
+def fix_unpaired_state_events2(ethogram: dict, events: list, fix_at_time: dec) -> list:
+    """Fix unpaired state events in events list."""
+    logger.debug("fix_unpaired_state_events2 function")
+    return _fix_unpaired_state_events(ethogram, events, fix_at_time)
 
 
 def has_audio(observation: dict, media_file_path: str) -> bool:

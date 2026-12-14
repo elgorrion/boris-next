@@ -148,3 +148,34 @@ def mpv_ipc_mode_required(argv: Sequence[str] | None = None) -> bool:
     if is_ipc_requested(argv):
         return True
     return sys.platform.startswith("darwin") and probe_mpv(allow_interactive_recovery=False) is None
+
+
+def resolve_video_backend(platform: str | None = None, *, ipc_mode: bool = False) -> str:
+    """Return the active video backend: 'ipc', 'opengl', or 'wid'.
+
+    macOS never supports the legacy '--wid' backend and always uses 'opengl' when not in IPC mode.
+    Linux and Windows default to 'wid' unless BORIS_VIDEO_BACKEND=opengl is set explicitly.
+    """
+    if ipc_mode:
+        return "ipc"
+
+    plat = (sys.platform if platform is None else platform).lower()
+    override = os.environ.get("BORIS_VIDEO_BACKEND", "").strip().lower()
+    if override == "opengl":
+        return "opengl"
+    if override == "wid":
+        if plat.startswith("darwin"):
+            logger.warning("BORIS_VIDEO_BACKEND=wid is unsupported on macOS; using opengl backend")
+            return "opengl"
+        return "wid"
+    if override:
+        logger.warning("Ignoring unsupported BORIS_VIDEO_BACKEND=%r; using platform default", override)
+
+    if plat.startswith("darwin"):
+        return "opengl"
+    return "wid"
+
+
+def uses_opengl_renderer(platform: str | None = None, *, ipc_mode: bool = False) -> bool:
+    """Return True when the active video backend uses the Qt OpenGL libmpv renderer."""
+    return resolve_video_backend(platform=platform, ipc_mode=ipc_mode) == "opengl"

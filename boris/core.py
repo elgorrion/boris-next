@@ -5540,7 +5540,7 @@ def main(argv=None):
         media_backend.probe_mpv(allow_interactive_recovery=True)
 
     video_render_widget = None
-    if sys.platform.startswith("darwin") and not ipc_mode:
+    if media_backend.uses_opengl_renderer(ipc_mode=ipc_mode):
         from . import video_render_widget
 
         video_render_widget.set_opengl_defaults()

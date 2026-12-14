@@ -19,10 +19,11 @@ This file is part of BORIS.
   along with this program; if not see <http://www.gnu.org/licenses/>.
 
 
-Video widget for macOS
+Cross-platform OpenGL video widget using the libmpv render API.
 
-On macOS mpv can not draw into the window of another process and the --wid option of libmpv
-does not work with Qt widgets. The video is drawn in a QOpenGLWidget with the mpv render API instead.
+On macOS mpv cannot draw into the window of another process and the --wid option of libmpv
+does not work with Qt widgets. On Linux (Wayland/X11) and Windows, the same QOpenGLWidget +
+mpv render API path provides an opt-in unified GPU renderer via BORIS_VIDEO_BACKEND=opengl.
 
 The player is an EmbeddedMPV (see player_dock_widget.py).
 The render context must be released (release_render_context) before the mpv player is terminated.
@@ -30,14 +31,15 @@ The render context must be released (release_render_context) before the mpv play
 
 import ctypes
 import logging
+import sys
 import time
 import weakref
 
 from PySide6.QtCore import QCoreApplication, QElapsedTimer, QEventLoop, Qt, Signal
-from PySide6.QtGui import QSurfaceFormat
+from PySide6.QtGui import QGuiApplication, QOpenGLContext, QSurfaceFormat
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
-from . import mpv2 as mpv
+from . import media_backend
 
 logger = logging.getLogger(__name__)
 
@@ -47,28 +49,51 @@ GL_COLOR_BUFFER_BIT = 0x00004000
 WHEEL_STEP = 120
 
 # The screenshots (used for the geometric measurements and the frame extraction) are made by software
-# and mpv can not use the frames decoded by VideoToolbox without copy-back.
-# The copy-back adds about 5% of CPU usage of one core (1440x1080 H.264 video, Apple silicon)
+# and mpv can not use hardware-decoded frames without copy-back.
 HWDEC_COPY_BACK = {"auto": "auto-copy", "auto-safe": "auto-copy-safe"}
 
-_opengl_lib = ctypes.CDLL("/System/Library/Frameworks/OpenGL.framework/OpenGL")
+_UNSET = object()
+_embedded_mpv_cls_cache: dict[type, type] = {}
 
 # all video widgets, for releasing them before BORIS quits
 _widgets = weakref.WeakSet()
 
 
-def _get_proc_address(_ctx, name: bytes):
-    """
-    returns the address of an OpenGL function (called by mpv)
-    """
-    try:
-        return ctypes.cast(getattr(_opengl_lib, name.decode("ascii")), ctypes.c_void_p).value
-    except AttributeError:
-        return None
+def _mpv_module():
+    """Return the lazily loaded boris.mpv2 module without interactive recovery."""
+    return media_backend.load_mpv(allow_interactive_recovery=False)
 
 
-# keep a reference on the callback to prevent garbage collection
-_get_proc_address_fn = mpv.MpvGlGetProcAddressFn(_get_proc_address)
+def _get_proc_address(_ctx, name: bytes) -> int:
+    """Return the address of an OpenGL function (called by libmpv)."""
+    ctx = QOpenGLContext.currentContext()
+    if ctx is None or not name:
+        return 0
+    return int(ctx.getProcAddress(bytes(name)) or 0)
+
+
+def _native_display_render_params() -> dict[str, ctypes.c_void_p]:
+    """Return Linux Wayland/X11 native display params for mpv_render_context_create, if available."""
+    if not sys.platform.startswith("linux"):
+        return {}
+    app = QGuiApplication.instance()
+    if app is None:
+        return {}
+    native_interface = getattr(app, "nativeInterface", None)
+    if native_interface is None:
+        return {}
+    iface = native_interface()
+    if iface is None or not hasattr(iface, "display"):
+        return {}
+    platform_name = (app.platformName() or "").lower()
+    ptr = int(iface.display() or 0)
+    if not ptr:
+        return {}
+    if platform_name.startswith("wayland"):
+        return {"wl_display": ctypes.c_void_p(ptr)}
+    if platform_name in ("xcb", "x11"):
+        return {"x11_display": ctypes.c_void_p(ptr)}
+    return {}
 
 
 def set_opengl_defaults() -> None:
@@ -97,10 +122,20 @@ def release_all() -> None:
             player.terminate()
 
 
-class EmbeddedMPV(mpv.MPV):
+class EmbeddedMPV:
     """
     libmpv player displayed in a VideoRenderWidget
     """
+
+    def __new__(cls, video_widget, **kwargs):
+        if cls is EmbeddedMPV:
+            base_mpv = _mpv_module().MPV
+            sub_cls = _embedded_mpv_cls_cache.get(base_mpv)
+            if sub_cls is None:
+                sub_cls = type("EmbeddedMPV", (EmbeddedMPV, base_mpv), {})
+                _embedded_mpv_cls_cache[base_mpv] = sub_cls
+            return object.__new__(sub_cls)
+        return super().__new__(cls)
 
     def __init__(self, video_widget, **kwargs):
         # video-timing-offset=0: mpv sends the frames at their display time (see VideoRenderWidget.paintGL)
@@ -123,7 +158,9 @@ class EmbeddedMPV(mpv.MPV):
             return next((k for k, v in HWDEC_COPY_BACK.items() if v == value), value)
         return value
 
-    def command(self, name, *args, decoder=mpv.strict_decoder, **kwargs):
+    def command(self, name, *args, decoder=_UNSET, **kwargs):
+        if decoder is _UNSET:
+            decoder = _mpv_module().strict_decoder
         if name.replace("_", "-").startswith("screenshot"):
             # The render context can be required for the screenshot and works only in the GUI thread:
             # a synchronous command would block the GUI thread and mpv forever
@@ -140,12 +177,16 @@ class VideoRenderWidget(QOpenGLWidget):
     (player.on_key_press) work like with a native mpv window.
     """
 
+    _forwards_mouse_to_mpv = True
     _mpv_update_signal = Signal()
+    left_clicked_signal = Signal(int)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, id_: int = 0):
         super().__init__(parent)
+        self.id_ = id_
         self.player = None
         self._render_ctx = None
+        self._proc_address_cb = None
         self._vid_to_restore = None
         self._wheel_angle = 0
         self._mpv_update_signal.connect(self._mpv_update, Qt.ConnectionType.QueuedConnection)
@@ -197,10 +238,14 @@ class VideoRenderWidget(QOpenGLWidget):
         if self.player is None or self._render_ctx is not None:
             return
         logger.debug("Create mpv render context")
+        mpv = _mpv_module()
+        self._proc_address_cb = mpv.MpvGlGetProcAddressFn(_get_proc_address)
+        display_params = _native_display_render_params()
         self._render_ctx = mpv.MpvRenderContext(
             self.player,
             "opengl",
-            opengl_init_params={"get_proc_address": _get_proc_address_fn},
+            opengl_init_params={"get_proc_address": self._proc_address_cb},
+            **display_params,
         )
         # called by a mpv thread
         self._render_ctx.update_cb = self._mpv_update_signal.emit
@@ -230,7 +275,10 @@ class VideoRenderWidget(QOpenGLWidget):
         """
         logger.debug("Free mpv render context")
         render_ctx, self._render_ctx = self._render_ctx, None
-        render_ctx.free()
+        try:
+            render_ctx.free()
+        finally:
+            self._proc_address_cb = None
 
     def _context_about_to_be_destroyed(self) -> None:
         """
@@ -361,6 +409,8 @@ class VideoRenderWidget(QOpenGLWidget):
         event.accept()
 
     def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.left_clicked_signal.emit(self.id_)
         self._send_mouse_button(event)
 
     def mouseDoubleClickEvent(self, event) -> None:

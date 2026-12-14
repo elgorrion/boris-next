@@ -20,7 +20,9 @@ This file is part of BORIS.
 
 """
 
+import contextlib
 import datetime as dt
+import functools
 import html
 import logging
 import os
@@ -28,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import warnings
 from decimal import Decimal as dec
 from math import floor, log2
 from pathlib import Path
@@ -50,6 +53,96 @@ from . import config as cfg
 from . import utilities as util
 
 logger = logging.getLogger(__name__)
+
+_PLAYER_KEY_BINDINGS: tuple[str, ...] = (
+    "MBTN_LEFT",
+    "MBTN_RIGHT",
+    "MBTN_LEFT_DBL",
+    "MBTN_RIGHT_DBL",
+    "Ctrl+WHEEL_UP",
+    "Ctrl+WHEEL_DOWN",
+    "WHEEL_UP",
+    "WHEEL_DOWN",
+    "Shift+WHEEL_UP",
+    "Shift+WHEEL_DOWN",
+    "Shift+MBTN_LEFT",
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _is_windows_vm() -> bool:
+    """Return True if running on a Windows VM where mpv hardware decoding can crash."""
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        result = subprocess.run(
+            ["wmic", "bios", "get", "serialnumber"],
+            capture_output=True,
+            shell=False,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug(f"Unable to probe Windows VM status via wmic: {exc}")
+        return False
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    flag_vm = len(lines) >= 2 and lines[0].lower() == b"serialnumber" and lines[1] == b"0"
+    logger.debug(f"Running on Windows VM: {flag_vm}")
+    return flag_vm
+
+
+def _apply_player_hwdec(self, player, player_idx: int) -> str:
+    """Configure player hwdec cleanly while preserving the user's logical preference."""
+    configured = self.config_param.get(cfg.MPV_HWDEC, cfg.MPV_HWDEC_DEFAULT_VALUE)
+    target = cfg.MPV_HWDEC_NO if _is_windows_vm() else configured
+    player.hwdec = target
+    effective = player.hwdec
+    logger.debug(f"Player hwdec of player #{player_idx} set to: {effective}")
+    self.config_param[cfg.MPV_HWDEC] = target if target in cfg.MPV_HWDEC_OPTIONS else effective
+    return effective
+
+
+def _disconnect_media_signals(self) -> None:
+    """Disconnect media observation signals so reopening observations does not stack slots."""
+    for sig_name, slot_name in (
+        ("time_observer_signal", "mpv_timer_out"),
+        ("mpv_eof_reached_signal", "mpv_eof_reached"),
+        ("video_click_signal", "player_clicked"),
+    ):
+        sig = getattr(self, sig_name, None)
+        slot = getattr(self, slot_name, None)
+        if sig is not None and slot is not None:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                with contextlib.suppress(RuntimeError, TypeError):
+                    sig.disconnect(slot)
+
+
+def _create_and_register_player(self, player_idx: int):
+    """Create a player dock widget and register its mpv observers and mouse/wheel bindings."""
+    from . import player_dock_widget
+
+    dw = player_dock_widget.DW_player(player_idx, self)
+    if not self.MPV_IPC_MODE:
+        if player_idx == 0:
+
+            @dw.player.property_observer("time-pos")
+            def _time_observer(_name, value):
+                if value is not None:
+                    self.time_observer_signal.emit(value)
+
+            @dw.player.property_observer("eof-reached")
+            def _eof_reached(_name, value):
+                if value is not None:
+                    self.mpv_eof_reached_signal.emit(value)
+
+        for key in _PLAYER_KEY_BINDINGS:
+
+            @dw.player.on_key_press(key)
+            def _on_key(idx=player_idx, cmd=key):
+                self.video_click_signal.emit(idx, cmd)
+
+    return dw
 
 
 def _shutdown_mpv_player(player, player_number: int, ipc_mode: bool, release_video_output=None) -> None:
@@ -136,6 +229,7 @@ def close_observation(self, *, check_unpaired: bool = True) -> bool:
     self.saved_state = self.saveState()
 
     if self.playerType == cfg.MEDIA:
+        _disconnect_media_signals(self)
         self.media_scan_sampling_mem = []
         logger.info("Stop plot timer")
         self.plot_timer.stop()
@@ -1490,8 +1584,6 @@ def initialize_new_media_observation(self) -> bool:
     self.dw_player = []
 
     # create dock widgets for players
-    from . import player_dock_widget
-
     for i in range(cfg.N_PLAYER):
         n_player = str(i + 1)
         if (
@@ -1500,482 +1592,67 @@ def initialize_new_media_observation(self) -> bool:
         ):
             continue
 
-        # Not pretty but the unique solution I have found to capture the click signal for each player
-
-        if i == 0:  # first player
-            p0 = player_dock_widget.DW_player(0, self)
-
-            if not self.MPV_IPC_MODE:
-
-                @p0.player.property_observer("time-pos")
-                def time_observer(_name, value):
-                    if value is not None:
-                        self.time_observer_signal.emit(value)
-
-                @p0.player.property_observer("eof-reached")
-                def eof_reached(_name, value):
-                    if value is not None:
-                        self.mpv_eof_reached_signal.emit(value)
-
-                @p0.player.on_key_press("MBTN_LEFT")
-                def mbtn_left0():
-                    self.video_click_signal.emit(0, "MBTN_LEFT")
-
-                @p0.player.on_key_press("MBTN_RIGHT")
-                def mbtn_right0():
-                    self.video_click_signal.emit(0, "MBTN_RIGHT")
-
-                @p0.player.on_key_press("MBTN_LEFT_DBL")
-                def mbtn_left_dbl0():
-                    self.video_click_signal.emit(0, "MBTN_LEFT_DBL")
-
-                @p0.player.on_key_press("MBTN_RIGHT_DBL")
-                def mbtn_right_dbl0():
-                    self.video_click_signal.emit(0, "MBTN_RIGHT_DBL")
-
-                @p0.player.on_key_press("Ctrl+WHEEL_UP")
-                def ctrl_wheel_up0():
-                    self.video_click_signal.emit(0, "Ctrl+WHEEL_UP")
-
-                @p0.player.on_key_press("Ctrl+WHEEL_DOWN")
-                def ctrl_wheel_down0():
-                    self.video_click_signal.emit(0, "Ctrl+WHEEL_DOWN")
-
-                @p0.player.on_key_press("WHEEL_UP")
-                def wheel_up0():
-                    self.video_click_signal.emit(0, "WHEEL_UP")
-
-                @p0.player.on_key_press("WHEEL_DOWN")
-                def wheel_down0():
-                    self.video_click_signal.emit(0, "WHEEL_DOWN")
-
-                @p0.player.on_key_press("Shift+WHEEL_UP")
-                def shift_wheel_up0():
-                    self.video_click_signal.emit(0, "Shift+WHEEL_UP")
-
-                @p0.player.on_key_press("Shift+WHEEL_DOWN")
-                def shift_wheel_down0():
-                    self.video_click_signal.emit(0, "Shift+WHEEL_DOWN")
-
-                @p0.player.on_key_press("Shift+MBTN_LEFT")
-                def shift_mbtn_left0():
-                    self.video_click_signal.emit(0, "Shift+MBTN_LEFT")
-
-            self.dw_player.append(p0)
-
-        if i == 1:  # second player
-            p1 = player_dock_widget.DW_player(1, self)
-
-            if not self.MPV_IPC_MODE:
-
-                @p1.player.on_key_press("MBTN_LEFT")
-                def mbtn_left1():
-                    self.video_click_signal.emit(1, "MBTN_LEFT")
-
-                @p1.player.on_key_press("MBTN_RIGHT")
-                def mbtn_right1():
-                    self.video_click_signal.emit(1, "MBTN_RIGHT")
-
-                @p1.player.on_key_press("MBTN_LEFT_DBL")
-                def mbtn_left_dbl1():
-                    self.video_click_signal.emit(1, "MBTN_LEFT_DBL")
-
-                @p1.player.on_key_press("MBTN_RIGHT_DBL")
-                def mbtn_right_dbl1():
-                    self.video_click_signal.emit(1, "MBTN_RIGHT_DBL")
-
-                @p1.player.on_key_press("Ctrl+WHEEL_UP")
-                def ctrl_wheel_up1():
-                    self.video_click_signal.emit(1, "Ctrl+WHEEL_UP")
-
-                @p1.player.on_key_press("Ctrl+WHEEL_DOWN")
-                def ctrl_wheel_down1():
-                    self.video_click_signal.emit(1, "Ctrl+WHEEL_DOWN")
-
-                @p1.player.on_key_press("WHEEL_UP")
-                def wheel_up1():
-                    self.video_click_signal.emit(1, "WHEEL_UP")
-
-                @p1.player.on_key_press("WHEEL_DOWN")
-                def wheel_down1():
-                    self.video_click_signal.emit(1, "WHEEL_DOWN")
-
-                @p1.player.on_key_press("Shift+WHEEL_UP")
-                def shift_wheel_up1():
-                    self.video_click_signal.emit(1, "Shift+WHEEL_UP")
-
-                @p1.player.on_key_press("Shift+WHEEL_DOWN")
-                def shift_wheel_down1():
-                    self.video_click_signal.emit(1, "Shift+WHEEL_DOWN")
-
-                @p1.player.on_key_press("Shift+MBTN_LEFT")
-                def shift_mbtn_left1():
-                    self.video_click_signal.emit(1, "Shift+MBTN_LEFT")
-
-            self.dw_player.append(p1)
-
-        if i == 2:
-            p2 = player_dock_widget.DW_player(2, self)
-
-            if not self.MPV_IPC_MODE:
-
-                @p2.player.on_key_press("MBTN_LEFT")
-                def mbtn_left2():
-                    self.video_click_signal.emit(2, "MBTN_LEFT")
-
-                @p2.player.on_key_press("MBTN_RIGHT")
-                def mbtn_right2():
-                    self.video_click_signal.emit(2, "MBTN_RIGHT")
-
-                @p2.player.on_key_press("MBTN_LEFT_DBL")
-                def mbtn_left_dbl2():
-                    self.video_click_signal.emit(2, "MBTN_LEFT_DBL")
-
-                @p2.player.on_key_press("MBTN_RIGHT_DBL")
-                def mbtn_right_dbl2():
-                    self.video_click_signal.emit(2, "MBTN_RIGHT_DBL")
-
-                @p2.player.on_key_press("Ctrl+WHEEL_UP")
-                def ctrl_wheel_up2():
-                    self.video_click_signal.emit(2, "Ctrl+WHEEL_UP")
-
-                @p2.player.on_key_press("Ctrl+WHEEL_DOWN")
-                def ctrl_wheel_down2():
-                    self.video_click_signal.emit(2, "Ctrl+WHEEL_DOWN")
-
-                @p2.player.on_key_press("WHEEL_UP")
-                def wheel_up2():
-                    self.video_click_signal.emit(2, "WHEEL_UP")
-
-                @p2.player.on_key_press("WHEEL_DOWN")
-                def wheel_down2():
-                    self.video_click_signal.emit(2, "WHEEL_DOWN")
-
-                @p2.player.on_key_press("Shift+WHEEL_UP")
-                def shift_wheel_up2():
-                    self.video_click_signal.emit(2, "Shift+WHEEL_UP")
-
-                @p2.player.on_key_press("Shift+WHEEL_DOWN")
-                def shift_wheel_down2():
-                    self.video_click_signal.emit(2, "Shift+WHEEL_DOWN")
-
-                @p2.player.on_key_press("Shift+MBTN_LEFT")
-                def shift_mbtn_left2():
-                    self.video_click_signal.emit(2, "Shift+MBTN_LEFT")
-
-            self.dw_player.append(p2)
-
-        if i == 3:
-            p3 = player_dock_widget.DW_player(3, self)
-
-            if not self.MPV_IPC_MODE:
-
-                @p3.player.on_key_press("MBTN_LEFT")
-                def mbtn_left3():
-                    self.video_click_signal.emit(3, "MBTN_LEFT")
-
-                @p3.player.on_key_press("MBTN_RIGHT")
-                def mbtn_right3():
-                    self.video_click_signal.emit(3, "MBTN_RIGHT")
-
-                @p3.player.on_key_press("MBTN_LEFT_DBL")
-                def mbtn_left_dbl3():
-                    self.video_click_signal.emit(3, "MBTN_LEFT_DBL")
-
-                @p3.player.on_key_press("MBTN_RIGHT_DBL")
-                def mbtn_right_dbl3():
-                    self.video_click_signal.emit(3, "MBTN_RIGHT_DBL")
-
-                @p3.player.on_key_press("Ctrl+WHEEL_UP")
-                def ctrl_wheel_up3():
-                    self.video_click_signal.emit(3, "Ctrl+WHEEL_UP")
-
-                @p3.player.on_key_press("Ctrl+WHEEL_DOWN")
-                def ctrl_wheel_down3():
-                    self.video_click_signal.emit(3, "Ctrl+WHEEL_DOWN")
-
-                @p3.player.on_key_press("WHEEL_UP")
-                def wheel_up3():
-                    self.video_click_signal.emit(3, "WHEEL_UP")
-
-                @p3.player.on_key_press("WHEEL_DOWN")
-                def wheel_down3():
-                    self.video_click_signal.emit(3, "WHEEL_DOWN")
-
-                @p3.player.on_key_press("Shift+WHEEL_UP")
-                def shift_wheel_up3():
-                    self.video_click_signal.emit(3, "Shift+WHEEL_UP")
-
-                @p3.player.on_key_press("Shift+WHEEL_DOWN")
-                def shift_wheel_down3():
-                    self.video_click_signal.emit(3, "Shift+WHEEL_DOWN")
-
-                @p3.player.on_key_press("Shift+MBTN_LEFT")
-                def shift_mbtn_left3():
-                    self.video_click_signal.emit(3, "Shift+MBTN_LEFT")
-
-            self.dw_player.append(p3)
-
-        if i == 4:
-            p4 = player_dock_widget.DW_player(4, self)
-
-            if not self.MPV_IPC_MODE:
-
-                @p4.player.on_key_press("MBTN_LEFT")
-                def mbtn_left4():
-                    self.video_click_signal.emit(4, "MBTN_LEFT")
-
-                @p4.player.on_key_press("MBTN_RIGHT")
-                def mbtn_right4():
-                    self.video_click_signal.emit(4, "MBTN_RIGHT")
-
-                @p4.player.on_key_press("MBTN_LEFT_DBL")
-                def mbtn_left_dbl4():
-                    self.video_click_signal.emit(4, "MBTN_LEFT_DBL")
-
-                @p4.player.on_key_press("MBTN_RIGHT_DBL")
-                def mbtn_right_dbl4():
-                    self.video_click_signal.emit(4, "MBTN_RIGHT_DBL")
-
-                @p4.player.on_key_press("Ctrl+WHEEL_UP")
-                def ctrl_wheel_up4():
-                    self.video_click_signal.emit(4, "Ctrl+WHEEL_UP")
-
-                @p4.player.on_key_press("Ctrl+WHEEL_DOWN")
-                def ctrl_wheel_down4():
-                    self.video_click_signal.emit(4, "Ctrl+WHEEL_DOWN")
-
-                @p4.player.on_key_press("WHEEL_UP")
-                def wheel_up4():
-                    self.video_click_signal.emit(4, "WHEEL_UP")
-
-                @p4.player.on_key_press("WHEEL_DOWN")
-                def wheel_down4():
-                    self.video_click_signal.emit(4, "WHEEL_DOWN")
-
-                @p4.player.on_key_press("Shift+WHEEL_UP")
-                def shift_wheel_up4():
-                    self.video_click_signal.emit(4, "Shift+WHEEL_UP")
-
-                @p4.player.on_key_press("Shift+WHEEL_DOWN")
-                def shift_wheel_down4():
-                    self.video_click_signal.emit(4, "Shift+WHEEL_DOWN")
-
-                @p4.player.on_key_press("Shift+MBTN_LEFT")
-                def shift_mbtn_left4():
-                    self.video_click_signal.emit(4, "Shift+MBTN_LEFT")
-
-            self.dw_player.append(p4)
-
-        if i == 5:
-            p5 = player_dock_widget.DW_player(5, self)
-
-            if not self.MPV_IPC_MODE:
-
-                @p5.player.on_key_press("MBTN_LEFT")
-                def mbtn_left5():
-                    self.video_click_signal.emit(5, "MBTN_LEFT")
-
-                @p5.player.on_key_press("MBTN_RIGHT")
-                def mbtn_right5():
-                    self.video_click_signal.emit(5, "MBTN_RIGHT")
-
-                @p5.player.on_key_press("MBTN_LEFT_DBL")
-                def mbtn_left_dbl5():
-                    self.video_click_signal.emit(5, "MBTN_LEFT_DBL")
-
-                @p5.player.on_key_press("MBTN_RIGHT_DBL")
-                def mbtn_right_dbl5():
-                    self.video_click_signal.emit(5, "MBTN_RIGHT_DBL")
-
-                @p5.player.on_key_press("Ctrl+WHEEL_UP")
-                def ctrl_wheel_up5():
-                    self.video_click_signal.emit(5, "Ctrl+WHEEL_UP")
-
-                @p5.player.on_key_press("Ctrl+WHEEL_DOWN")
-                def ctrl_wheel_down5():
-                    self.video_click_signal.emit(5, "Ctrl+WHEEL_DOWN")
-
-                @p5.player.on_key_press("WHEEL_UP")
-                def wheel_up5():
-                    self.video_click_signal.emit(5, "WHEEL_UP")
-
-                @p5.player.on_key_press("WHEEL_DOWN")
-                def wheel_down5():
-                    self.video_click_signal.emit(5, "WHEEL_DOWN")
-
-                @p5.player.on_key_press("Shift+WHEEL_UP")
-                def shift_wheel_up5():
-                    self.video_click_signal.emit(5, "Shift+WHEEL_UP")
-
-                @p5.player.on_key_press("Shift+WHEEL_DOWN")
-                def shift_wheel_down5():
-                    self.video_click_signal.emit(5, "Shift+WHEEL_DOWN")
-
-                @p5.player.on_key_press("Shift+MBTN_LEFT")
-                def shift_mbtn_left5():
-                    self.video_click_signal.emit(5, "Shift+MBTN_LEFT")
-
-            self.dw_player.append(p5)
-
-        if i == 6:
-            p6 = player_dock_widget.DW_player(6, self)
-            if not self.MPV_IPC_MODE:
-
-                @p6.player.on_key_press("MBTN_LEFT")
-                def mbtn_left6():
-                    self.video_click_signal.emit(6, "MBTN_LEFT")
-
-                @p6.player.on_key_press("MBTN_RIGHT")
-                def mbtn_right6():
-                    self.video_click_signal.emit(6, "MBTN_RIGHT")
-
-                @p6.player.on_key_press("MBTN_LEFT_DBL")
-                def mbtn_left_dbl6():
-                    self.video_click_signal.emit(6, "MBTN_LEFT_DBL")
-
-                @p6.player.on_key_press("MBTN_RIGHT_DBL")
-                def mbtn_right_dbl6():
-                    self.video_click_signal.emit(6, "MBTN_RIGHT_DBL")
-
-                @p6.player.on_key_press("Ctrl+WHEEL_UP")
-                def ctrl_wheel_up6():
-                    self.video_click_signal.emit(6, "Ctrl+WHEEL_UP")
-
-                @p6.player.on_key_press("Ctrl+WHEEL_DOWN")
-                def ctrl_wheel_down6():
-                    self.video_click_signal.emit(6, "Ctrl+WHEEL_DOWN")
-
-                @p6.player.on_key_press("WHEEL_UP")
-                def wheel_up6():
-                    self.video_click_signal.emit(6, "WHEEL_UP")
-
-                @p6.player.on_key_press("WHEEL_DOWN")
-                def wheel_down6():
-                    self.video_click_signal.emit(6, "WHEEL_DOWN")
-
-                @p6.player.on_key_press("Shift+WHEEL_UP")
-                def shift_wheel_up6():
-                    self.video_click_signal.emit(6, "Shift+WHEEL_UP")
-
-                @p6.player.on_key_press("Shift+WHEEL_DOWN")
-                def shift_wheel_down6():
-                    self.video_click_signal.emit(6, "Shift+WHEEL_DOWN")
-
-                @p6.player.on_key_press("Shift+MBTN_LEFT")
-                def shift_mbtn_left6():
-                    self.video_click_signal.emit(6, "Shift+MBTN_LEFT")
-
-            self.dw_player.append(p6)
-
-        if i == 7:
-            p7 = player_dock_widget.DW_player(7, self)
-
-            if not self.MPV_IPC_MODE:
-
-                @p7.player.on_key_press("MBTN_LEFT")
-                def mbtn_left7():
-                    self.video_click_signal.emit(7, "MBTN_LEFT")
-
-                @p7.player.on_key_press("MBTN_RIGHT")
-                def mbtn_right7():
-                    self.video_click_signal.emit(7, "MBTN_RIGHT")
-
-                @p7.player.on_key_press("MBTN_LEFT_DBL")
-                def mbtn_left_dbl7():
-                    self.video_click_signal.emit(7, "MBTN_LEFT_DBL")
-
-                @p7.player.on_key_press("MBTN_RIGHT_DBL")
-                def mbtn_right_dbl7():
-                    self.video_click_signal.emit(7, "MBTN_RIGHT_DBL")
-
-                @p7.player.on_key_press("Ctrl+WHEEL_UP")
-                def ctrl_wheel_up7():
-                    self.video_click_signal.emit(7, "Ctrl+WHEEL_UP")
-
-                @p7.player.on_key_press("Ctrl+WHEEL_DOWN")
-                def ctrl_wheel_down7():
-                    self.video_click_signal.emit(7, "Ctrl+WHEEL_DOWN")
-
-                @p7.player.on_key_press("WHEEL_UP")
-                def wheel_up7():
-                    self.video_click_signal.emit(7, "WHEEL_UP")
-
-                @p7.player.on_key_press("WHEEL_DOWN")
-                def wheel_down7():
-                    self.video_click_signal.emit(7, "WHEEL_DOWN")
-
-                @p7.player.on_key_press("Shift+WHEEL_UP")
-                def shift_wheel_up7():
-                    self.video_click_signal.emit(7, "Shift+WHEEL_UP")
-
-                @p7.player.on_key_press("Shift+WHEEL_DOWN")
-                def shift_wheel_down7():
-                    self.video_click_signal.emit(7, "Shift+WHEEL_DOWN")
-
-                @p7.player.on_key_press("Shift+MBTN_LEFT")
-                def shift_mbtn_left7():
-                    self.video_click_signal.emit(7, "Shift+MBTN_LEFT")
-
-            self.dw_player.append(p7)
-
-        self.dw_player[-1].setFloating(False)
-        self.dw_player[-1].setVisible(False)
-        self.dw_player[-1].setFeatures(QDockWidget.DockWidgetFeature.DockWidgetFloatable | QDockWidget.DockWidgetFeature.DockWidgetMovable)
+        dw = _create_and_register_player(self, i)
+        self.dw_player.append(dw)
+
+        dw.setFloating(False)
+        dw.setVisible(False)
+        dw.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetFloatable | QDockWidget.DockWidgetFeature.DockWidgetMovable)
 
         # place 4 players at the top of the main window and 4 at the bottom
         self.addDockWidget(
             Qt.DockWidgetArea.TopDockWidgetArea if i < 4 else Qt.DockWidgetArea.BottomDockWidgetArea,
-            self.dw_player[-1],
+            dw,
         )
 
         # share the width of the dock area between the players (a new player is squeezed to its minimum width)
         # the video widget can not display the video with a null width (macOS)
-        same_area = [dw for dw in self.dw_player if self.dockWidgetArea(dw) == self.dockWidgetArea(self.dw_player[-1])]
+        same_area = [dock for dock in self.dw_player if self.dockWidgetArea(dock) == self.dockWidgetArea(dw)]
         self.resizeDocks(same_area, [self.width() // len(same_area)] * len(same_area), Qt.Orientation.Horizontal)
 
-        self.dw_player[i].setVisible(True)
+        dw.setVisible(True)
 
         # for receiving mouse event from frame viewer
-        self.dw_player[i].frame_viewer.mouse_pressed_signal.connect(self.frame_image_clicked)
+        dw.frame_viewer.mouse_pressed_signal.connect(self.frame_image_clicked)
 
-        # On Windows the embedded MPV child window does not forward mouse
+        # On Windows the --wid embedded MPV child window does not forward mouse
         # button events through MPV, so receive the click from its Qt parent.
-        if sys.platform.startswith("win") and not self.MPV_IPC_MODE:
-            self.dw_player[i].videoframe.left_clicked_signal.connect(lambda player_id: self.video_click_signal.emit(player_id, "MBTN_LEFT"))
+        # VideoRenderWidget already forwards clicks to mpv keypresses directly.
+        if sys.platform.startswith("win") and not self.MPV_IPC_MODE and not getattr(dw.videoframe, "_forwards_mouse_to_mpv", False):
+            dw.videoframe.left_clicked_signal.connect(lambda player_id: self.video_click_signal.emit(player_id, "MBTN_LEFT"))
 
         # for receiving key event from dock widget
-        self.dw_player[i].key_pressed_signal.connect(self.signal_from_widget)
+        dw.key_pressed_signal.connect(self.signal_from_widget)
 
         # for receiving event from volume slider
-        self.dw_player[i].volume_slider_moved_signal.connect(self.set_volume)
+        dw.volume_slider_moved_signal.connect(self.set_volume)
 
         # for receiving event from mute toolbutton
-        self.dw_player[i].mute_action_triggered_signal.connect(self.set_mute)
+        dw.mute_action_triggered_signal.connect(self.set_mute)
 
         # for receiving resize event from dock widget
-        self.dw_player[i].resize_signal.connect(self.resize_dw)
+        dw.resize_signal.connect(self.resize_dw)
 
         # add durations list
-        self.dw_player[i].media_durations = []
-        self.dw_player[i].cumul_media_durations = [0]  # [idx for idx,x in enumerate(l) if l[idx-1]<pos<=x]
+        dw.media_durations = []
+        dw.cumul_media_durations = [0]  # [idx for idx,x in enumerate(l) if l[idx-1]<pos<=x]
 
         # add fps list
-        self.dw_player[i].fps = {}
+        dw.fps = {}
 
         if self.MPV_IPC_MODE:
             # wait for the mpv IPC server (stop if mpv exited or did not start in 10 s)
             start_time = time.monotonic()
             while not util.test_mpv_ipc(f"{cfg.MPV_SOCKET}{i}"):
-                if self.dw_player[i].player.process.poll() is not None or time.monotonic() - start_time > 10:
+                if dw.player.process.poll() is not None or time.monotonic() - start_time > 10:
                     logger.critical(f"The mpv process #{i + 1} did not start")
                     QMessageBox.critical(
                         self,
                         cfg.programName,
                         (
                             "The mpv player could not be started.<br><br>"
-                            f"<pre>{html.escape(self.dw_player[i].player.log_tail())}</pre>"
-                            f"mpv messages: {self.dw_player[i].player.log_path}"
+                            f"<pre>{html.escape(dw.player.log_tail())}</pre>"
+                            f"mpv messages: {dw.player.log_path}"
                         ),
                         QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
                         QMessageBox.StandardButton.NoButton,
@@ -1990,8 +1667,9 @@ def initialize_new_media_observation(self) -> bool:
             self.main_window_activation_timer.timeout.connect(self.activate_main_window)
             self.main_window_activation_timer.start()
 
-        # macOS: the video widget must be ready before loading the media files
-        self.dw_player[i].wait_for_video_output()
+        # OpenGL video widget must initialize its render context before loading media files
+        if not dw.wait_for_video_output():
+            logger.warning(f"Video output for player #{i + 1} was not ready before loading media")
 
         for mediaFile in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.FILE][n_player]:
             logger.debug(f"media file: {mediaFile}")
@@ -2041,30 +1719,8 @@ def initialize_new_media_observation(self) -> bool:
         # media duration cumuled in seconds
         self.dw_player[i].cumul_media_durations_sec = [round(dec(x / 1000), 3) for x in self.dw_player[i].cumul_media_durations]
 
-        # check if BORIS is running on a Windows VM with the 'WMIC COMPUTERSYSTEM GET SERIALNUMBER' command
-        # because "auto" or "auto-safe" crash in Windows VM
-        # see https://superuser.com/questions/1128339/how-can-i-detect-if-im-within-a-vm-or-not
-
         if not self.MPV_IPC_MODE:
-            flag_vm = False
-            if sys.platform.startswith("win"):
-                p = subprocess.Popen(
-                    ["WMIC", "BIOS", "GET", "SERIALNUMBER"],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    shell=True,
-                )
-                out, _ = p.communicate()
-                flag_vm = b"SerialNumber  \r\r\n0 " in out
-                logger.debug(f"Running on Windows VM: {flag_vm}")
-
-            if not flag_vm:
-                self.dw_player[i].player.hwdec = self.config_param.get(cfg.MPV_HWDEC, cfg.MPV_HWDEC_DEFAULT_VALUE)
-            else:
-                self.dw_player[i].player.hwdec = cfg.MPV_HWDEC_NO
-
-            logger.debug(f"Player hwdec of player #{i} set to: {self.dw_player[i].player.hwdec}")
-            self.config_param[cfg.MPV_HWDEC] = self.dw_player[i].player.hwdec
+            _apply_player_hwdec(self, dw.player, i)
 
         self.dw_player[i].player.playlist_pos = 0
         self.dw_player[i].player.wait_until_playing()
@@ -2116,6 +1772,8 @@ def initialize_new_media_observation(self) -> bool:
                 self.resize_dw(i)
 
     menu_options.update_menu(self)
+
+    _disconnect_media_signals(self)
 
     if self.MPV_IPC_MODE:
         # activate timer

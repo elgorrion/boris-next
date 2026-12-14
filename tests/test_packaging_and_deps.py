@@ -12,7 +12,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tomllib
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -244,9 +246,10 @@ def _block_modules(monkeypatch: pytest.MonkeyPatch, blocked: set[str]) -> None:
 def test_missing_analysis_extra_guards_and_core_tablib_exports(qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     _block_modules(monkeypatch, {"matplotlib", "pandas", "pyreadr"})
 
-    # Shared helper raises clear install message
-    with pytest.raises(ImportError, match=r"\[analysis\]"):
+    # Shared helper raises clear install message matching pyproject.toml distribution name
+    with pytest.raises(ImportError, match=r"BORIS\[analysis\]") as exc_info:
         util.require_optional_package("pandas", feature="Test feature")
+    assert "boris-behavioral-observation" not in str(exc_info.value)
 
     # About dialog displays "not installed (optional [analysis])" without crashing
     captured: dict[str, str] = {}
@@ -370,3 +373,17 @@ def test_uv_build_wheel_and_sdist_smoke(tmp_path: Path):
     wheels = list(out_dir.glob("*.whl"))
     sdists = list(out_dir.glob("*.tar.gz"))
     assert len(wheels) == 1 and len(sdists) == 1
+
+    with zipfile.ZipFile(wheels[0]) as whl:
+        whl_names = whl.namelist()
+        assert any(n.endswith("boris/core_qrc.py") for n in whl_names)
+        assert any(b"Lucide Icons and Contributors" in whl.read(n) for n in whl_names if "license" in n.lower())
+
+    with tarfile.open(sdists[0]) as sdist:
+        sdist_members = [m for m in sdist.getmembers() if m.isfile()]
+        assert any(m.name.endswith("boris/core_qrc.py") for m in sdist_members)
+        assert any(
+            b"Lucide Icons and Contributors" in (sdist.extractfile(m).read() if sdist.extractfile(m) is not None else b"")
+            for m in sdist_members
+            if "license" in m.name.lower()
+        )

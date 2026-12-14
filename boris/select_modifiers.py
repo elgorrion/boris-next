@@ -156,7 +156,7 @@ class ModifiersList(qtw.QDialog):
         return False
 
     def eventFilter(self, receiver, event):
-        if event.type() != QEvent.Type.KeyPress:
+        if event.type() != QEvent.Type.KeyPress or not self.isVisible():
             return False
         ek, ek_text = event.key(), event.text()
         if ek in (Qt.Key.Key_Escape, Qt.Key.Key_Enter, Qt.Key.Key_Return):

@@ -586,10 +586,14 @@ def edit_selected_events(self):
 
                     modifier_str = ""
                     if event["modifiers"]:
+                        orig_obs_id, orig_pj = self.observationId, self.pj
                         modifiers_selector = select_modifiers.ModifiersList(
                             behavior_codes[0], eval(str(event["modifiers"])), current_modifier
                         )
-                        if modifiers_selector.exec_():
+                        r = modifiers_selector.exec_()
+                        if not orig_obs_id or self.pj is not orig_pj or self.observationId != orig_obs_id:
+                            return
+                        if r:
                             modifier_str = select_modifiers.format_selected_modifiers(modifiers_selector.get_modifiers())
 
                     # set new modifier

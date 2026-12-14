@@ -73,6 +73,7 @@ class Test_behavior_category(object):
 
 class Test_project2dataframe(object):
     def test_media_source_duration_and_fps_follow_concatenated_media(self):
+        pytest.importorskip("pandas")
         pj = {
             config.INDEPENDENT_VARIABLES: {},
             config.ETHOGRAM: {

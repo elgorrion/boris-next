@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import json
+import shutil
+import subprocess
 import unicodedata
 from decimal import Decimal as dec
 from pathlib import Path
@@ -13,11 +15,13 @@ from unittest.mock import Mock
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QMimeData, QPointF, Qt, QTimer, QUrl
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QKeyEvent, QKeySequence, QMouseEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QDockWidget, QLineEdit, QMessageBox, QWidget
 
 from boris import config as cfg
 from boris import (
     core,
+    event_store,
     export_observation,
     observation_operations,
     project_functions,
@@ -678,5 +682,202 @@ def test_e2e_headless_gui_workflow_zero_modal_interruptions(qapp, tmp_path, monk
             assert len(lines) == 21  # header + 20 coded events
             assert any("Fast" in ln or "Slow" in ln for ln in lines[1:])
             assert any("Left" in ln or "Right" in ln for ln in lines[1:])
+    finally:
+        _teardown_window(qapp, win)
+
+
+def test_pending_modifier_popover_cancelled_on_observation_switch(qapp, tmp_path, monkeypatch):
+    """F1 regression: switching observation via Command Palette cancels pending popover with zero cross-obs write."""
+    _forbid_modal_dialogs(monkeypatch)
+    win = _make_window(qapp, tmp_path, monkeypatch)
+    try:
+        pj = _sample_project()
+        for name in ("A", "B"):
+            pj[cfg.OBSERVATIONS][name] = {
+                cfg.TYPE: cfg.LIVE,
+                "date": "2026-01-01T00:00:00",
+                cfg.DESCRIPTION: "",
+                cfg.TIME_OFFSET: dec("0.000"),
+                cfg.EVENTS: [],
+                cfg.OBSERVATION_TIME_INTERVAL: [0, 0],
+                cfg.INDEPENDENT_VARIABLES: {},
+            }
+        win.load_project(str(tmp_path / "proj.boris"), False, pj)
+        win.project_changed = Mock()
+        win.show()
+        qapp.processEvents()
+
+        workspace_ux._switch_observation(win, "A")
+        win.currentSubject = "Alice"
+        ev = win.full_event("1")
+
+        def _select_then_switch_obs():
+            pop = select_modifiers.active_popover()
+            assert pop is not None
+            QTest.keyClick(pop.filter_edit, Qt.Key.Key_1)
+            win.command_palette.open_palette()
+            win.command_palette.search.setText("Open observation: B")
+            win.command_palette.execute_selected()
+            assert select_modifiers.active_popover() is None
+            QTest.keyClick(pop.filter_edit, Qt.Key.Key_Return)
+
+        QTimer.singleShot(0, _select_then_switch_obs)
+        rc = write_event.write_event(win, ev, dec("2.0"))
+        assert rc == 1
+        assert win.observationId == "B"
+        assert win.pj[cfg.OBSERVATIONS]["A"][cfg.EVENTS] == []
+        assert win.pj[cfg.OBSERVATIONS]["B"][cfg.EVENTS] == []
+    finally:
+        _teardown_window(qapp, win)
+
+
+def test_dropped_media_decimal_offset_and_cancelled_project_drop(qapp, tmp_path, monkeypatch):
+    """F2 & F3 regressions: dropped clip sets Decimal TIME_OFFSET so mpv_timer_out works; cancelled project drop leaves previous project intact."""
+    _forbid_modal_dialogs(monkeypatch)
+    win = _make_window(qapp, tmp_path, monkeypatch)
+    try:
+        pj = _sample_project()
+        win.load_project(str(tmp_path / "initial.boris"), False, pj)
+        win.project_changed = Mock()
+
+        clip = tmp_path / "clip.mp4"
+        if ffmpeg := shutil.which("ffmpeg"):
+            win.ffmpeg_bin = ffmpeg
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=16x16:d=5", str(clip)], check=True)
+        else:
+            clip.write_bytes(b"synthetic-mp4")
+
+        # F3: cancelled project switch on mixed drop must not create any observation in previous project
+        other_proj = tmp_path / "other.boris"
+        other_proj.write_text(json.dumps(_sample_project()), encoding="utf-8")
+        monkeypatch.setattr(win, "_confirm_close_current_project", lambda: False)
+        cancel_res = win.handle_dropped_paths([str(other_proj), str(clip)], auto_load=False)
+        assert cancel_res["cancelled"] is True
+        assert cancel_res["opened_project"] == ""
+        assert cancel_res["created_observation"] == ""
+        assert "clip" not in win.pj[cfg.OBSERVATIONS]
+
+        # F2: direct media drop initializes Decimal TIME_OFFSET and mpv_timer_out runs without TypeError
+        drop_res = win.handle_dropped_paths([str(clip)], auto_load=False)
+        assert drop_res["created_observation"] == "clip"
+        obs = win.pj[cfg.OBSERVATIONS]["clip"]
+        assert isinstance(obs[cfg.TIME_OFFSET], dec)
+        assert obs[cfg.TIME_OFFSET] == dec("0.000")
+
+        win.observationId = "clip"
+        win.playerType = cfg.MEDIA
+        win.load_tw_events("clip")
+        win.video_slider = SimpleNamespace(setValue=Mock())
+        fake_player = SimpleNamespace(
+            pause=True, time_pos=2.0, playlist_pos=0, playlist_count=1, playlist=[{"filename": str(clip)}], duration=5.0, estimated_frame_number=50
+        )
+        win.dw_player = [SimpleNamespace(player=fake_player, media_durations=[5000], setWindowTitle=Mock())]
+        win.mpv_timer_out(force=True)
+        assert "clip.mp4" in win.lb_current_media_time.text()
+    finally:
+        _teardown_window(qapp, win)
+
+
+def test_relink_missing_media_multicam_disambiguation_and_ambiguity(tmp_path):
+    """F4 regression: duplicate basenames disambiguate by parent dir suffix and never overwrite distinct camera metadata."""
+    for folder in ("cam1", "cam2"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "a.mp4").write_bytes(b"mp4")
+
+    # (a) Disambiguated multi-cam: old/cam1/a.mp4 (25 fps) + old/cam2/a.mp4 (60 fps)
+    cam_paths = ["old/cam1/a.mp4", "old/cam2/a.mp4"]
+    obs_multi = {
+        cfg.TYPE: cfg.MEDIA,
+        cfg.FILE: {"1": [cam_paths[0]], "2": [cam_paths[1]]},
+        cfg.MEDIA_INFO: {
+            cfg.FPS: {cam_paths[0]: 25.0, cam_paths[1]: 60.0},
+            cfg.LENGTH: {cam_paths[0]: 10.0, cam_paths[1]: 20.0},
+        },
+    }
+    res_multi = project_functions.relink_missing_media({cfg.OBSERVATIONS: {"multi": obs_multi}}, search_dirs=[tmp_path])
+    assert len(res_multi["relinked"]) == 2 and res_multi["still_missing"] == []
+    c1, c2 = str(tmp_path / "cam1" / "a.mp4"), str(tmp_path / "cam2" / "a.mp4")
+    assert obs_multi[cfg.FILE]["1"] == [c1]
+    assert obs_multi[cfg.FILE]["2"] == [c2]
+    assert obs_multi[cfg.MEDIA_INFO][cfg.FPS] == {c1: 25.0, c2: 60.0}
+    assert obs_multi[cfg.MEDIA_INFO][cfg.LENGTH] == {c1: 10.0, c2: 20.0}
+
+    # (b) Truly ambiguous duplicate basenames with non-matching parent dirs -> left in still_missing untouched
+    amb_paths = ["old/dirX/a.mp4", "old/dirY/a.mp4"]
+    obs_amb = {
+        cfg.TYPE: cfg.MEDIA,
+        cfg.FILE: {"1": [amb_paths[0]], "2": [amb_paths[1]]},
+        cfg.MEDIA_INFO: {cfg.FPS: {amb_paths[0]: 25.0, amb_paths[1]: 60.0}},
+    }
+    res_amb = project_functions.relink_missing_media({cfg.OBSERVATIONS: {"amb": obs_amb}}, search_dirs=[tmp_path])
+    assert res_amb["relinked"] == []
+    assert [m["path"] for m in res_amb["still_missing"]] == amb_paths
+    assert obs_amb[cfg.FILE] == {"1": [amb_paths[0]], "2": [amb_paths[1]]}
+    assert obs_amb[cfg.MEDIA_INFO][cfg.FPS] == {amb_paths[0]: 25.0, amb_paths[1]: 60.0}
+
+
+def test_unpaired_state_badge_offset_and_untimed_images(qapp, tmp_path, monkeypatch):
+    """F5 regression: badge subtracts TIME_OFFSET matching tv_events_doubleClicked and detects untimed NaN IMAGES state events."""
+    _forbid_modal_dialogs(monkeypatch)
+    win = _make_window(qapp, tmp_path, monkeypatch)
+    try:
+        pj = _sample_project()
+        pj[cfg.OBSERVATIONS]["offset_media"] = {
+            cfg.TYPE: cfg.MEDIA,
+            cfg.FILE: {"1": ["clip.mp4"]},
+            cfg.TIME_OFFSET: dec(10),
+            cfg.EVENTS: [[dec(12), "Alice", "RUN", "Fast", "", 50]],
+            cfg.MEDIA_INFO: {},
+        }
+        pj[cfg.OBSERVATIONS]["untimed_images"] = {
+            cfg.TYPE: cfg.IMAGES,
+            cfg.TIME_OFFSET: dec(0),
+            cfg.EVENTS: [[dec("NaN"), "Alice", "RUN", "Fast", "", 1, "a.jpg"]],
+        }
+        win.load_project(str(tmp_path / "proj.boris"), False, pj)
+        win.show()
+        qapp.processEvents()
+
+        # (a) Offset +10 s with event at 12 s -> badge seek matches tv_events_doubleClicked (Decimal('2'))
+        win.observationId = "offset_media"
+        win.playerType = cfg.MEDIA
+        win.config_param["repositioning_time_offset"] = 0
+        win.dw_player = [SimpleNamespace(player=SimpleNamespace(pause=True, time_pos=0.0))]
+        win.load_tw_events("offset_media")
+        seeks: list[dec] = []
+        monkeypatch.setattr(win, "seek_mediaplayer", lambda t, player=0: seeks.append(t))
+        monkeypatch.setattr(win, "update_visualizations", Mock())
+
+        assert workspace_ux.jump_next_unpaired_state(win) == 0
+        badge_seek = seeks[-1]
+        win.tv_events.selectRow(0)
+        win.tv_events_doubleClicked()
+        table_seek = seeks[-1]
+        assert badge_seek == dec(2)
+        assert badge_seek == table_seek
+
+        # (b) Untimed IMAGES observation with NaN timestamp -> badge shows Unpaired: 1 and selects row 0 without seeking
+        seeks.clear()
+        win.observationId = "untimed_images"
+        win.playerType = cfg.IMAGES
+        win.load_tw_events("untimed_images")
+        qapp.processEvents()
+        assert workspace_ux.unpaired_state_rows(win) == [0]
+        assert win.btn_unpaired_states.isVisible()
+        assert win.btn_unpaired_states.text() == "Unpaired: 1"
+        assert workspace_ux.jump_next_unpaired_state(win) == 0
+        assert win.tv_events.currentIndex().row() == 0
+        assert seeks == []
+
+        # Also check standalone EventStore with NaN directly
+        img_obs = pj[cfg.OBSERVATIONS]["untimed_images"]
+        ok, _msg = project_functions.check_state_events_obs("untimed_images", pj[cfg.ETHOGRAM], img_obs, cfg.S)
+        assert ok is False
+        proxy_win = SimpleNamespace(
+            observationId="untimed_images",
+            pj=pj,
+            event_store=event_store.EventStore(img_obs[cfg.EVENTS], cfg.IMAGES),
+        )
+        assert workspace_ux.unpaired_state_rows(proxy_win) == [0]
     finally:
         _teardown_window(qapp, win)

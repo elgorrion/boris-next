@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import copy
+import os
+import subprocess
+import sys
 import xml.etree.ElementTree as ET
 from decimal import Decimal as dec
 from pathlib import Path
@@ -10,6 +13,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QIcon, QImage, QPalette
 from PySide6.QtWidgets import (
@@ -364,18 +369,13 @@ def _assert_no_clipped_controls(root: QWidget, context: str) -> None:
     assert checked > 0, f"{context}: expected visible controls to verify"
 
 
-@pytest.mark.parametrize("dpi_scale", [1.0, 1.5, 2.0])
-def test_headless_screenshots_luminance_and_zero_clipping_across_dpi_and_themes(qapp, tmp_path, monkeypatch, dpi_scale: float):
-    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path))
-    base_pt = max(9, qapp.font().pointSize() if qapp.font().pointSize() > 0 else 10)
-    scaled_font = QFont(qapp.font())
-    scaled_font.setPointSize(round(base_pt * dpi_scale))
-    qapp.setFont(scaled_font)
-
+def _run_real_dpi_screenshot_check(dpi_scale: float, out_dir: str) -> None:
+    """Run inside a fresh subprocess with QT_SCALE_FACTOR=dpi_scale to test real Qt HiDPI rendering."""
+    app = QApplication.instance() or QApplication([])
+    out_path = Path(out_dir)
     win = core.MainWindow("", no_first_launch_dialog=True)
     prefs = preferences.Preferences()
     try:
-        # Show MainWindow with toolbar, status bar, and core docks visible
         for w in (win.w_obs_info, win.dwEvents, win.dwEthogram, win.dwSubjects, win.dw_info):
             w.setVisible(True)
         win.lb_current_media_time.setText("00:12:34.567")
@@ -384,32 +384,37 @@ def test_headless_screenshots_luminance_and_zero_clipping_across_dpi_and_themes(
         win.lbTimeOffset.setText("Offset: 0.000 s")
 
         mw_hint = win.minimumSizeHint()
-        win.resize(max(int(1280 * dpi_scale), mw_hint.width() + 40), max(int(800 * dpi_scale), mw_hint.height() + 40))
+        win.resize(max(1280, mw_hint.width() + 40), max(800, mw_hint.height() + 40))
         win.show()
 
-        # Switch Preferences to Interface tab so Theme selector is visible and checked
         prefs.tabWidget.setCurrentWidget(prefs.tab_interface)
         pf_hint = prefs.minimumSizeHint()
-        prefs.resize(max(int(760 * dpi_scale), pf_hint.width() + 40), max(int(520 * dpi_scale), pf_hint.height() + 40))
+        prefs.resize(max(760, pf_hint.width() + 40), max(520, pf_hint.height() + 40))
         prefs.show()
-        qapp.processEvents()
+        app.processEvents()
 
         mw_lums: dict[str, float] = {}
         pf_lums: dict[str, float] = {}
+        pct = round(dpi_scale * 100)
         for mode in ("light", "dark", "high_contrast"):
             assert theme.apply_theme(win, mode) == mode
             win.lbCurrentStates.setText(theme.format_state_badges_html(["Walk", "Groom"], mode))
-            qapp.processEvents()
+            app.processEvents()
 
             for name, widget, store_lums in (("mainwindow", win, mw_lums), ("preferences", prefs, pf_lums)):
+                assert widget.devicePixelRatioF() == pytest.approx(dpi_scale), (
+                    f"{name} ({mode}): expected widget DPR {dpi_scale}, got {widget.devicePixelRatioF()}"
+                )
                 pm = widget.grab()
-                pm.setDevicePixelRatio(dpi_scale)
-                out_png = tmp_path / f"{name}_{mode}_{int(dpi_scale * 100)}pct.png"
+                assert pm.devicePixelRatioF() == pytest.approx(dpi_scale), (
+                    f"{name} ({mode}): expected pixmap DPR {dpi_scale}, got {pm.devicePixelRatioF()}"
+                )
+                out_png = out_path / f"{name}_{mode}_{pct}pct.png"
                 assert pm.save(str(out_png), "PNG") and out_png.stat().st_size > 0
                 img = pm.toImage()
                 assert _pixel_variance(img) > 1.0, f"{name} ({mode}, {dpi_scale}x) rendered blank"
                 store_lums[mode] = _mean_luminance(img)
-                _assert_no_clipped_controls(widget, f"{name}[{mode}@{int(dpi_scale * 100)}%]")
+                _assert_no_clipped_controls(widget, f"{name}[{mode}@{pct}%]")
 
         assert mw_lums["light"] > mw_lums["dark"] + 40.0, f"MainWindow luminance delta too small: {mw_lums}"
         assert pf_lums["light"] > pf_lums["dark"] + 40.0, f"Preferences luminance delta too small: {pf_lums}"
@@ -418,7 +423,35 @@ def test_headless_screenshots_luminance_and_zero_clipping_across_dpi_and_themes(
     finally:
         prefs.close()
         prefs.deleteLater()
-        _teardown_window(qapp, win)
+        _teardown_window(app, win)
+
+
+@pytest.mark.parametrize("dpi_scale", [1.0, 1.5, 2.0])
+def test_headless_screenshots_luminance_and_zero_clipping_across_dpi_and_themes(tmp_path: Path, dpi_scale: float):
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(PROJECT_ROOT)
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    env["QT_SCALE_FACTOR"] = str(dpi_scale)
+    env["HOME"] = str(tmp_path)
+    env["XDG_CONFIG_HOME"] = str(tmp_path)
+    code = (
+        f"from tests.test_theme import _run_real_dpi_screenshot_check; "
+        f"_run_real_dpi_screenshot_check({dpi_scale!r}, {str(tmp_path)!r})"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=PROJECT_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"Real HiDPI ({dpi_scale}x) check failed:\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    pct = round(dpi_scale * 100)
+    for name in ("mainwindow", "preferences"):
+        for mode in ("light", "dark", "high_contrast"):
+            out_png = tmp_path / f"{name}_{mode}_{pct}pct.png"
+            assert out_png.is_file() and out_png.stat().st_size > 0
 
 
 def _painted_ink_stats(icon: QIcon, size: int = 24) -> tuple[int, float]:

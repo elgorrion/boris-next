@@ -53,6 +53,8 @@ def write_event(self, event: dict, mem_time: dec) -> int:
     if event is None:
         return 1
 
+    orig_obs_id, orig_pj = self.observationId, self.pj
+
     if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.LIVE:
         # live observation finished (end of time interval reached)
         if not self.liveObservationStarted and mem_time.is_nan():
@@ -280,6 +282,8 @@ def write_event(self, event: dict, mem_time: dec) -> int:
                     )
 
                     r = modifiers_selector.exec_()
+                    if not orig_obs_id or self.pj is not orig_pj or self.observationId != orig_obs_id:
+                        return 1
                     if r:
                         selected_modifiers = modifiers_selector.get_modifiers()
 
@@ -402,6 +406,8 @@ def write_event(self, event: dict, mem_time: dec) -> int:
                             )
 
                             r = modifiers_selector.exec_()
+                            if not orig_obs_id or self.pj is not orig_pj or self.observationId != orig_obs_id:
+                                return 1
                             if not r:
                                 return
                             selected_modifiers = modifiers_selector.get_modifiers()

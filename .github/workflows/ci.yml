@@ -46,18 +46,7 @@ jobs:
         run: |
           uv sync --frozen --group dev --no-extra analysis
           uv run --no-sync python -c "import importlib.util as u; assert all(u.find_spec(m) is None for m in ('matplotlib', 'pandas', 'scipy', 'sklearn', 'exifread', 'hachoir'))"
-          uv run --no-sync pytest -q \
-            tests/test_packaging_and_deps.py \
-            tests/test_boris_interchange.py \
-            tests/test_lazy_imports.py \
-            tests/test_theme.py \
-            tests/test_workspace_ux.py \
-            tests/test_timeline_widget.py \
-            tests/test_audio_stream.py \
-            tests/test_events_table_model.py \
-            tests/test_event_undo.py \
-            tests/test_project_persistence.py \
-            tests/test_async_workers.py
+          uv run --no-sync pytest -q tests/
 
       - name: Sync full profile (with optional [analysis] extra)
         run: uv sync --frozen --group dev --extra analysis

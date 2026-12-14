@@ -118,6 +118,8 @@ def _fuzzy_score(query: str, label: str) -> int | None:
 def _switch_observation(window, obs_id: str) -> None:
     from . import observation_operations
     if getattr(window, "observationId", "") != obs_id:
+        if (pop := active_popover()) is not None:
+            pop.reject()
         if getattr(window, "observationId", ""):
             observation_operations.close_observation(window, check_unpaired=False)
         observation_operations.load_observation(window, obs_id, cfg.OBS_START)
@@ -273,9 +275,18 @@ def unpaired_state_rows(window) -> list[int]:
     store = getattr(window, "event_store", None)
     if not getattr(window, "observationId", "") or not getattr(window, "pj", None) or store is None or not store.events:
         return []
-    if not (state_codes := util.state_behavior_codes(window.pj.get(cfg.ETHOGRAM, {}))):
+    if not (state_codes := set(util.state_behavior_codes(window.pj.get(cfg.ETHOGRAM, {})))):
         return []
-    rows, events = [], store.events
+    events = store.events
+    if getattr(store, "has_nan_time", False):
+        counts: dict[tuple[str, str, str], int] = {}
+        last_idx: dict[tuple[str, str, str], int] = {}
+        for idx, ev in enumerate(events):
+            if (code := ev[cfg.EVENT_BEHAVIOR_FIELD_IDX]) in state_codes:
+                key = (ev[cfg.EVENT_SUBJECT_FIELD_IDX], code, ev[cfg.EVENT_MODIFIER_FIELD_IDX])
+                counts[key], last_idx[key] = counts.get(key, 0) + 1, idx
+        return sorted(last_idx[k] for k, cnt in counts.items() if cnt & 1)
+    rows = []
     for subj, code, mod in store.unpaired_states_in_range(state_codes, dec("-Infinity")):
         for idx in range(min(store.last_state_row_index(subj, code, mod), len(events) - 1), -1, -1):
             ev = events[idx]
@@ -307,8 +318,10 @@ def jump_next_unpaired_state(window) -> int | None:
             window.tv_events.scrollTo(idx, qtw.QAbstractItemView.ScrollHint.PositionAtCenter)
     if getattr(window, "playerType", "") == cfg.MEDIA and getattr(window, "dw_player", None):
         t = window.event_store.events[src_row][cfg.EVENT_TIME_FIELD_IDX]
-        if not (isinstance(t, dec) and t.is_nan()):
-            window.seek_mediaplayer(t)
+        t_dec = t if isinstance(t, dec) else dec(str(t))
+        if not t_dec.is_nan():
+            obs = (getattr(window, "pj", None) or {}).get(cfg.OBSERVATIONS, {}).get(window.observationId, {})
+            window.seek_mediaplayer(max(dec(0), t_dec - dec(obs.get(cfg.TIME_OFFSET, 0))))
     return src_row
 
 
@@ -330,7 +343,9 @@ def handle_dropped_paths(window, paths: list[str], *, auto_load: bool = True) ->
     """Handle dropped project (.boris/.boris.gz) and media files without modal interruptions."""
     project_files, media_files = [p for p in paths if p.lower().endswith(PROJECT_SUFFIXES)], [p for p in paths if p.lower().endswith(MEDIA_SUFFIXES)]
     result: dict[str, Any] = {"opened_project": "", "created_observation": "", "loaded_observation": False}
-    if project_files and window.open_project_file(project_files[0]):
+    if project_files:
+        if not window.open_project_file(project_files[0]):
+            return {"opened_project": "", "created_observation": "", "loaded_observation": False, "cancelled": True}
         result["opened_project"] = project_files[0]
     if not media_files:
         return result
@@ -342,7 +357,7 @@ def handle_dropped_paths(window, paths: list[str], *, auto_load: bool = True) ->
     meta = {mp: _probe_media_meta(getattr(window, "ffmpeg_bin", ""), mp) for mp in media_files}
     observations[obs_id] = {
         cfg.FILE: {str(i): (list(media_files) if i == 1 else []) for i in range(1, 9)}, cfg.TYPE: cfg.MEDIA,
-        "date": dt.datetime.now().replace(microsecond=0).isoformat(), cfg.DESCRIPTION: "", cfg.TIME_OFFSET: 0.0,
+        "date": dt.datetime.now().replace(microsecond=0).isoformat(), cfg.DESCRIPTION: "", cfg.TIME_OFFSET: dec("0.000"),
         cfg.EVENTS: [], cfg.OBSERVATION_TIME_INTERVAL: [0, 0], cfg.INDEPENDENT_VARIABLES: {}, cfg.VISUALIZE_SPECTROGRAM: False,
         cfg.VISUALIZE_WAVEFORM: False, cfg.MEDIA_CREATION_DATE_AS_OFFSET: False, cfg.MEDIA_SCAN_SAMPLING_DURATION: 0,
         cfg.IMAGE_DISPLAY_DURATION: 1, cfg.CLOSE_BEHAVIORS_BETWEEN_VIDEOS: False,

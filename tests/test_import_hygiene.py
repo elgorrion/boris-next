@@ -68,13 +68,16 @@ assert boris.core.MainWindow.no_first_launch_dialog is False
 """
 
 AGG_IMPORT_PROBE = r"""
+import importlib.util
 import os
 import sys
 
-import matplotlib
+has_mpl = importlib.util.find_spec("matplotlib") is not None
+if has_mpl:
+    import matplotlib
 
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: F401
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt  # noqa: F401
 
 orig_path = os.environ.get("PATH")
 orig_sys_path = list(sys.path)
@@ -83,7 +86,8 @@ import boris.core  # noqa: F401
 import boris.plot_events  # noqa: F401
 import boris.timeline_widget  # noqa: F401
 
-assert matplotlib.get_backend().lower() == "agg", f"Unexpected backend: {matplotlib.get_backend()}"
+if has_mpl:
+    assert matplotlib.get_backend().lower() == "agg", f"Unexpected backend: {matplotlib.get_backend()}"
 assert os.environ.get("PATH") == orig_path
 assert sys.path == orig_sys_path
 """

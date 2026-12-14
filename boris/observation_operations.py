@@ -48,7 +48,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
 )
 
-from . import async_workers, dialog, event_undo, gui_utilities, menu_options, project_functions, theme
+from . import async_workers, dialog, event_undo, gui_utilities, menu_options, project_functions, select_modifiers, theme
 from . import config as cfg
 from . import utilities as util
 
@@ -269,6 +269,9 @@ def close_observation(self, *, check_unpaired: bool = True) -> bool:
 
     if check_unpaired and not check_unpaired_before_close_observation(self):
         return False
+
+    if (pop := select_modifiers.active_popover()) is not None:
+        pop.reject()
 
     self.saved_state = self.saveState()
 
@@ -542,6 +545,9 @@ def load_observation(self, obs_id: str, mode: str = cfg.OBS_START) -> str:
         cfg.MEDIA,
     ):
         return f"Error: Observation type {self.pj[cfg.OBSERVATIONS][obs_id][cfg.TYPE]} not found"
+
+    if (pop := select_modifiers.active_popover()) is not None:
+        pop.reject()
 
     self.observationId = obs_id
     event_undo.reset_undo_stack(self)

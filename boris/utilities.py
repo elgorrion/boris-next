@@ -91,7 +91,7 @@ def require_optional_package(pkg: str, extra: str = "analysis", *, parent: Any =
     except ModuleNotFoundError as exc:
         msg = (
             f"{feature or 'This feature'} requires optional package '{pkg}' ([{extra}] extra).\n"
-            f"Install it with: uv sync --extra {extra}  or  pip install 'boris-behavioral-observation[{extra}]'"
+            f"Install it with: uv sync --extra {extra}  or  pip install 'BORIS[{extra}]'"
         )
         if parent is not None:
             from PySide6.QtWidgets import QMessageBox, QWidget

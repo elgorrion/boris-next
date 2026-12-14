@@ -139,6 +139,10 @@ def fit_floating_dock_widgets(self) -> None:
     move and resize the floating dock widgets whose title bar and content are not entirely visible on a screen.
     A position saved with a monitor that is no longer connected is restored by Qt with the title bar above the top of the screen.
     """
+    import shiboken6
+
+    if not shiboken6.isValid(self):
+        return
 
     for dw in self.findChildren(QDockWidget):
         if not dw.isFloating() or not dw.isVisible():

@@ -658,7 +658,13 @@ class ProjectSaveCoordinator(QObject):
                 self._emit_save_state("unsaved")
 
     def bind_project(
-        self, project_path: str, pj: dict[str, Any] | None, *, recovered_revision: int | None = None, loaded_revision: int | None = None
+        self,
+        project_path: str,
+        pj: dict[str, Any] | None,
+        *,
+        recovered_revision: int | None = None,
+        loaded_revision: int | None = None,
+        project_changed: bool | None = None,
     ) -> None:
         self._stop_autosave_timers()
         self.detach_all_stores()
@@ -680,15 +686,17 @@ class ProjectSaveCoordinator(QObject):
         self.clean_undo_revision = None if is_recovered else self.current_revision
         self.journal.configure(self.project_id, self.project_path, base_revision=base_rev, base_sha256=self.base_file_sha256, pj=pj)
         win = self._window_ref()
+        is_dirty = bool(project_changed) if project_changed is not None else bool(win and getattr(win, "projectChanged", False))
         if win is not None and not getattr(win, "project", False) and not self.project_path:
             self._emit_save_state("idle", 0.0)
-        elif is_recovered:
+        elif is_recovered or is_dirty:
             self._emit_save_state("unsaved", 0.0)
-            self.schedule_autosave()
+            if is_recovered:
+                self.schedule_autosave()
         elif self.project_path:
             self._emit_save_state("saved", 0.0)
         else:
-            self._emit_save_state("unsaved" if (win and getattr(win, "projectChanged", False)) else "idle", 0.0)
+            self._emit_save_state("idle", 0.0)
 
     def _make_listener(self, store: event_store_mod.EventStore, obs_id: str) -> event_store_mod.EventListener:
         store_ref = weakref.ref(store)

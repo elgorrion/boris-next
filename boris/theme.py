@@ -137,12 +137,18 @@ def refresh_window_theme(win: Any, resolved_mode: str) -> None:
     if hasattr(win, "lbCurrentStates") and getattr(win, "observationId", ""):
         subj = getattr(win, "currentSubject", "")
         win.lbCurrentStates.setText(format_state_badges_html(getattr(win, "currentStates", {}).get(getattr(win, "subject_name_index", {}).get(subj, "") if subj else "", ()), resolved_mode))
-    for w in (getattr(getattr(win, "tv_events", None), "viewport", lambda: None)(), getattr(win, "plot_events", None)):
+    stage = getattr(win, "studio_stage", None)
+    for w in (
+        getattr(getattr(win, "tv_events", None), "viewport", lambda: None)(),
+        getattr(win, "plot_events", None),
+        getattr(stage, "live_timeline", None),
+    ):
         if w is not None and hasattr(w, "update"):
             w.update()
-    if (stage := getattr(win, "studio_stage", None)) is not None:
+    if stage is not None:
         stage.sync_play_state()
         stage.sync_active_player()
+        stage.relayout()
 def apply_theme(app_or_win: Any, preference: str = "system", *, palette: QPalette | None = None) -> str:
     """Apply resolved theme palette, QSS, and window icon/widget refreshes with re-entrancy guard."""
     global _ACTIVE_MODE, _APPLYING_THEME, _SYSTEM_FALLBACK

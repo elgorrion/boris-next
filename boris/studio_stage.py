@@ -14,10 +14,10 @@ from typing import Any
 
 from PySide6 import QtWidgets as qtw
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont, QIcon, QPixmap
+from PySide6.QtGui import QFont, QIcon, QKeySequence, QPixmap
 
 from . import config as cfg
-from . import gui_utilities, menu_options, project_functions, theme
+from . import gui_utilities, menu_options, project_functions, theme, timeline_widget
 from . import utilities as util
 
 PAGE_WELCOME, PAGE_HUB, PAGE_STUDIO = 0, 1, 2
@@ -79,6 +79,8 @@ def _label(text: str, parent: qtw.QWidget, *, pt: int = 0, bold: bool = False, m
         lb.setFont(f)
     if wrap:
         lb.setWordWrap(True)
+    else:
+        lb.setSizePolicy(qtw.QSizePolicy.Policy.Preferred, qtw.QSizePolicy.Policy.Fixed)
     if center:
         lb.setAlignment(Qt.AlignmentFlag.AlignCenter)
     return lb
@@ -223,6 +225,11 @@ class StudioStage(qtw.QStackedWidget):
             return b
 
         self.btn_hub_new_obs = _hbtn("+ New Observation", lambda: self._win.actionNew_observation.trigger())
+        self.btn_hub_add_folder = _hbtn(
+            "Add Folder",
+            lambda: self._win.action_create_observations.trigger(),
+            tip="Create observations from all media files in a folder",
+        )
         self.btn_hub_edit_ethogram = _hbtn("Edit Ethogram", lambda: self._win.actionEdit_project.trigger())
         self.btn_hub_time_budget = _hbtn("Time Budget", lambda: self._win.actionTime_budget.trigger())
         self.btn_blind_mode = _hbtn("Blind Mode", self.set_blind_mode, checkable=True, tip="Mask observation IDs, filenames, and variables while coding (view-only)")
@@ -254,7 +261,7 @@ class StudioStage(qtw.QStackedWidget):
 
         footer = _box(qtw.QHBoxLayout)
         footer.addStretch(1)
-        self.btn_hub_open = qtw.QPushButton("Open", self.page_hub, enabled=False)
+        self.btn_hub_open = qtw.QPushButton("Open", self.page_hub, enabled=False, toolTip="Select an observation in the list to open it")
         self.btn_hub_open.clicked.connect(lambda: self._open_hub_row(self.hub_table.currentRow()))
         footer.addWidget(self.btn_hub_open)
         lay.addLayout(footer)
@@ -284,10 +291,16 @@ class StudioStage(qtw.QStackedWidget):
             self.btn_blind_mode.blockSignals(True)
             self.btn_blind_mode.setChecked(enabled)
             self.btn_blind_mode.blockSignals(False)
-        self.lb_blind_pill.setVisible(enabled)
+        self._set_pill_visible(self.lb_blind_pill, self._blind_pill_action, enabled)
+        if hasattr(self._win, "_events_source_model") and (src := self._win._events_source_model()) is not None:
+            src.set_mask_image_paths(enabled)
         menu_options.update_windows_title(self._win)
         if getattr(self._win, "project", False) and not getattr(self._win, "observationId", ""):
             self.refresh_hub()
+        elif getattr(self._win, "playerType", "") == cfg.IMAGES:
+            self.sync_images_state()
+        elif getattr(self._win, "playerType", "") in cfg.VIEWERS and getattr(self._win, "observationId", ""):
+            self.lb_viewer_info.setText(f"View-only mode — {self.blind_label_for(self._win.observationId)}")
 
     def pick_next_uncoded_random(self, *, seed: int | None = None) -> str | None:
         obs_map = (getattr(self._win, "pj", None) or {}).get(cfg.OBSERVATIONS, {})
@@ -311,7 +324,11 @@ class StudioStage(qtw.QStackedWidget):
 
     def _update_hub_buttons(self) -> None:
         sel = self.hub_table.selectionModel()
-        self.btn_hub_open.setEnabled(bool(sel is not None and sel.selectedRows()))
+        has_sel = bool(sel is not None and sel.selectedRows())
+        self.btn_hub_open.setEnabled(has_sel)
+        self.btn_hub_open.setToolTip(
+            "Open the selected observation" if has_sel else "Select an observation in the list to open it"
+        )
 
     def _open_hub_row(self, row: int) -> None:
         if 0 <= row < self.hub_table.rowCount() and (item := self.hub_table.item(row, 0)) is not None and (obs_id := item.data(Qt.ItemDataRole.UserRole)):
@@ -332,8 +349,26 @@ class StudioStage(qtw.QStackedWidget):
         n = len(ordered_ids)
         self.lb_hub_title.setText(proj_title)
         self.lb_hub_count.setText(f"{n} observation{'s' * (n != 1)}")
+        has_project = bool(getattr(self._win, "project", False))
+        has_uncoded = any(not obs_map[oid].get(cfg.EVENTS) for oid in ordered_ids)
+        self.btn_hub_add_folder.setEnabled(has_project)
+        self.btn_hub_add_folder.setToolTip(
+            "Create observations from all media files in a folder"
+            if has_project
+            else "Open or create a project before importing a media folder"
+        )
         self.btn_hub_time_budget.setEnabled(n > 0)
-        self.btn_hub_next_uncoded.setEnabled(any(not obs_map[oid].get(cfg.EVENTS) for oid in ordered_ids))
+        self.btn_hub_time_budget.setToolTip(
+            "Compute time budget across observations in this project"
+            if n > 0
+            else "Add at least one observation to compute a time budget"
+        )
+        self.btn_hub_next_uncoded.setEnabled(has_uncoded)
+        self.btn_hub_next_uncoded.setToolTip(
+            "Open a random observation with no coded events yet"
+            if has_uncoded
+            else ("Add an observation first — no uncoded observations available" if n == 0 else "All observations already have coded events")
+        )
         missing_count = 0
         self.hub_table.setRowCount(n)
         for row, oid in enumerate(ordered_ids):
@@ -428,9 +463,10 @@ class StudioStage(qtw.QStackedWidget):
 
     def _build_live_subpage(self) -> None:
         self.page_live = qtw.QWidget(self.studio_stack)
+        outer = _box(qtw.QVBoxLayout, self.page_live, (16, 12, 16, 12), 12)
         card = qtw.QFrame(self.page_live, objectName="studioLiveStage")
         card.setMaximumWidth(560)
-        clay = _box(qtw.QVBoxLayout, card, (32, 28, 32, 28), 14)
+        clay = _box(qtw.QVBoxLayout, card, (32, 24, 32, 24), 12)
         self.lb_live_timer = _label("00:00:00.000", card, pt=48, mono=True, center=True)
         self.lb_live_scan = _label("", card, center=True)
         self.lb_live_scan.setVisible(False)
@@ -442,7 +478,26 @@ class StudioStage(qtw.QStackedWidget):
             self.btn_live_toggle, _label("Press Space to start or stop · Use ethogram keys to log events", card, wrap=True, center=True),
         ):
             clay.addWidget(w)
-        _centered_card(self.page_live, card)
+        row = _box(qtw.QHBoxLayout, spacing=0)
+        row.addStretch(1)
+        row.addWidget(card)
+        row.addStretch(1)
+        outer.addStretch(1)
+        outer.addLayout(row)
+        outer.addStretch(1)
+        self.live_timeline = timeline_widget.TimelineWidget(self.page_live)
+        self.live_timeline.setObjectName("studioLiveTimeline")
+        self.live_timeline.setMinimumHeight(140)
+        self.live_timeline.setMaximumHeight(240)
+        self.live_timeline.groupby = "behaviors"
+        self.live_timeline.interval = 60
+        self.live_timeline.cursor_color = cfg.REALTIME_PLOT_CURSOR_COLOR
+        self.live_timeline.observation_type = cfg.LIVE
+        self.live_timeline.point_event_plot_duration = cfg.POINT_EVENT_PLOT_DURATION
+        self.live_timeline.point_event_plot_color = cfg.POINT_EVENT_PLOT_COLOR
+        if hasattr(self._win, "signal_from_widget"):
+            self.live_timeline.sendEvent.connect(self._win.signal_from_widget)
+        outer.addWidget(self.live_timeline, 1)
         self.studio_stack.addWidget(self.page_live)
 
     def _build_images_subpage(self) -> None:
@@ -488,6 +543,11 @@ class StudioStage(qtw.QStackedWidget):
         self.studio_stack.addWidget(self.page_viewer)
 
     # --- Save-State & Blind-Mode Status Pills ---
+    def _set_pill_visible(self, label: qtw.QLabel, action: Any, visible: bool) -> None:
+        if action is not None:
+            action.setVisible(visible)
+        label.setVisible(visible)
+
     def _install_status_pills(self) -> None:
         self.lb_blind_pill = _label("Blind Mode", self._win, name="studioBlindPill")
         self.lb_blind_pill.setVisible(False)
@@ -495,9 +555,31 @@ class StudioStage(qtw.QStackedWidget):
         self.lb_save_state.setProperty("saveState", "idle")
         self.lb_save_state.setVisible(False)
         self._win.lb_save_state = self.lb_save_state
-        if hasattr(self._win, "statusbar"):
+        self._blind_pill_action = self._save_pill_action = None
+        if hasattr(self._win, "toolBar"):
+            spacer = qtw.QWidget(self._win.toolBar)
+            spacer.setObjectName("studioToolbarSpacer")
+            spacer.setSizePolicy(qtw.QSizePolicy.Policy.Expanding, qtw.QSizePolicy.Policy.Preferred)
+            self._win.toolBar.addWidget(spacer)
+            self._blind_pill_action = self._win.toolBar.addWidget(self.lb_blind_pill)
+            self._blind_pill_action.setVisible(False)
+            self._save_pill_action = self._win.toolBar.addWidget(self.lb_save_state)
+            self._save_pill_action.setVisible(False)
+        elif hasattr(self._win, "statusbar"):
             self._win.statusbar.addPermanentWidget(self.lb_blind_pill)
             self._win.statusbar.addPermanentWidget(self.lb_save_state)
+
+    def relayout(self) -> None:
+        """Invalidate nested layout caches after stylesheet border-width changes (e.g. high_contrast)."""
+        for w in self.findChildren(qtw.QWidget):
+            if (lay := w.layout()) is not None:
+                lay.invalidate()
+            w.updateGeometry()
+        if (cur := self.currentWidget()) is not None and cur.layout() is not None:
+            cur.layout().activate()
+        if (tb := getattr(self._win, "toolBar", None)) is not None and tb.layout() is not None:
+            tb.layout().invalidate()
+            tb.layout().activate()
 
     def on_save_state_changed(self, state: str, ts: float) -> None:
         self._save_state, self._last_saved_ts = state, ts
@@ -514,11 +596,11 @@ class StudioStage(qtw.QStackedWidget):
 
     def _refresh_save_pill_text(self) -> None:
         if self._save_state == "idle" or not getattr(self._win, "project", False):
-            self.lb_save_state.setVisible(False)
+            self._set_pill_visible(self.lb_save_state, self._save_pill_action, False)
             self.lb_save_state.setText("")
             self._save_age_timer.stop()
             return
-        self.lb_save_state.setVisible(True)
+        self._set_pill_visible(self.lb_save_state, self._save_pill_action, True)
         labels = {"saving": "● Saving…", "unsaved": "● Unsaved", "failed": "● Save failed"}
         if self._save_state == "saved":
             if self._last_saved_ts > 0:
@@ -556,6 +638,7 @@ class StudioStage(qtw.QStackedWidget):
             while grid.count():
                 grid.takeAt(0)
         self._mounted_players, n = list(players), len(players)
+        self._win.current_player = min(max(0, int(getattr(self._win, "current_player", 0))), max(0, n - 1))
         cols = 1 if n <= 1 else (2 if n <= 4 else (3 if n <= 6 else 4))
         for idx, dw in enumerate(players):
             dw.setFloating(False)
@@ -608,11 +691,27 @@ class StudioStage(qtw.QStackedWidget):
         t_start = t_end = float(t_val)
         if (code := ev[cfg.EVENT_BEHAVIOR_FIELD_IDX]) in set(getattr(win, "state_behaviors_codes", ()) or ()):
             key = (ev[cfg.EVENT_SUBJECT_FIELD_IDX], code, ev[cfg.EVENT_MODIFIER_FIELD_IDX])
-            for nxt in store.events[src_row + 1 :]:
-                if (nxt[cfg.EVENT_SUBJECT_FIELD_IDX], nxt[cfg.EVENT_BEHAVIOR_FIELD_IDX], nxt[cfg.EVENT_MODIFIER_FIELD_IDX]) == key:
-                    if not (t_nxt := dec(str(nxt[cfg.EVENT_TIME_FIELD_IDX]))).is_nan():
-                        t_end = float(t_nxt)
-                    break
+            parity = store.state_occurrence_parity(src_row)
+            if parity is None:
+                parity = sum(
+                    1
+                    for prev in store.events[:src_row]
+                    if (prev[cfg.EVENT_SUBJECT_FIELD_IDX], prev[cfg.EVENT_BEHAVIOR_FIELD_IDX], prev[cfg.EVENT_MODIFIER_FIELD_IDX]) == key
+                ) & 1
+            if parity == 1:
+                for prev in reversed(store.events[:src_row]):
+                    if (prev[cfg.EVENT_SUBJECT_FIELD_IDX], prev[cfg.EVENT_BEHAVIOR_FIELD_IDX], prev[cfg.EVENT_MODIFIER_FIELD_IDX]) == key:
+                        if not (t_prev := dec(str(prev[cfg.EVENT_TIME_FIELD_IDX]))).is_nan():
+                            t_start = float(t_prev)
+                        break
+            else:
+                for nxt in store.events[src_row + 1 :]:
+                    if (nxt[cfg.EVENT_SUBJECT_FIELD_IDX], nxt[cfg.EVENT_BEHAVIOR_FIELD_IDX], nxt[cfg.EVENT_MODIFIER_FIELD_IDX]) == key:
+                        if not (t_nxt := dec(str(nxt[cfg.EVENT_TIME_FIELD_IDX]))).is_nan():
+                            t_end = float(t_nxt)
+                        break
+            if t_start > t_end:
+                t_start, t_end = t_end, t_start
         offset = float(win.pj.get(cfg.OBSERVATIONS, {}).get(win.observationId, {}).get(cfg.TIME_OFFSET, 0) or 0)
         seek_start = max(0.0, t_start - 1.5 - offset)
         self._replay_stop_at = max(seek_start + 0.1, t_end + 1.5 - offset)
@@ -630,11 +729,29 @@ class StudioStage(qtw.QStackedWidget):
 
         video_operations.display_play_rate(win)
 
-    def can_use_slowmo_key(self, ch: str) -> bool:
+    def has_assigned_coding_shortcut(self, seq: QKeySequence | None = None, text: str = "") -> bool:
+        """Return True if seq or literal text matches any assigned behavior or subject key in the active project."""
         pj = getattr(self._win, "pj", None) or {}
-        return not any(b.get(cfg.BEHAVIOR_KEY) == ch for b in pj.get(cfg.ETHOGRAM, {}).values()) and not any(
-            s.get(cfg.SUBJECT_KEY) == ch for s in pj.get(cfg.SUBJECTS, {}).values()
-        )
+        seq_portable = seq.toString(QKeySequence.SequenceFormat.PortableText) if seq is not None and not seq.isEmpty() else ""
+        for bound in (
+            *(b.get(cfg.BEHAVIOR_KEY, "") for b in pj.get(cfg.ETHOGRAM, {}).values()),
+            *(s.get(cfg.SUBJECT_KEY, "") for s in pj.get(cfg.SUBJECTS, {}).values()),
+        ):
+            if not bound:
+                continue
+            if len(bound) == 1:
+                if text and bound == text:
+                    return True
+            elif seq is not None and not seq.isEmpty():
+                bseq = QKeySequence(bound)
+                if bseq == seq or (seq_portable and bseq.toString(QKeySequence.SequenceFormat.PortableText) == seq_portable):
+                    return True
+            elif text == "Q" and QKeySequence(bound) == QKeySequence("Shift+Q"):
+                return True
+        return False
+
+    def can_use_slowmo_key(self, ch: str, seq: QKeySequence | None = None) -> bool:
+        return not self.has_assigned_coding_shortcut(seq=seq, text=ch)
 
     def toggle_slowmo(self) -> None:
         if getattr(self._win, "playerType", "") != cfg.MEDIA:
@@ -651,6 +768,7 @@ class StudioStage(qtw.QStackedWidget):
         if getattr(win, "playerType", "") != cfg.MEDIA or not getattr(win, "dw_player", None):
             return
         idx = self._active_idx()
+        win.current_player = idx
         cur_scale = 2 ** float(win.dw_player[idx].player.video_zoom or 0.0)
         win.dw_player[idx].player.video_zoom = math.log2(next((z for z in ZOOM_STEPS if z > cur_scale + 0.1), ZOOM_STEPS[0]))
         if hasattr(win, "update_project_zoom_pan_values"):
@@ -746,20 +864,36 @@ class StudioStage(qtw.QStackedWidget):
             except (TypeError, ValueError):
                 self._replay_stop_at = None
 
-    def sync_live_state(self) -> None:
+    def sync_live_state(self, current_time: dec | None = None) -> None:
         win = self._win
         if getattr(win, "playerType", "") != cfg.LIVE:
             return
         self.lb_live_timer.setText(win.lb_current_media_time.text() or "00:00:00.000")
         self.btn_live_toggle.setText(win.pb_live_obs.text() or "Start live observation")
-        obs = (getattr(win, "pj", None) or {}).get(cfg.OBSERVATIONS, {}).get(getattr(win, "observationId", ""), {})
+        pj = getattr(win, "pj", None) or {}
+        obs = pj.get(cfg.OBSERVATIONS, {}).get(getattr(win, "observationId", ""), {})
+        cur = current_time if current_time is not None else (win.getLaps() if getattr(win, "liveObservationStarted", False) else dec(0))
+        cur_valid = cur is not None and not cur.is_nan()
         if scan := (obs.get(cfg.SCAN_SAMPLING_TIME, 0) or 0):
-            cur = win.getLaps() if getattr(win, "liveObservationStarted", False) else dec(0)
-            rem = max(0, int(scan) - (int(cur) % int(scan))) if cur is not None and not cur.is_nan() else int(scan)
+            rem = max(0, int(scan) - (int(cur) % int(scan))) if cur_valid else int(scan)
             self.lb_live_scan.setText(f"Scan sampling: every {scan}s · next in {rem}s")
             self.lb_live_scan.setVisible(True)
         else:
             self.lb_live_scan.setVisible(False)
+        if getattr(win, "observationId", "") and hasattr(win, "_bind_timeline_widget"):
+            ethogram = pj.get(cfg.ETHOGRAM, {})
+            self.live_timeline.state_events_list = util.state_behavior_codes(ethogram)
+            self.live_timeline.behav_color = {
+                b: (
+                    c if (c := util.behavior_user_color(ethogram, b)) is not None
+                    else cfg.BEHAVIORS_PLOT_COLORS[i % len(cfg.BEHAVIORS_PLOT_COLORS)]
+                )
+                for i, b in enumerate(util.all_behaviors(ethogram))
+            }
+            if getattr(self.live_timeline, "event_store", None) is not getattr(win, "event_store", None):
+                win._bind_timeline_widget(self.live_timeline)
+            t_cur = float((cur if cur_valid else dec(0)) + dec(obs.get(cfg.TIME_OFFSET, 0)))
+            self.live_timeline.plot_events(t_cur, True)
 
     def sync_images_state(self) -> None:
         win = self._win
@@ -781,6 +915,7 @@ class StudioStage(qtw.QStackedWidget):
         if hasattr(w, "w_logo"):
             w.w_logo.setVisible(False)
         if not getattr(w, "project", False):
+            self.live_timeline.set_event_store(None)
             self.set_blind_mode(False)
             self.release_players()
             self.unmount_video_slider()
@@ -788,6 +923,7 @@ class StudioStage(qtw.QStackedWidget):
             self.setCurrentIndex(PAGE_WELCOME)
             return
         if not getattr(w, "observationId", ""):
+            self.live_timeline.set_event_store(None)
             self.release_players()
             self.unmount_video_slider()
             for d in (w.dwEthogram, w.dwSubjects, w.dwEvents, w.dw_info):
@@ -797,6 +933,8 @@ class StudioStage(qtw.QStackedWidget):
             return
         self.setCurrentIndex(PAGE_STUDIO)
         ptype = getattr(w, "playerType", "")
+        if ptype != cfg.LIVE:
+            self.live_timeline.set_event_store(None)
         if ptype == cfg.MEDIA:
             self.studio_stack.setCurrentIndex(STUDIO_MEDIA)
             self.sync_play_state()

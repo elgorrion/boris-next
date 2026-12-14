@@ -44,8 +44,8 @@ class EventsTableModel(QAbstractTableModel):
         self._col_count, self._time_format, self._observation_type = 0, cfg.HHMMSS, cfg.LIVE
         self._state_codes: frozenset[str] = frozenset()
         self._col_map: tuple[int | None, ...] = ()
-        self._type_col = self._frame_col = self._frame_idx = self._synced_revision = self._fallback_rev = -1
-        self._is_media, self._pending_op, self._fallback_states = False, "", []
+        self._type_col = self._frame_col = self._image_path_col = self._frame_idx = self._synced_revision = self._fallback_rev = -1
+        self._is_media, self._mask_image_paths, self._pending_op, self._fallback_states = False, False, "", []
         self._proxy_ref: weakref.ReferenceType[EventsFilterProxyModel] | None = None
 
     def _proxy(self) -> EventsFilterProxyModel | None:
@@ -60,8 +60,22 @@ class EventsTableModel(QAbstractTableModel):
         self._col_map = tuple(None if f == "type" else pj_fields[f] for f in fields)
         self._type_col = fields.index("type") if "type" in fields else -1
         self._frame_col = fields.index(cfg.FRAME_INDEX) if cfg.FRAME_INDEX in fields else -1
+        self._image_path_col = fields.index(cfg.IMAGE_PATH) if cfg.IMAGE_PATH in fields else -1
         self._is_media = observation_type in (cfg.MEDIA, cfg.VIEWER_MEDIA)
         self._frame_idx = pj_fields.get(cfg.FRAME_INDEX, -1)
+
+    def set_mask_image_paths(self, masked: bool) -> None:
+        """Toggle display-only masking of IMAGE_PATH cells without mutating EventStore."""
+        masked = bool(masked)
+        if masked == self._mask_image_paths:
+            return
+        self._mask_image_paths = masked
+        if self._store is not None and self._image_path_col >= 0 and self._store.events:
+            self.dataChanged.emit(
+                self.index(0, self._image_path_col),
+                self.index(len(self._store.events) - 1, self._image_path_col),
+                _DISPLAY_ROLES,
+            )
 
     def _subscribe(self, store: event_store_mod.EventStore) -> None:
         self_ref = weakref.ref(self)
@@ -225,6 +239,8 @@ class EventsTableModel(QAbstractTableModel):
             row = events[row_idx]
             if col_idx == 0:
                 return util.convertTime(self._time_format, row[event_col])
+            if self._mask_image_paths and col_idx == self._image_path_col:
+                return "Masked"
             if event_col < len(row):
                 return row[event_col]
             return dec("NaN") if (self._is_media and event_col == self._frame_idx) else ""

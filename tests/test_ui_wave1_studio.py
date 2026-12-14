@@ -5,13 +5,14 @@
 from __future__ import annotations
 
 import copy
+import sys
 from decimal import Decimal as dec
 from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, Qt
-from PySide6.QtGui import QColor, QImage, QKeyEvent
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtGui import QColor, QImage, QKeyEvent, QKeySequence
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from boris import config as cfg
 from boris import (
@@ -23,6 +24,7 @@ from boris import (
     player_dock_widget,
     studio_stage,
     theme,
+    video_operations,
     write_event,
 )
 
@@ -549,5 +551,329 @@ def test_theme_disabled_qss_cinema_stage_badges_and_disabled_tooltips(qapp, tmp_
         assert "spectrogram" in win.actionShow_spectrogram.toolTip().lower()
         assert "real time" in win.actionPlot_events_in_real_time.toolTip().lower()
         assert win.menuTools.toolTipsVisible() is True
+    finally:
+        _teardown(qapp, win)
+
+
+def test_blind_mode_masks_image_paths_and_snapshot_messages(qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr(observation_operations.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(player_dock_widget, "DW_player", _StubPlayerDock)
+    win = _make_window(qapp, tmp_path, monkeypatch)
+    try:
+        media_file = tmp_path / "secret_treatment.mp4"
+        media_file.write_bytes(b"mp4")
+        img_dir = tmp_path / "pics"
+        img_dir.mkdir()
+        im = QImage(64, 64, QImage.Format.Format_RGB32)
+        im.fill(QColor("#335577"))
+        assert im.save(str(img_dir / "img_01.png"))
+
+        pj = _sample_project(str(media_file), img_dir=str(img_dir))
+        win.load_project(str(tmp_path / "study.boris"), False, pj)
+        stage = win.studio_stage
+        stage.set_blind_mode(True, seed=11)
+
+        # VIEWER_IMAGES & IMAGES both mask IMAGE_PATH column without mutating stored event rows
+        img_col = cfg.TW_OBS_FIELD[cfg.IMAGES][cfg.IMAGE_PATH]
+        for mode in (cfg.VIEW, cfg.OBS_START):
+            assert observation_operations.load_observation(win, "obs_images", mode) == ""
+            model = win.tv_events.model()
+            assert model.index(0, img_col).data() == "Masked"
+            assert win.pj[cfg.OBSERVATIONS]["obs_images"][cfg.EVENTS][0][-1] == "img_01.png"
+
+            changed_calls: list[int] = []
+            src = win._events_source_model()
+            assert src is not None
+            src.dataChanged.connect(lambda *_a, calls=changed_calls: calls.append(1))
+            stage.set_blind_mode(False)
+            assert changed_calls
+            assert model.index(0, img_col).data() == "img_01.png"
+            stage.set_blind_mode(True, seed=11)
+            assert model.index(0, img_col).data() == "Masked"
+            assert observation_operations.close_observation(win, check_unpaired=False) is True
+
+        # MEDIA snapshot does not reveal media path while Blind Mode is ON
+        assert observation_operations.load_observation(win, "obs_media", cfg.OBS_START) == ""
+        saved_paths: list[str] = []
+        win.dw_player[0].player.screenshot_to_file = lambda path: saved_paths.append(path)
+        video_operations.snapshot(win)
+        assert saved_paths
+        assert win.statusbar.currentMessage() == "Snapshot saved"
+        assert "secret_treatment" not in win.statusbar.currentMessage()
+
+        stage.set_blind_mode(False)
+        video_operations.snapshot(win)
+        assert "secret_treatment" in win.statusbar.currentMessage()
+        assert observation_operations.close_observation(win, check_unpaired=False) is True
+    finally:
+        _teardown(qapp, win)
+
+
+def test_multicam_to_single_cam_resets_and_clamps_current_player_on_zoom(qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr(observation_operations.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(player_dock_widget, "DW_player", _StubPlayerDock)
+    win = _make_window(qapp, tmp_path, monkeypatch)
+    try:
+        cam1 = tmp_path / "cam1.mp4"
+        cam2 = tmp_path / "cam2.mp4"
+        cam1.write_bytes(b"mp4")
+        cam2.write_bytes(b"mp4")
+        pj = _sample_project(str(cam1))
+        pj[cfg.OBSERVATIONS]["obs_2cam"] = copy.deepcopy(pj[cfg.OBSERVATIONS]["obs_media"])
+        pj[cfg.OBSERVATIONS]["obs_2cam"][cfg.FILE]["2"] = [str(cam2)]
+        pj[cfg.OBSERVATIONS]["obs_2cam"][cfg.MEDIA_INFO][cfg.LENGTH][str(cam2)] = 125.0
+        pj[cfg.OBSERVATIONS]["obs_2cam"][cfg.MEDIA_INFO][cfg.FPS][str(cam2)] = 25.0
+        pj[cfg.OBSERVATIONS]["obs_2cam"][cfg.MEDIA_INFO][cfg.MEDIA_INFO_OFFSET]["2"] = 0.0
+
+        win.load_project(str(tmp_path / "study.boris"), False, pj)
+        assert observation_operations.load_observation(win, "obs_2cam", cfg.OBS_START) == ""
+        assert len(win.dw_player) == 2
+        win.player_clicked(1, "MBTN_LEFT")
+        assert win.current_player == 1
+        assert observation_operations.close_observation(win, check_unpaired=False) is True
+        assert win.current_player == 0
+
+        assert observation_operations.load_observation(win, "obs_media", cfg.OBS_START) == ""
+        assert len(win.dw_player) == 1
+        assert win.current_player == 0
+        # Even if current_player drifts out of range, cycle_zoom and update_project_zoom_pan_values clamp safely
+        win.current_player = 3
+        win.studio_stage.cycle_zoom()
+        assert win.current_player == 0
+        assert win.pj[cfg.OBSERVATIONS]["obs_media"][cfg.MEDIA_INFO][cfg.ZOOM_LEVEL]["1"] == pytest.approx(2.0)
+        assert observation_operations.close_observation(win, check_unpaired=False) is True
+    finally:
+        _teardown(qapp, win)
+
+
+def test_assigned_coding_shortcuts_take_precedence_over_shift_arrows_and_q(qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr(observation_operations.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(player_dock_widget, "DW_player", _StubPlayerDock)
+    win = _make_window(qapp, tmp_path, monkeypatch)
+    try:
+        media_file = tmp_path / "clip.mp4"
+        media_file.write_bytes(b"mp4")
+        pj = _sample_project(str(media_file))
+        pj[cfg.ETHOGRAM]["0"][cfg.BEHAVIOR_KEY] = "Shift+Right"
+        pj[cfg.ETHOGRAM]["1"][cfg.BEHAVIOR_KEY] = "Shift+Q"
+        pj[cfg.SUBJECTS]["0"][cfg.SUBJECT_KEY] = "Shift+Left"
+
+        win.load_project(str(tmp_path / "study.boris"), False, pj)
+        assert observation_operations.load_observation(win, "obs_media", cfg.OBS_START) == ""
+        win.dw_player[0].player.seek(5.0)
+
+        # Bound Shift+Left selects subject Alice instead of seeking -1s
+        win.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Left, Qt.KeyboardModifier.ShiftModifier))
+        assert float(win.dw_player[0].player.time_pos) == pytest.approx(5.0, abs=0.05)
+        assert win.currentSubject == "Alice"
+
+        # Bound Shift+Right logs Rest instead of seeking +1s
+        win.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Right, Qt.KeyboardModifier.ShiftModifier))
+        assert float(win.dw_player[0].player.time_pos) == pytest.approx(5.0, abs=0.05)
+        assert len(win.pj[cfg.OBSERVATIONS]["obs_media"][cfg.EVENTS]) == 1
+        assert win.pj[cfg.OBSERVATIONS]["obs_media"][cfg.EVENTS][0][cfg.EVENT_BEHAVIOR_FIELD_IDX] == "Rest"
+
+        # Bound Shift+Q logs Call instead of toggling slow-mo
+        win.dw_player[0].player.seek(6.0)
+        assert win.studio_stage.can_use_slowmo_key("Q", QKeySequence("Shift+Q")) is False
+        win.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Q, Qt.KeyboardModifier.ShiftModifier, "Q"))
+        assert win.play_rate == pytest.approx(1.0)
+        assert len(win.pj[cfg.OBSERVATIONS]["obs_media"][cfg.EVENTS]) == 2
+        assert win.pj[cfg.OBSERVATIONS]["obs_media"][cfg.EVENTS][1][cfg.EVENT_BEHAVIOR_FIELD_IDX] == "Call"
+
+        # Unbound lowercase q still toggles slow-mo
+        win.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Q, Qt.KeyboardModifier.NoModifier, "q"))
+        assert win.play_rate == pytest.approx(0.5)
+        assert observation_operations.close_observation(win, check_unpaired=False) is True
+    finally:
+        _teardown(qapp, win)
+
+
+def test_dirty_loaded_project_shows_unsaved_in_top_toolbar(qapp, tmp_path, monkeypatch):
+    win = _make_window(qapp, tmp_path, monkeypatch)
+    try:
+        pj = _sample_project()
+        win.load_project(str(tmp_path / "converted.boris"), True, pj)
+        win.show()
+        qapp.processEvents()
+
+        assert win.projectChanged is True
+        assert "*" in win.windowTitle()
+        assert "Unsaved" in win.lb_save_state.text()
+        assert "Saved" not in win.lb_save_state.text()
+        assert win.lb_save_state.isVisible()
+        assert win.lb_save_state.parentWidget() is win.toolBar
+        assert win.lb_save_state.parentWidget() is not win.statusbar
+    finally:
+        _teardown(qapp, win)
+
+
+def test_queued_fit_floating_docks_survives_immediate_window_teardown(qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr(observation_operations.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(player_dock_widget, "DW_player", _StubPlayerDock)
+
+    errors: list[BaseException] = []
+    orig_hook = sys.excepthook
+
+    def _capture_exc(exc_type, exc_val, exc_tb):
+        errors.append(exc_val)
+        orig_hook(exc_type, exc_val, exc_tb)
+
+    monkeypatch.setattr(sys, "excepthook", _capture_exc)
+
+    media_file = tmp_path / "clip.mp4"
+    media_file.write_bytes(b"mp4")
+    img_dir = tmp_path / "pics"
+    img_dir.mkdir()
+    im = QImage(32, 32, QImage.Format.Format_RGB32)
+    im.fill(QColor("#112233"))
+    assert im.save(str(img_dir / "img_01.png"))
+
+    for obs_id in ("obs_media", "obs_images"):
+        win = _make_window(qapp, tmp_path, monkeypatch)
+        pj = _sample_project(str(media_file), img_dir=str(img_dir))
+        win.load_project(str(tmp_path / "study.boris"), False, pj)
+        assert observation_operations.load_observation(win, obs_id, cfg.OBS_START) == ""
+        assert observation_operations.close_observation(win, check_unpaired=False) is True
+        # Delete window BEFORE flushing the event loop where QTimer.singleShot(0, ...) fires
+        win.hide()
+        win.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        qapp.processEvents()
+
+    assert errors == [], f"Unexpected callback errors after window teardown: {errors}"
+
+
+def test_hub_add_folder_refresh_disabled_tooltips_and_live_timeline(qapp, tmp_path, monkeypatch):
+    win = _make_window(qapp, tmp_path, monkeypatch)
+    try:
+        # Empty project: disabled Hub buttons carry explicit reasons
+        empty_pj = copy.deepcopy(cfg.EMPTY_PROJECT)
+        empty_pj[cfg.PROJECT_NAME] = "Empty Study"
+        empty_pj[cfg.ETHOGRAM] = _sample_project()[cfg.ETHOGRAM]
+        win.load_project(str(tmp_path / "empty.boris"), False, empty_pj)
+        win.show()
+        qapp.processEvents()
+        stage = win.studio_stage
+        assert stage.currentIndex() == studio_stage.PAGE_HUB
+        assert stage.btn_hub_add_folder.isVisible() and stage.btn_hub_add_folder.isEnabled()
+        assert not stage.btn_hub_open.isEnabled() and stage.btn_hub_open.toolTip()
+        assert not stage.btn_hub_time_budget.isEnabled() and stage.btn_hub_time_budget.toolTip()
+        assert not stage.btn_hub_next_uncoded.isEnabled() and stage.btn_hub_next_uncoded.toolTip()
+
+        # Hub Add Folder runs bulk folder import and refreshes Hub rows automatically
+        media_dir = tmp_path / "batch_media"
+        media_dir.mkdir()
+        clip = media_dir / "trial_01.mp4"
+        clip.write_bytes(b"mp4")
+
+        orig_input_dialog = dialog.Input_dialog
+
+        class _FakeInputDialog(orig_input_dialog):
+            def exec_(self):
+                return True
+
+            exec = exec_
+
+        class _FakeSignal:
+            def __init__(self):
+                self._cbs = []
+
+            def connect(self, cb):
+                self._cbs.append(cb)
+
+            def emit(self, *args):
+                for cb in list(self._cbs):
+                    cb(*args)
+
+        class _FakeQueue:
+            def __init__(self, _ffmpeg_bin, paths, **_kwargs):
+                self._paths = paths
+                self.progress = _FakeSignal()
+                self.canceled = _FakeSignal()
+                self.finished = _FakeSignal()
+
+            def cancel(self):
+                return None
+
+            def deleteLater(self):
+                return None
+
+            def start(self):
+                self.finished.emit({p: {"frames_number": 250, "duration": 10.0, "fps": 25.0, "has_video": True, "has_audio": True} for p in self._paths})
+
+        monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_a, **_k: str(media_dir))
+        monkeypatch.setattr(dialog, "Input_dialog", _FakeInputDialog)
+        monkeypatch.setattr(QMessageBox, "information", lambda *_a, **_k: QMessageBox.StandardButton.Ok)
+        monkeypatch.setattr(observation_operations.async_workers, "MediaProbeQueue", _FakeQueue)
+
+        stage.btn_hub_add_folder.click()
+        assert stage.hub_table.rowCount() == 1
+        assert stage.hub_table.item(0, 0).data(Qt.ItemDataRole.UserRole) == str(clip)
+        stage.hub_table.clearSelection()
+        assert not stage.btn_hub_open.isEnabled() and stage.btn_hub_open.toolTip()
+
+        # LIVE studio page embeds live TimelineWidget and enables actionPlot_events_in_real_time
+        pj = _sample_project()
+        win.load_project(str(tmp_path / "study.boris"), False, pj)
+        assert observation_operations.load_observation(win, "obs_live", cfg.OBS_START) == ""
+        qapp.processEvents()
+        assert win.actionPlot_events_in_real_time.isEnabled() is True
+        assert stage.live_timeline.isVisible()
+        assert stage.live_timeline.event_store is win.event_store
+        ev = {cfg.TYPE: cfg.POINT_EVENT, cfg.BEHAVIOR_CODE: "Call", cfg.SUBJECT: "Alice", cfg.MODIFIERS: {}, cfg.EXCLUDED: "", cfg.COMMENT: ""}
+        assert write_event.write_event(win, ev, dec("4.500")) == 0
+        assert len(stage.live_timeline.events_list) == 1
+        win.liveObservationStarted = True
+        monkeypatch.setattr(win, "getLaps", lambda: dec("7.250"))
+        win.live_timer_out()
+        assert stage.live_timeline.current_time == pytest.approx(7.25, abs=0.05)
+        assert observation_operations.close_observation(win, check_unpaired=False) is True
+        assert stage.live_timeline.event_store is None
+    finally:
+        _teardown(qapp, win)
+
+
+def test_snippet_replay_consecutive_state_bouts_respects_start_stop_edges(qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr(observation_operations.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(player_dock_widget, "DW_player", _StubPlayerDock)
+    win = _make_window(qapp, tmp_path, monkeypatch)
+    try:
+        media_file = tmp_path / "clip.mp4"
+        media_file.write_bytes(b"mp4")
+        pj = _sample_project(str(media_file))
+        win.load_project(str(tmp_path / "study.boris"), False, pj)
+        assert observation_operations.load_observation(win, "obs_media", cfg.OBS_START) == ""
+
+        ev = {cfg.TYPE: cfg.STATE_EVENT, cfg.BEHAVIOR_CODE: "Rest", cfg.SUBJECT: "Alice", cfg.MODIFIERS: {}, cfg.EXCLUDED: "", cfg.COMMENT: ""}
+        for t in ("5.000", "10.000", "20.000", "25.000"):
+            assert write_event.write_event(win, ev, dec(t)) == 0
+
+        stage = win.studio_stage
+        # Row 0 (START bout 1 @ 5s) -> [3.5, 11.5]
+        win.tv_events.selectRow(0)
+        stage.replay_selected_snippet()
+        assert float(win.dw_player[0].player.time_pos) == pytest.approx(3.5, abs=0.05)
+        assert stage._replay_stop_at == pytest.approx(11.5, abs=0.05)
+
+        # Row 1 (STOP bout 1 @ 10s) -> searches backward to 5s -> [3.5, 11.5], NOT gap [8.5, 21.5]
+        win.tv_events.selectRow(1)
+        stage.replay_selected_snippet()
+        assert float(win.dw_player[0].player.time_pos) == pytest.approx(3.5, abs=0.05)
+        assert stage._replay_stop_at == pytest.approx(11.5, abs=0.05)
+
+        # Row 2 (START bout 2 @ 20s) -> [18.5, 26.5]
+        win.tv_events.selectRow(2)
+        stage.replay_selected_snippet()
+        assert float(win.dw_player[0].player.time_pos) == pytest.approx(18.5, abs=0.05)
+        assert stage._replay_stop_at == pytest.approx(26.5, abs=0.05)
+
+        # Row 3 (STOP bout 2 @ 25s) -> searches backward to 20s -> [18.5, 26.5]
+        win.tv_events.selectRow(3)
+        stage.replay_selected_snippet()
+        assert float(win.dw_player[0].player.time_pos) == pytest.approx(18.5, abs=0.05)
+        assert stage._replay_stop_at == pytest.approx(26.5, abs=0.05)
+
+        assert observation_operations.close_observation(win, check_unpaired=False) is True
     finally:
         _teardown(qapp, win)

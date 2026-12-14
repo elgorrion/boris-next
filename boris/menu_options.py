@@ -67,7 +67,7 @@ def update_windows_title(self):
 _DISABLED_ACTION_TIPS: dict[str, str] = {
     "actionShow_the_sound_waveform": "Open a media observation with audio to view the waveform",
     "actionShow_spectrogram": "Open a media observation with audio to view the spectrogram",
-    "actionPlot_events_in_real_time": "Open a media observation to plot events in real time",
+    "actionPlot_events_in_real_time": "Open a media or live observation to plot events in real time",
     "actionShow_data_files": "Open a media observation with external data files",
     "action_change_time_offset_of_players": "Open a media observation to adjust player time offsets",
     "actionMedia_file_information": "Open a media observation to inspect media information",
@@ -235,7 +235,6 @@ def update_menu(self):
         self.actionVideo_equalizer,
         self.actionShow_spectrogram,
         self.actionShow_the_sound_waveform,
-        self.actionPlot_events_in_real_time,
         self.actionShow_data_files,
         self.menuImage_overlay_on_video_2,
         self.actionAdd_image_overlay_on_video,
@@ -243,6 +242,8 @@ def update_menu(self):
         self.actionAdd_frame_indexes,
     ):
         action.setEnabled(self.playerType == cfg.MEDIA)
+
+    self.actionPlot_events_in_real_time.setEnabled(self.playerType in (cfg.MEDIA, cfg.LIVE))
 
     # geometric measurements
     self.action_geometric_measurements.setEnabled(observation_is_active and self.geometric_measurements_mode is False)

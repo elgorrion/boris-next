@@ -400,7 +400,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         # bring back on screen the floating dock widgets (video players included) when a monitor is disconnected.
         # Delayed: the windows of the removed screen are moved by the system after the signal
         QApplication.instance().screenRemoved.connect(
-            lambda screen: QTimer.singleShot(1000, lambda: gui_utilities.fit_floating_dock_widgets(self))
+            lambda _screen: QTimer.singleShot(1000, self, lambda: gui_utilities.fit_floating_dock_widgets(self))
         )
 
         self._plugins_loaded = False
@@ -2105,6 +2105,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             observation_type=self.playerType,
             state_codes=util.state_behavior_codes(self.pj[cfg.ETHOGRAM]),
         )
+        source_model.set_mask_image_paths(bool(getattr(self, "blind_mode_enabled", False)))
 
         beh_filter = () if behaviors_filter is tuple or not behaviors_filter else behaviors_filter
         subj_filter = () if subjects_filter is tuple or not subjects_filter else subjects_filter
@@ -2714,6 +2715,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 self.pj,
                 recovered_revision=recovered_revision,
                 loaded_revision=loaded_revision,
+                project_changed=bool(project_changed),
             )
             if project_changed:
                 event_undo.mark_external_dirty(self)
@@ -3307,7 +3309,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 self.pb_live_obs.setText("Live observation stopped (scan sampling)")
 
         if (stage := getattr(self, "studio_stage", None)) is not None:
-            stage.sync_live_state()
+            stage.sync_live_state(current_time)
 
     def start_live_observation(self):
         """
@@ -4444,6 +4446,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
         update values of video zoom and video pan in project
         """
+        if not self.dw_player:
+            return
+        self.current_player = min(max(0, int(getattr(self, "current_player", 0))), len(self.dw_player) - 1)
         for k in (cfg.ZOOM_LEVEL, cfg.PAN_X, cfg.PAN_Y):
             if k not in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO]:
                 self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO][k] = {}
@@ -4574,32 +4579,31 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 self.jumpForward_activated()
                 return
 
-            # ±1s fine jump (Shift+Left / Shift+Right)
-            if seq == QKeySequence("Shift+Left"):
-                if (stage := getattr(self, "studio_stage", None)) is not None:
-                    stage.seek_relative(-1.0)
+            # ±1s fine jump (Shift+Left / Shift+Right) unless assigned in ethogram/subjects
+            if (
+                seq in (QKeySequence("Shift+Left"), QKeySequence("Shift+Right"))
+                and (stage := getattr(self, "studio_stage", None)) is not None
+                and not stage.has_assigned_coding_shortcut(seq=seq, text=text_shortcut)
+            ):
+                stage.seek_relative(-1.0 if seq == QKeySequence("Shift+Left") else 1.0)
                 return
 
-            if seq == QKeySequence("Shift+Right"):
-                if (stage := getattr(self, "studio_stage", None)) is not None:
-                    stage.seek_relative(1.0)
-                return
-
-            # Q slow-motion 0.5x / 1x toggle (only when Q is not assigned in ethogram/subjects)
+            # Q slow-motion 0.5x / 1x toggle (only when Q/Shift+Q is not assigned in ethogram/subjects)
             if (
                 text_shortcut in ("q", "Q")
                 and not has_non_shift_modifier
                 and (stage := getattr(self, "studio_stage", None)) is not None
-                and stage.can_use_slowmo_key(text_shortcut)
+                and stage.can_use_slowmo_key(text_shortcut, seq)
             ):
                 stage.toggle_slowmo()
                 return
 
             # check if Ctrl or (Ctrl and KeypadModifier)
-            if event.modifiers() in (
+            if self.dw_player and event.modifiers() in (
                 Qt.KeyboardModifier.ControlModifier,
                 Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.KeypadModifier,
             ):
+                self.current_player = min(max(0, int(getattr(self, "current_player", 0))), len(self.dw_player) - 1)
                 # video zoom
                 if ek == Qt.Key.Key_0:  # no zoom Ctrl + 0
                     self.dw_player[self.current_player].player.video_zoom = 0

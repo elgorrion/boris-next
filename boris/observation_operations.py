@@ -178,6 +178,7 @@ def _cleanup_media_docks(self) -> None:
         self.removeDockWidget(dock)
         dock.deleteLater()
     self.dw_player = []
+    self.current_player = 0
 
 
 def _shutdown_mpv_player(player, player_number: int, release_video_output=None) -> None:
@@ -312,6 +313,7 @@ def close_observation(self, *, check_unpaired: bool = True) -> bool:
             dw.deleteLater()
         self.dw_player = []
 
+    self.current_player = 0
     self.statusbar.showMessage("", 0)
 
     self.dwEvents.setVisible(False)
@@ -1606,6 +1608,7 @@ def initialize_new_media_observation(self) -> bool:
     # add all media files to media lists
     self.setDockOptions(QMainWindow.DockOption.AnimatedDocks | QMainWindow.DockOption.AllowNestedDocks)
     self.dw_player = []
+    self.current_player = 0
     if hasattr(self, "_reset_playback_sync"):
         self._reset_playback_sync()
 
@@ -1961,7 +1964,7 @@ def initialize_new_media_observation(self) -> bool:
             player.setVisible(True)
 
     # bring back on screen the floating players restored out of reach (e.g. monitor disconnected)
-    QTimer.singleShot(0, lambda: gui_utilities.fit_floating_dock_widgets(self))
+    QTimer.singleShot(0, self, lambda: gui_utilities.fit_floating_dock_widgets(self))
 
     self.load_tw_events(self.observationId)
 
@@ -2109,6 +2112,7 @@ def initialize_new_images_observation(self):
 
     self.setDockOptions(QMainWindow.DockOption.AnimatedDocks | QMainWindow.DockOption.AllowNestedDocks)
     self.dw_player = []
+    self.current_player = 0
     i = 0
     from . import player_dock_widget
 
@@ -2157,7 +2161,7 @@ def initialize_new_images_observation(self):
             self.restoreState(self.saved_state)
 
     # bring back on screen the floating players restored out of reach (e.g. monitor disconnected)
-    QTimer.singleShot(0, lambda: gui_utilities.fit_floating_dock_widgets(self))
+    QTimer.singleShot(0, self, lambda: gui_utilities.fit_floating_dock_widgets(self))
 
     self.extract_frame(self.dw_player[i])
     self.w_obs_info.setVisible(True)
@@ -2373,6 +2377,8 @@ def create_observations(self):
             message = f"No media file were found in {dir_path}"
 
         menu_options.update_menu(self)
+        if (stage := getattr(self, "studio_stage", None)) is not None and not getattr(self, "observationId", ""):
+            stage.refresh_hub()
         QMessageBox.information(self, cfg.programName, message)
 
     queue.progress.connect(_on_progress)

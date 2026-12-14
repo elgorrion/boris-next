@@ -65,17 +65,20 @@ def snapshot(self):
                 snapshot_file_path = str(p.parent / f"{p.stem}_{player.player.time_pos:0.3f}.png")
 
                 player.player.screenshot_to_file(snapshot_file_path)
-                self.statusbar.showMessage(f"Video snapshot saved in {snapshot_file_path}", 0)
+                blind = bool(getattr(self, "blind_mode_enabled", False))
+                self.statusbar.showMessage("Snapshot saved" if blind else f"Video snapshot saved in {snapshot_file_path}", 0)
 
                 logging.debug(f"video snapshot saved in {snapshot_file_path}")
 
     if self.playerType == cfg.IMAGES:
+        blind = bool(getattr(self, "blind_mode_enabled", False))
+        default_name = f"image_{self.image_idx + 1}.png" if blind else pl.Path(self.images_list[self.image_idx]).name
         output_file_name, _ = QFileDialog().getSaveFileName(
-            self, "Save copy of the current image", pl.Path(self.images_list[self.image_idx]).name
+            self, "Save copy of the current image", default_name
         )
         if output_file_name:
             shutil.copyfile(self.images_list[self.image_idx], output_file_name)
-            self.statusbar.showMessage(f"Image saved in {output_file_name}", 0)
+            self.statusbar.showMessage("Snapshot saved" if blind else f"Image saved in {output_file_name}", 0)
 
             logging.debug(f"video snapshot saved in {output_file_name}")
 

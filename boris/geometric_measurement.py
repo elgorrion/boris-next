@@ -21,18 +21,10 @@ This file is part of BORIS.
 """
 
 import ast
+import importlib.util
 import io
 import logging
 import pathlib as pl
-
-import pandas as pd
-
-try:
-    import pyreadr
-
-    flag_pyreadr_loaded = True
-except ModuleNotFoundError:
-    flag_pyreadr_loaded = False
 
 from PySide6.QtCore import QEvent, QPoint, QRectF, Qt, Signal
 from PySide6.QtGui import QAction, QColor, QPainter, QPen, QPixmap
@@ -243,7 +235,7 @@ class wgMeasurement(QDialog):
 
     def pb_save_clicked(self) -> bool:
         file_formats = [cfg.TSV, cfg.CSV, cfg.ODS, cfg.XLSX, cfg.HTML, cfg.PANDAS_DF]
-        if flag_pyreadr_loaded:
+        if importlib.util.find_spec("pyreadr") is not None:
             file_formats.append(cfg.RDS)
         media_files = {self.pte.item(row, 1).text() for row in range(self.pte.rowCount())}
         default_file_name = str(pl.Path(next(iter(media_files))).with_suffix("")) if len(media_files) == 1 else ""
@@ -260,31 +252,32 @@ class wgMeasurement(QDialog):
             ):
                 return True
 
-        rows = ["\t".join(self.measurements_header)]
-        for row in range(self.pte.rowCount()):
-            rows.append("\t".join(self.pte.item(row, col).text() for col in range(self.pte.columnCount())))
-        df = pd.read_csv(io.StringIO("\n".join(rows)), sep="\t")
-
         try:
-            if filter_ == cfg.ODS:
-                df.to_excel(file_name, engine="odf", sheet_name="Geometric measurements", index=False, na_rep="NA")
+            if filter_ in (cfg.PANDAS_DF, cfg.RDS):
+                try:
+                    pd = util.require_optional_package("pandas", parent=self, feature="Pandas/RDS export")
+                    pyreadr = util.require_optional_package("pyreadr", parent=self, feature="RDS export") if filter_ == cfg.RDS else None
+                except ImportError:
+                    return True
+                rows = ["\t".join(self.measurements_header)]
+                for row in range(self.pte.rowCount()):
+                    rows.append("\t".join(self.pte.item(row, col).text() for col in range(self.pte.columnCount())))
+                df = pd.read_csv(io.StringIO("\n".join(rows)), sep="\t")
+                if filter_ == cfg.PANDAS_DF:
+                    df.to_pickle(file_name)
+                elif pyreadr is not None:
+                    pyreadr.write_rds(file_name, df)
+            else:
+                import tablib
+
+                ds = tablib.Dataset(headers=self.measurements_header)
+                ds.title = "Geometric measurements"
+                for row in range(self.pte.rowCount()):
+                    ds.append([self.pte.item(row, col).text() for col in range(self.pte.columnCount())])
+                out = ds.export(cfg.FILE_NAME_SUFFIX[filter_])
+                with open(file_name, "wb") as f:
+                    f.write(out.encode("utf-8") if isinstance(out, str) else out)
                 self.flag_saved = True
-            elif filter_ == cfg.XLSX:
-                df.to_excel(file_name, sheet_name="Geometric measurements", index=False, na_rep="NA")
-                self.flag_saved = True
-            elif filter_ == cfg.HTML:
-                df.to_html(file_name, index=False, na_rep="NA")
-                self.flag_saved = True
-            elif filter_ == cfg.CSV:
-                df.to_csv(file_name, index=False, sep=",", na_rep="NA")
-                self.flag_saved = True
-            elif filter_ == cfg.TSV:
-                df.to_csv(file_name, index=False, sep="\t", na_rep="NA")
-                self.flag_saved = True
-            elif filter_ == cfg.PANDAS_DF:
-                df.to_pickle(file_name)
-            elif filter_ == cfg.RDS:
-                pyreadr.write_rds(file_name, df)
         except (OSError, ValueError, ImportError, RuntimeError):
             QMessageBox.warning(self, cfg.programName, "An error occured during saving the measurement results")
             return True

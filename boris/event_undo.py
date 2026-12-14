@@ -215,9 +215,15 @@ def _delta_from_change(change: event_store_mod.EventChange) -> tuple[tuple[Delta
 
 @contextmanager
 def capture_deltas(window: Any, store: event_store_mod.EventStore, description: str):
+    aborted = [False]
+
+    def _abort() -> None:
+        aborted[0] = True
+
     if not isinstance(stack := getattr(window, "undo_stack", None), QUndoStack):
-        yield
+        yield _abort
         return
+    orig_obs_id, orig_pj = getattr(window, "observationId", ""), getattr(window, "pj", None)
     ops: list[tuple[str, Any]] = []
     had_reset = False
 
@@ -234,12 +240,19 @@ def capture_deltas(window: Any, store: event_store_mod.EventStore, description: 
     depth = getattr(window, "_undo_recording_depth", 0)
     window._undo_recording_depth = depth + 1
     try:
-        yield
+        yield _abort
     finally:
         window._undo_recording_depth = depth
         store.remove_listener(_on_change)
-        if ops and not had_reset:
-            obs_id = window.observationId
+        switched = getattr(window, "observationId", "") != orig_obs_id or getattr(window, "pj", None) is not orig_pj
+        if aborted[0] or switched:
+            for kind, payload in reversed(ops):
+                if kind == "reorder":
+                    store.apply_permutation(payload, inverse=True)
+                else:
+                    _apply_delta(store, tuple(payload[1]), tuple(payload[0]))
+        elif ops and not had_reset:
+            obs_id = orig_obs_id
 
             def _make_cmd(kind: str, payload: Any) -> EventDeltaCommand:
                 return (

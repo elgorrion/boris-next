@@ -336,22 +336,26 @@ def main(argv=None):
             if len(args.command) > 4:
                 plot_format = args.command[4].lower()
 
-            plot_events.create_events_plot(
-                pj,
-                observations_id_list,
-                {
-                    "selected subjects": subjects,
-                    "selected behaviors": behaviors,
-                    "include modifiers": include_modifiers,
-                    "exclude behaviors": exclude_behaviors,
-                    "time": TIME_FULL_OBS,
-                    "start time": 0,
-                    "end time": 0,
-                },
-                plot_colors=BEHAVIORS_PLOT_COLORS,
-                plot_directory=export_dir,
-                file_format=plot_format,
-            )
+            try:
+                plot_events.create_events_plot(
+                    pj,
+                    observations_id_list,
+                    {
+                        "selected subjects": subjects,
+                        "selected behaviors": behaviors,
+                        "include modifiers": include_modifiers,
+                        "exclude behaviors": exclude_behaviors,
+                        "time": TIME_FULL_OBS,
+                        "start time": 0,
+                        "end time": 0,
+                    },
+                    plot_colors=BEHAVIORS_PLOT_COLORS,
+                    plot_directory=export_dir,
+                    file_format=plot_format,
+                )
+            except ImportError as exc:
+                print(str(exc), file=sys.stderr)
+                sys.exit(1)
             sys.exit()
 
         print(f"Command {args.command[0]} not found!")

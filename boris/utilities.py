@@ -23,6 +23,7 @@ This file is part of BORIS.
 import csv
 import datetime
 import datetime as dt
+import importlib
 import json
 import logging
 import math
@@ -83,68 +84,84 @@ def test_mpv_ipc(socket_path: str = cfg.MPV_SOCKET) -> bool:
         return False
 
 
-def extract_exif_DateTimeOriginal(file_path: str) -> int:
-    """
-    extract the EXIF DateTimeOriginal tag
-    return epoch time
-    if the tag is not available return -1
-
-    Args:
-        file_path (str): path of the media file
-
-    Returns:
-        int: timestamp
-
-    """
+def require_optional_package(pkg: str, extra: str = "analysis", *, parent: Any = None, feature: str = "") -> Any:
+    """Import an optional package or raise ImportError (showing QMessageBox.warning if parent is given)."""
     try:
-        import exifread
+        return importlib.import_module(pkg)
+    except ModuleNotFoundError as exc:
+        msg = (
+            f"{feature or 'This feature'} requires optional package '{pkg}' ([{extra}] extra).\n"
+            f"Install it with: uv sync --extra {extra}  or  pip install 'BORIS[{extra}]'"
+        )
+        if parent is not None:
+            from PySide6.QtWidgets import QMessageBox, QWidget
 
-        with open(file_path, "rb") as f_in:
-            tags = exifread.process_file(f_in, details=False, stop_tag="EXIF DateTimeOriginal")
-            if "EXIF DateTimeOriginal" in tags:
-                date_time_original = (
-                    f"{tags['EXIF DateTimeOriginal'].values[:4]}-"
-                    f"{tags['EXIF DateTimeOriginal'].values[5:7]}-"
-                    f"{tags['EXIF DateTimeOriginal'].values[8:10]} "
-                    f"{tags['EXIF DateTimeOriginal'].values.split(' ')[-1]}"
-                )
-                return int(datetime.datetime.strptime(date_time_original, "%Y-%m-%d %H:%M:%S").timestamp())
-            else:
-                try:
-                    # read from file name (YYYY-MM-DD_HHMMSS)
-                    return int(datetime.datetime.strptime(Path(file_path).stem, "%Y-%m-%d_%H%M%S").timestamp())
-                except Exception:  # noqa: BLE001
-                    # read from file name (YYYY-MM-DD_HH:MM:SS)
-                    return int(datetime.datetime.strptime(Path(file_path).stem, "%Y-%m-%d_%H:%M:%S").timestamp())
+            QMessageBox.warning(parent if isinstance(parent, QWidget) else None, cfg.programName, msg)
+        raise ImportError(msg) from exc
 
-    except Exception:  # noqa: BLE001
+
+def extract_exif_DateTimeOriginal(file_path: str) -> int:
+    """Extract EXIF DateTimeOriginal/DateTimeDigitized/DateTime via Pillow, falling back to filename; return epoch int or -1."""
+    if not Path(file_path).is_file():
         return -1
+    try:
+        from PIL import Image
+
+        with Image.open(file_path) as img:
+            exif = img.getexif()
+        ifd = exif.get_ifd(0x8769)
+        for raw in (ifd.get(36867), ifd.get(36868), exif.get(36867), exif.get(36868), exif.get(306)):
+            if not raw:
+                continue
+            text = (raw.decode("ascii", errors="ignore") if isinstance(raw, bytes) else str(raw)).strip("\x00 \t\r\n")
+            parts = text.split()
+            if len(parts) >= 2 and len(parts[0]) >= 10:
+                try:
+                    dt_str = f"{parts[0][:10].replace(':', '-')} {parts[1][:8]}"
+                    return int(datetime.datetime.strptime(dt_str, "%Y-%m-%d %H:%M:%S").timestamp())
+                except ValueError:
+                    continue
+    except Exception:  # noqa: BLE001
+        logger.debug("EXIF extraction failed for %s; falling back to filename", file_path)
+    stem = Path(file_path).stem
+    for fmt in ("%Y-%m-%d_%H%M%S", "%Y-%m-%d_%H:%M:%S"):
+        try:
+            return int(datetime.datetime.strptime(stem, fmt).timestamp())
+        except ValueError:
+            continue
+    return -1
 
 
-def extract_video_creation_date(file_path: str) -> int | None:
-    """
-    returns the timestamp of the media creation date time with Hachoir
-    """
-
+def extract_video_creation_date(file_path: str, ffmpeg_bin: str = "ffmpeg") -> float | None:
+    """Return the media creation_time epoch timestamp via ffprobe (None if absent or 1904-01-01 default)."""
     logger.debug(f"extract_video_creation_date for {file_path}")
-
     if not Path(file_path).is_file():
         logger.debug(f"{file_path} not found")
         return None
-    try:
-        from hachoir.metadata import extractMetadata
-        from hachoir.parser import createParser
-
-        parser = createParser(file_path)
-        metadata = extractMetadata(parser)
-    except Exception:  # noqa: BLE001
+    ffprobe_bin = ffmpeg_bin.replace("ffmpeg", "ffprobe") if ffmpeg_bin else "ffprobe"
+    if not Path(ffprobe_bin).is_file() and which(ffprobe_bin) is None:
+        ffprobe_bin = which("ffprobe") or ""
+    if not ffprobe_bin:
         return None
-
-    if metadata.has("creation_date"):
-        if metadata.get("creation_date") == datetime.datetime(1904, 1, 1, 0, 0):
+    try:
+        proc = subprocess.run(
+            [ffprobe_bin, "-hide_banner", "-v", "error", "-print_format", "json", "-show_format", str(file_path)],
+            capture_output=True,
+            text=True,
+            shell=False,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
             return None
-        return metadata.get("creation_date").timestamp()
-    else:
+        tags = (json.loads(proc.stdout).get("format") or {}).get("tags") or {}
+        raw = next((v for k, v in tags.items() if k.lower() == "creation_time" and v), None)
+        if not raw:
+            return None
+        parsed = datetime.datetime.fromisoformat(str(raw).strip())
+        if parsed.year == 1904 and parsed.month == 1 and parsed.day == 1:
+            return None
+        return parsed.timestamp()
+    except Exception:  # noqa: BLE001
         return None
 
 

@@ -6,91 +6,149 @@
 <file alias="dbios_unito">icons/logo_dbios.svg</file>
 <file alias="splash">icons/splash.png</file>
 
-<file alias="observations_list_dark">icons/fontawesome_free/list_dark.svg</file>
-<file alias="observations_list_light">icons/fontawesome_free/list_light.svg</file>
+<!-- Core Lucide icons (28 existing aliases preserved) -->
+<file alias="observations_list_dark">icons/lucide/list_dark.svg</file>
+<file alias="observations_list_light">icons/lucide/list_light.svg</file>
 
-<file alias="play_dark">icons/fontawesome_free/play_dark.svg</file>
-<file alias="play_light">icons/fontawesome_free/play_light.svg</file>
+<file alias="play_dark">icons/lucide/play_dark.svg</file>
+<file alias="play_light">icons/lucide/play_light.svg</file>
 
-<file alias="pause_dark">icons/fontawesome_free/pause_dark.svg</file>
-<file alias="pause_light">icons/fontawesome_free/pause_light.svg</file>
+<file alias="pause_dark">icons/lucide/pause_dark.svg</file>
+<file alias="pause_light">icons/lucide/pause_light.svg</file>
 
-<file alias="reset_dark">icons/fontawesome_free/backward-step_dark.svg</file>
-<file alias="reset_light">icons/fontawesome_free/backward-step_light.svg</file>
+<file alias="reset_dark">icons/lucide/skip-back_dark.svg</file>
+<file alias="reset_light">icons/lucide/skip-back_light.svg</file>
 
-<file alias="jump_backward_dark">icons/fontawesome_free/backward_dark.svg</file>
-<file alias="jump_backward_light">icons/fontawesome_free/backward_light.svg</file>
+<file alias="jump_backward_dark">icons/lucide/rewind_dark.svg</file>
+<file alias="jump_backward_light">icons/lucide/rewind_light.svg</file>
 
-<file alias="jump_forward_dark">icons/fontawesome_free/forward_dark.svg</file>
-<file alias="jump_forward_light">icons/fontawesome_free/forward_light.svg</file>
+<file alias="jump_forward_dark">icons/lucide/fast-forward_dark.svg</file>
+<file alias="jump_forward_light">icons/lucide/fast-forward_light.svg</file>
 
-<file alias="faster_dark">icons/fontawesome_free/circle-plus_dark.svg</file>
-<file alias="faster_light">icons/fontawesome_free/circle-plus_light.svg</file>
+<file alias="faster_dark">icons/lucide/circle-plus_dark.svg</file>
+<file alias="faster_light">icons/lucide/circle-plus_light.svg</file>
 
-<file alias="slower_dark">icons/fontawesome_free/circle-minus_dark.svg</file>
-<file alias="slower_light">icons/fontawesome_free/circle-minus_light.svg</file>
+<file alias="slower_dark">icons/lucide/circle-minus_dark.svg</file>
+<file alias="slower_light">icons/lucide/circle-minus_light.svg</file>
 
-<file alias="previous_dark">icons/fontawesome_free/backward-fast_dark.svg</file>
-<file alias="previous_light">icons/fontawesome_free/backward-fast_light.svg</file>
+<file alias="previous_dark">icons/lucide/chevrons-left_dark.svg</file>
+<file alias="previous_light">icons/lucide/chevrons-left_light.svg</file>
 
-<file alias="next_dark">icons/fontawesome_free/forward-fast_dark.svg</file>
-<file alias="next_light">icons/fontawesome_free/forward-fast_light.svg</file>
+<file alias="next_dark">icons/lucide/chevrons-right_dark.svg</file>
+<file alias="next_light">icons/lucide/chevrons-right_light.svg</file>
 
-<file alias="normal_speed_dark">icons/fontawesome_free/circle-pause_dark.svg</file>
-<file alias="normal_speed_light">icons/fontawesome_free/circle-pause_light.svg</file>
+<file alias="normal_speed_dark">icons/lucide/gauge_dark.svg</file>
+<file alias="normal_speed_light">icons/lucide/gauge_light.svg</file>
 
-<file alias="snapshot_dark">icons/fontawesome_free/camera_dark.svg</file>
-<file alias="snapshot_light">icons/fontawesome_free/camera_light.svg</file>
+<file alias="snapshot_dark">icons/lucide/camera_dark.svg</file>
+<file alias="snapshot_light">icons/lucide/camera_light.svg</file>
 
-<file alias="frame_backward_dark">icons/fontawesome_free/arrow-left_dark.svg</file>
-<file alias="frame_backward_light">icons/fontawesome_free/arrow-left_light.svg</file>
+<file alias="frame_backward_dark">icons/lucide/step-back_dark.svg</file>
+<file alias="frame_backward_light">icons/lucide/step-back_light.svg</file>
 
-<file alias="frame_forward_dark">icons/fontawesome_free/arrow-right_dark.svg</file>
-<file alias="frame_forward_light">icons/fontawesome_free/arrow-right_light.svg</file>
+<file alias="frame_forward_dark">icons/lucide/step-forward_dark.svg</file>
+<file alias="frame_forward_light">icons/lucide/step-forward_light.svg</file>
 
-<file alias="time_budget_dark">icons/fontawesome_free/table-list_dark.svg</file>
-<file alias="time_budget_light">icons/fontawesome_free/table-list_light.svg</file>
+<file alias="time_budget_dark">icons/lucide/table-2_dark.svg</file>
+<file alias="time_budget_light">icons/lucide/table-2_light.svg</file>
 
-<file alias="close_observation_dark">icons/fontawesome_free/xmark_dark.svg</file>
-<file alias="close_observation_light">icons/fontawesome_free/xmark_light.svg</file>
+<file alias="close_observation_dark">icons/lucide/x_dark.svg</file>
+<file alias="close_observation_light">icons/lucide/x_light.svg</file>
 
-<file alias="plot_events_dark">icons/fontawesome_free/chart-gantt_dark.svg</file>
-<file alias="plot_events_light">icons/fontawesome_free/chart-gantt_light.svg</file>
+<file alias="plot_events_dark">icons/lucide/chart-gantt_dark.svg</file>
+<file alias="plot_events_light">icons/lucide/chart-gantt_light.svg</file>
 
-<file alias="plot_real_time_dark">icons/fontawesome_free/chart-gantt-realtime_dark.svg</file>
-<file alias="plot_real_time_light">icons/fontawesome_free/chart-gantt-realtime_light.svg</file>
+<file alias="plot_real_time_dark">icons/lucide/activity_dark.svg</file>
+<file alias="plot_real_time_light">icons/lucide/activity_light.svg</file>
 
-<file alias="find_dark">icons/fontawesome_free/magnifying-glass_dark.svg</file>
-<file alias="find_light">icons/fontawesome_free/magnifying-glass_light.svg</file>
+<file alias="find_dark">icons/lucide/search_dark.svg</file>
+<file alias="find_light">icons/lucide/search_light.svg</file>
 
-<file alias="export_dark">icons/fontawesome_free/file-export_dark.svg</file>
-<file alias="export_light">icons/fontawesome_free/file-export_light.svg</file>
+<file alias="export_dark">icons/lucide/download_dark.svg</file>
+<file alias="export_light">icons/lucide/download_light.svg</file>
 
-<file alias="explore_dark">icons/fontawesome_free/binoculars_dark.svg</file>
-<file alias="explore_light">icons/fontawesome_free/binoculars_light.svg</file>
+<file alias="explore_dark">icons/lucide/compass_dark.svg</file>
+<file alias="explore_light">icons/lucide/compass_light.svg</file>
 
-<file alias="plot_time_budget_dark">icons/fontawesome_free/chart-simple_dark.svg</file>
-<file alias="plot_time_budget_light">icons/fontawesome_free/chart-simple_light.svg</file>
+<file alias="plot_time_budget_dark">icons/lucide/chart-column_dark.svg</file>
+<file alias="plot_time_budget_light">icons/lucide/chart-column_light.svg</file>
 
-<file alias="filter_dark">icons/fontawesome_free/filter_dark.svg</file>
-<file alias="filter_light">icons/fontawesome_free/filter_light.svg</file>
+<file alias="filter_dark">icons/lucide/list-filter_dark.svg</file>
+<file alias="filter_light">icons/lucide/list-filter_light.svg</file>
 
-<file alias="measurement_dark">icons/fontawesome_free/compass-drafting_dark.svg</file>
-<file alias="measurement_light">icons/fontawesome_free/compass-drafting_light.svg</file>
+<file alias="measurement_dark">icons/lucide/ruler_dark.svg</file>
+<file alias="measurement_light">icons/lucide/ruler_light.svg</file>
 
-<file alias="volume_off_dark">icons/fontawesome_free/volume-off_dark.svg</file>
-<file alias="volume_off_light">icons/fontawesome_free/volume-off_light.svg</file>
+<!-- player_dock_widget & theme use volume_off when player.mute is True (muted -> volume-x) and volume_xmark when audible (volume-2) -->
+<file alias="volume_off_dark">icons/lucide/volume-x_dark.svg</file>
+<file alias="volume_off_light">icons/lucide/volume-x_light.svg</file>
 
+<file alias="volume_xmark_dark">icons/lucide/volume-2_dark.svg</file>
+<file alias="volume_xmark_light">icons/lucide/volume-2_light.svg</file>
 
-<file alias="volume_xmark_dark">icons/fontawesome_free/volume-xmark_dark.svg</file>
-<file alias="volume_xmark_light">icons/fontawesome_free/volume-xmark_light.svg</file>
+<file alias="preferences_dark">icons/lucide/settings_dark.svg</file>
+<file alias="preferences_light">icons/lucide/settings_light.svg</file>
 
-<file alias="preferences_dark">icons/fontawesome_free/gears_dark.svg</file>
-<file alias="preferences_light">icons/fontawesome_free/gears_light.svg</file>
+<file alias="edit_observation_dark">icons/lucide/square-pen_dark.svg</file>
+<file alias="edit_observation_light">icons/lucide/square-pen_light.svg</file>
 
-<file alias="edit_observation_dark">icons/fontawesome_free/pen-to-square_dark.svg</file>
-<file alias="edit_observation_light">icons/fontawesome_free/pen-to-square_light.svg</file>
+<!-- Expanded Lucide icons for daily-driver & Wave 2-6 actions -->
+<file alias="new_project_dark">icons/lucide/file-plus-2_dark.svg</file>
+<file alias="new_project_light">icons/lucide/file-plus-2_light.svg</file>
 
+<file alias="open_project_dark">icons/lucide/folder-open_dark.svg</file>
+<file alias="open_project_light">icons/lucide/folder-open_light.svg</file>
+
+<file alias="save_project_dark">icons/lucide/save_dark.svg</file>
+<file alias="save_project_light">icons/lucide/save_light.svg</file>
+
+<file alias="edit_project_dark">icons/lucide/sliders-horizontal_dark.svg</file>
+<file alias="edit_project_light">icons/lucide/sliders-horizontal_light.svg</file>
+
+<file alias="new_observation_dark">icons/lucide/video_dark.svg</file>
+<file alias="new_observation_light">icons/lucide/video_light.svg</file>
+
+<file alias="open_observation_dark">icons/lucide/clapperboard_dark.svg</file>
+<file alias="open_observation_light">icons/lucide/clapperboard_light.svg</file>
+
+<file alias="add_event_dark">icons/lucide/plus_dark.svg</file>
+<file alias="add_event_light">icons/lucide/plus_light.svg</file>
+
+<file alias="delete_event_dark">icons/lucide/trash-2_dark.svg</file>
+<file alias="delete_event_light">icons/lucide/trash-2_light.svg</file>
+
+<file alias="undo_dark">icons/lucide/undo-2_dark.svg</file>
+<file alias="undo_light">icons/lucide/undo-2_light.svg</file>
+
+<file alias="redo_dark">icons/lucide/redo-2_dark.svg</file>
+<file alias="redo_light">icons/lucide/redo-2_light.svg</file>
+
+<file alias="waveform_dark">icons/lucide/audio-waveform_dark.svg</file>
+<file alias="waveform_light">icons/lucide/audio-waveform_light.svg</file>
+
+<file alias="spectrogram_dark">icons/lucide/audio-lines_dark.svg</file>
+<file alias="spectrogram_light">icons/lucide/audio-lines_light.svg</file>
+
+<file alias="command_palette_dark">icons/lucide/command_dark.svg</file>
+<file alias="command_palette_light">icons/lucide/command_light.svg</file>
+
+<file alias="workspace_dark">icons/lucide/layout-dashboard_dark.svg</file>
+<file alias="workspace_light">icons/lucide/layout-dashboard_light.svg</file>
+
+<file alias="relink_dark">icons/lucide/link-2_dark.svg</file>
+<file alias="relink_light">icons/lucide/link-2_light.svg</file>
+
+<file alias="unpaired_dark">icons/lucide/triangle-alert_dark.svg</file>
+<file alias="unpaired_light">icons/lucide/triangle-alert_light.svg</file>
+
+<file alias="help_dark">icons/lucide/book-open_dark.svg</file>
+<file alias="help_light">icons/lucide/book-open_light.svg</file>
+
+<file alias="info_dark">icons/lucide/info_dark.svg</file>
+<file alias="info_light">icons/lucide/info_light.svg</file>
+
+<file alias="quit_dark">icons/lucide/log-out_dark.svg</file>
+<file alias="quit_light">icons/lucide/log-out_light.svg</file>
 
 <file alias="beep">sounds/beep.wav</file>
 <file alias="key_sound">sounds/key_sound.wav</file>

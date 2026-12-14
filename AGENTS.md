@@ -4,16 +4,17 @@
 
 ## Stack & runtime
 
-- Python `>=3.13,<3.15` managed with `uv`
-- Desktop GUI: PySide6 `>=6.10,<6.11` (Qt6 Widgets + OpenGL `libmpv` / `ffmpeg`)
-- Scientific & export stack: NumPy, SciPy, scikit-learn, Matplotlib, Pandas, Tablib, PyQtGraph, Hachoir, ExifRead, pyreadr (optional `rpy2` via `r` extra)
+- Python `>=3.13,<3.16` managed with `uv` (default `.python-version`: `3.15.3`, stdlib `compression.zstd` active on `3.14+`)
+- Desktop GUI: PySide6 `>=6.10,<7` (`6.12 LTS`, Qt6 Widgets + OpenGL `libmpv` / `ffmpeg`)
+- Core scientific & export stack: NumPy, Pillow, PyQtGraph, Tablib (`csv`, `tsv`, `html`, `ods`, `xls`, `xlsx`)
+- Optional extras: `[analysis]` (`matplotlib`, `pandas`, `pyreadr`), `[r]` (`pyreadr`, `rpy2`)
 - Entry points: `boris = boris.launcher:main`, `boris_cli = boris.boris_cli:main`
 
 ## Build & run
 
 ```bash
-uv run --python 3.13 boris
-uv run --python 3.13 boris_cli --help
+uv run boris
+uv run boris_cli --help
 uv build
 ```
 
@@ -22,23 +23,25 @@ uv build
 Headless test gate (must pass without system `libmpv2`, GUI dialogs, or network access):
 
 ```bash
-QT_QPA_PLATFORM=offscreen UV_PYTHON=3.13 uv run --python 3.13 pytest -q tests/
-```
+# Core profile (without optional [analysis] extra)
+QT_QPA_PLATFORM=offscreen uv run --no-extra analysis --group dev pytest -q tests/test_packaging_and_deps.py tests/test_boris_interchange.py tests/test_lazy_imports.py
 
-Set `UV_PYTHON=3.13` so nested `uv run` calls in `tests/test_boris_cli.py` stay on Python 3.13 despite upstream `.python-version` (`3.14.10`).
+# Full profile (with optional [analysis] extra)
+QT_QPA_PLATFORM=offscreen uv run --extra analysis --group dev pytest -q tests/
+```
 
 Targeted runs:
 
 ```bash
-QT_QPA_PLATFORM=offscreen UV_PYTHON=3.13 uv run --python 3.13 pytest -q tests/test_boris_interchange.py
-QT_QPA_PLATFORM=offscreen UV_PYTHON=3.13 uv run --python 3.13 pytest -q -k "pattern" tests/
+QT_QPA_PLATFORM=offscreen uv run --extra analysis --group dev pytest -q tests/test_boris_interchange.py
+QT_QPA_PLATFORM=offscreen uv run --extra analysis --group dev pytest -q -k "pattern" tests/
 ```
 
 ## Lint & benchmarks
 
 ```bash
 uvx ruff check <changed-files>
-QT_QPA_PLATFORM=offscreen UV_PYTHON=3.13 uv run --python 3.13 python benchmarks/bench_boris.py --json
+QT_QPA_PLATFORM=offscreen uv run --extra analysis python benchmarks/bench_boris.py --json
 ```
 
 `pyproject.toml` configures Ruff with `line-length = 140` and excludes `*_ui.py` and `mpv*`.

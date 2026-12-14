@@ -27,10 +27,10 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QListWidgetItem, QMessageBox
+from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QFileDialog, QLabel, QListWidgetItem, QMessageBox
 
 from . import config as cfg
-from . import config_file, dialog, gui_utilities, menu_options, plugins
+from . import config_file, dialog, gui_utilities, menu_options, plugins, theme
 from .preferences_ui import Ui_prefDialog
 
 PLUGIN_PATH_ROLE = 100
@@ -70,6 +70,12 @@ class Preferences(QDialog, Ui_prefDialog):
         self.pte_plugin_code.setFont(monospace_font)
         self.reset_official_plugins_release_combo()
         self.installed_official_plugins_source = plugins.official_plugins_branch_source()
+
+        self.lb_ui_theme, self.cb_ui_theme = QLabel("Theme", self.tab_interface), QComboBox(self.tab_interface)
+        self.cb_ui_theme.setObjectName("cb_ui_theme")
+        for pref_key, pref_label in theme.THEME_OPTIONS:
+            self.cb_ui_theme.addItem(pref_label, pref_key)
+        self.formLayout.addRow(self.lb_ui_theme, self.cb_ui_theme)
 
     def reset_official_plugins_release_combo(self):
         """
@@ -592,6 +598,8 @@ def preferences(self):
 
     # interface
     preferencesWindow.sb_toolbar_icon_size.setValue(self.config_param.get(cfg.TOOLBAR_ICON_SIZE, cfg.DEFAULT_TOOLBAR_ICON_SIZE_VALUE))
+    theme_idx = preferencesWindow.cb_ui_theme.findData(theme.normalize_preference(self.config_param.get(cfg.UI_THEME, cfg.UI_THEME_DEFAULT)))
+    preferencesWindow.cb_ui_theme.setCurrentIndex(max(0, theme_idx))
 
     gui_utilities.restore_geometry(preferencesWindow, "preferences", (700, 500))
 
@@ -727,6 +735,8 @@ def preferences(self):
 
             # interface
             self.config_param[cfg.TOOLBAR_ICON_SIZE] = preferencesWindow.sb_toolbar_icon_size.value()
+            self.config_param[cfg.UI_THEME] = preferencesWindow.cb_ui_theme.currentData() or cfg.UI_THEME_DEFAULT
+            theme.apply_theme(self, self.config_param[cfg.UI_THEME])
 
             menu_options.update_menu(self)
 

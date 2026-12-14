@@ -11,10 +11,13 @@ from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyMod
 
 from . import config as cfg
 from . import event_store as event_store_mod
+from . import theme
 from . import utilities as util
 
-_DISPLAY_ROLE = Qt.ItemDataRole.DisplayRole
-_DISPLAY_ROLES = [_DISPLAY_ROLE]
+_DISPLAY_ROLE, _FONT_ROLE, _BG_ROLE, _FG_ROLE = (
+    Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.FontRole, Qt.ItemDataRole.BackgroundRole, Qt.ItemDataRole.ForegroundRole,
+)
+_DISPLAY_ROLES, _STATE_ROLES = [_DISPLAY_ROLE], [_DISPLAY_ROLE, _BG_ROLE, _FG_ROLE]
 _HORIZONTAL = Qt.Orientation.Horizontal
 _VERTICAL = Qt.Orientation.Vertical
 _INVALID_INDEX = QModelIndex()
@@ -39,7 +42,7 @@ class EventsTableModel(QAbstractTableModel):
         self._col_count, self._time_format, self._observation_type = 0, cfg.HHMMSS, cfg.LIVE
         self._state_codes: frozenset[str] = frozenset()
         self._col_map: tuple[int | None, ...] = ()
-        self._type_col = self._frame_idx = self._synced_revision = self._fallback_rev = -1
+        self._type_col = self._frame_col = self._frame_idx = self._synced_revision = self._fallback_rev = -1
         self._is_media, self._pending_op, self._fallback_states = False, "", []
         self._proxy_ref: weakref.ReferenceType[EventsFilterProxyModel] | None = None
 
@@ -54,6 +57,7 @@ class EventsTableModel(QAbstractTableModel):
         pj_fields = cfg.PJ_OBS_FIELDS[observation_type]
         self._col_map = tuple(None if f == "type" else pj_fields[f] for f in fields)
         self._type_col = fields.index("type") if "type" in fields else -1
+        self._frame_col = fields.index(cfg.FRAME_INDEX) if cfg.FRAME_INDEX in fields else -1
         self._is_media = observation_type in (cfg.MEDIA, cfg.VIEWER_MEDIA)
         self._frame_idx = pj_fields.get(cfg.FRAME_INDEX, -1)
 
@@ -206,21 +210,29 @@ class EventsTableModel(QAbstractTableModel):
         return (row[:] + [dec("NaN"), state]) if (self._is_media and len(row) == 5) else (row[:] + [state])
 
     def data(self, index: QModelIndex, role: int = _DISPLAY_ROLE) -> Any:
-        if role != _DISPLAY_ROLE or not index.isValid() or self._store is None:
+        if not index.isValid() or self._store is None:
             return None
         row_idx, col_idx = index.row(), index.column()
         events = self._store.events
         if row_idx < 0 or row_idx >= len(events) or col_idx < 0 or col_idx >= len(self._col_map):
             return None
-        event_col = self._col_map[col_idx]
-        if event_col is None:
-            return self.state_for_row(row_idx)
-        row = events[row_idx]
-        if col_idx == 0:
-            return util.convertTime(self._time_format, row[event_col])
-        if event_col < len(row):
-            return row[event_col]
-        return dec("NaN") if (self._is_media and event_col == self._frame_idx) else ""
+        if role == _DISPLAY_ROLE:
+            event_col = self._col_map[col_idx]
+            if event_col is None:
+                return self.state_for_row(row_idx)
+            row = events[row_idx]
+            if col_idx == 0:
+                return util.convertTime(self._time_format, row[event_col])
+            if event_col < len(row):
+                return row[event_col]
+            return dec("NaN") if (self._is_media and event_col == self._frame_idx) else ""
+        if role == _FONT_ROLE:
+            return theme.cached_tabular_font() if (col_idx == 0 or col_idx == self._frame_col) else None
+        if (role == _BG_ROLE or role == _FG_ROLE) and col_idx == self._type_col:
+            state = self.state_for_row(row_idx)
+            if state == cfg.START or state == cfg.STOP:
+                return theme.state_cell_brush(state, is_bg=(role == _BG_ROLE))
+        return None
 
     def _emit_state_range(self, first_row: int, last_row: int) -> bool:
         n = 0 if self._store is None else len(self._store.events)
@@ -234,7 +246,7 @@ class EventsTableModel(QAbstractTableModel):
         if suppress:
             proxy.setDynamicSortFilter(False)
         try:
-            self.dataChanged.emit(self.index(lo, self._type_col), self.index(hi, self._type_col), _DISPLAY_ROLES)
+            self.dataChanged.emit(self.index(lo, self._type_col), self.index(hi, self._type_col), _STATE_ROLES)
         finally:
             if suppress:
                 proxy.setDynamicSortFilter(True)
@@ -327,7 +339,7 @@ class EventsFilterProxyModel(QSortFilterProxyModel):
         self.setDynamicSortFilter(False)
         self.setFilterKeyColumn(-1)
         self._subjects = self._behaviors = self._state_types = frozenset()
-        self._modifier_text = self._comment_text = ""
+        self._modifier_text = self._comment_text = self._text_query = ""
         self._time_range: tuple[Any, Any] | None = None
         self._predicate: Callable[[list[Any], str], bool] | None = None
         self._active = False
@@ -356,31 +368,25 @@ class EventsFilterProxyModel(QSortFilterProxyModel):
         state_types: Iterable[str] = (),
         modifier_text: str = "",
         comment_text: str = "",
+        text_query: str = "",
         time_range: tuple[Any, Any] | None = None,
         predicate: Callable[[list[Any], str], bool] | None = None,
     ) -> bool:
         """Update filter criteria; returns True iff filter criteria changed."""
         new_spec = (
-            frozenset(subjects),
-            frozenset(behaviors),
-            frozenset(state_types),
-            modifier_text.casefold(),
-            comment_text.casefold(),
-            time_range,
-            predicate,
+            frozenset(subjects), frozenset(behaviors), frozenset(state_types),
+            modifier_text.casefold(), comment_text.casefold(), text_query.casefold(), time_range, predicate,
         )
-        cur_spec = (self._subjects, self._behaviors, self._state_types, self._modifier_text, self._comment_text, self._time_range, self._predicate)
+        cur_spec = (
+            self._subjects, self._behaviors, self._state_types,
+            self._modifier_text, self._comment_text, self._text_query, self._time_range, self._predicate,
+        )
         if new_spec[:-1] == cur_spec[:-1] and predicate is self._predicate:
             return False
         self.beginFilterChange()
         (
-            self._subjects,
-            self._behaviors,
-            self._state_types,
-            self._modifier_text,
-            self._comment_text,
-            self._time_range,
-            self._predicate,
+            self._subjects, self._behaviors, self._state_types,
+            self._modifier_text, self._comment_text, self._text_query, self._time_range, self._predicate,
         ) = new_spec
         self._active = any(x is not None and x != "" and x != frozenset() for x in new_spec)
         self.setDynamicSortFilter(self._active)
@@ -413,6 +419,10 @@ class EventsFilterProxyModel(QSortFilterProxyModel):
         if self._modifier_text and self._modifier_text not in str(row[_MOD_IDX]).casefold():
             return False
         if self._comment_text and self._comment_text not in str(row[_COMM_IDX]).casefold():
+            return False
+        if self._text_query and not any(
+            self._text_query in str(row[c]).casefold() for c in (_SUBJ_IDX, _CODE_IDX, _MOD_IDX, _COMM_IDX)
+        ):
             return False
         if self._time_range is not None:
             t_min, t_max = self._time_range

@@ -29,15 +29,7 @@ import sys
 from decimal import Decimal as dec
 from io import StringIO
 
-import pandas as pd
 import tablib
-
-try:
-    import pyreadr
-
-    flag_pyreadr_loaded = True
-except ModuleNotFoundError:
-    flag_pyreadr_loaded = False
 
 from . import config as cfg
 from . import db_functions, dialog, event_operations, observation_operations, project_functions
@@ -591,6 +583,8 @@ def dataset_write(dataset: tablib.Dataset, file_name: str, output_format: str, d
 
     try:
         if output_format in (cfg.PANDAS_DF_EXT, cfg.RDS_EXT):
+            pd = util.require_optional_package("pandas", feature="Pandas/RDS export")
+            pyreadr = util.require_optional_package("pyreadr", feature="RDS export") if output_format == cfg.RDS_EXT else None
             # build pandas dataframe from the tsv export of tablib dataset
             date_type: list = []
             for field_name in dtype:
@@ -610,7 +604,7 @@ def dataset_write(dataset: tablib.Dataset, file_name: str, output_format: str, d
             if output_format == cfg.PANDAS_DF_EXT:
                 df.to_pickle(file_name)
 
-            if output_format == cfg.RDS_EXT and flag_pyreadr_loaded:
+            if output_format == cfg.RDS_EXT and pyreadr is not None:
                 pyreadr.write_rds(file_name, df)
 
             return True, ""

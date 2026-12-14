@@ -53,6 +53,8 @@ def write_event(self, event: dict, mem_time: dec) -> int:
     if event is None:
         return 1
 
+    orig_obs_id, orig_pj = self.observationId, self.pj
+
     if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.LIVE:
         # live observation finished (end of time interval reached)
         if not self.liveObservationStarted and mem_time.is_nan():
@@ -280,6 +282,8 @@ def write_event(self, event: dict, mem_time: dec) -> int:
                     )
 
                     r = modifiers_selector.exec_()
+                    if not orig_obs_id or self.pj is not orig_pj or self.observationId != orig_obs_id:
+                        return 1
                     if r:
                         selected_modifiers = modifiers_selector.get_modifiers()
 
@@ -292,15 +296,7 @@ def write_event(self, event: dict, mem_time: dec) -> int:
                         return
 
                 all_modifiers = {**selected_modifiers, **modifiers_external_data}
-
-                modifier_str: str = ""
-                for idx in util.sorted_keys(all_modifiers):
-                    if modifier_str:
-                        modifier_str += "|"
-                    if all_modifiers[idx]["type"] in (cfg.SINGLE_SELECTION, cfg.MULTI_SELECTION):
-                        modifier_str += ",".join(all_modifiers[idx].get("selected", ""))
-                    if all_modifiers[idx]["type"] in (cfg.NUMERIC_MODIFIER, cfg.EXTERNAL_DATA_MODIFIER):
-                        modifier_str += all_modifiers[idx].get("selected", "NA")
+                modifier_str = select_modifiers.format_selected_modifiers(all_modifiers)
 
         modifier_str = re.sub(r" \(.*\)", "", modifier_str)
     else:  # do not ask modifier
@@ -317,7 +313,7 @@ def write_event(self, event: dict, mem_time: dec) -> int:
         selected_src = self.selected_event_indices() if hasattr(self, "selected_event_indices") else sorted({i.row() for i in sel.selectedIndexes()})
     other_refs = [] if was_pos_sorted else [store.events[s] for s in selected_src if s != old_row_idx and 0 <= s < len(store.events)]
 
-    with event_undo.capture_deltas(self, store, undo_desc):
+    with event_undo.capture_deltas(self, store, undo_desc) as abort_tx:
         if not editing_event:
             if self.currentSubject:
                 csj: list = []  # list of current state for the current subject
@@ -410,18 +406,14 @@ def write_event(self, event: dict, mem_time: dec) -> int:
                             )
 
                             r = modifiers_selector.exec_()
+                            if not orig_obs_id or self.pj is not orig_pj or self.observationId != orig_obs_id:
+                                abort_tx()
+                                return 1
                             if not r:
+                                abort_tx()
                                 return
                             selected_modifiers = modifiers_selector.get_modifiers()
-
-                            behavior_to_stop_modifier_str: str = ""
-                            for idx in util.sorted_keys(selected_modifiers):
-                                if behavior_to_stop_modifier_str:
-                                    behavior_to_stop_modifier_str += "|"
-                                if selected_modifiers[idx]["type"] in (cfg.SINGLE_SELECTION, cfg.MULTI_SELECTION):
-                                    behavior_to_stop_modifier_str += ",".join(selected_modifiers[idx].get("selected", ""))
-                                if selected_modifiers[idx]["type"] in (cfg.NUMERIC_MODIFIER, cfg.EXTERNAL_DATA_MODIFIER):
-                                    behavior_to_stop_modifier_str += selected_modifiers[idx].get("selected", "NA")
+                            behavior_to_stop_modifier_str = select_modifiers.format_selected_modifiers(selected_modifiers)
 
                             # set the start modifier
                             mem_idx = -1

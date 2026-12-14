@@ -23,9 +23,12 @@ import gzip
 import json
 import logging
 import math
+import os
 import sys
+import unicodedata
+from collections.abc import Sequence
 from decimal import Decimal as dec
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from shutil import copyfile
 from typing import Any
 
@@ -1824,7 +1827,10 @@ def project2dataframe(pj: dict, observations_list: list | None = None) -> tuple[
     """
     returns a pandas dataframe containing observations data
     """
-    import pandas as pd
+    try:
+        pd = util.require_optional_package("pandas", feature="DataFrame export / plugins")
+    except ImportError as exc:
+        return str(exc), None
 
     if observations_list is None:
         observations_list = []
@@ -2020,3 +2026,125 @@ def project2dataframe(pj: dict, observations_list: list | None = None) -> tuple[
     pd.DataFrame(data).info()
 
     return "", pd.DataFrame(data)
+
+
+def _norm_filename(raw_path: str) -> str:
+    return unicodedata.normalize("NFC", PurePosixPath(raw_path.replace("\\", "/")).name).casefold()
+
+
+def _norm_path_parts(raw_path: str | Path) -> tuple[str, ...]:
+    return tuple(
+        unicodedata.normalize("NFC", p).casefold()
+        for p in PurePosixPath(str(raw_path).replace("\\", "/")).parts
+        if p not in ("", "/")
+    )
+
+
+def _suffix_match_len(a: tuple[str, ...], b: tuple[str, ...]) -> int:
+    n = 0
+    for pa, pb in zip(reversed(a), reversed(b), strict=False):
+        if pa != pb:
+            break
+        n += 1
+    return n
+
+
+def _pick_relink_candidate(raw_path: str, candidates: list[Path]) -> Path | None:
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    old_parts = _norm_path_parts(raw_path)
+    scored = [(_suffix_match_len(old_parts, _norm_path_parts(c)), c) for c in candidates]
+    best = max(s for s, _ in scored)
+    winners = [c for s, c in scored if s == best]
+    return winners[0] if len(winners) == 1 else None
+
+
+def _canon_media_path(path_str: str) -> str:
+    return os.path.normcase(os.path.normpath(os.path.abspath(path_str)))
+
+
+def relink_missing_media(
+    project: dict, project_file_name: str = "", search_dirs: Sequence[str | Path] | str | Path | None = None, *, max_depth: int = 4
+) -> dict[str, list[dict[str, str]]]:
+    """Relink missing observation media paths using cross-platform separators and NFC/NFD basename matching."""
+    if search_dirs is None:
+        roots = [Path(project_file_name).parent] if project_file_name else []
+    else:
+        roots = [Path(search_dirs)] if isinstance(search_dirs, (str, Path)) else [Path(d) for d in search_dirs]
+
+    by_name: dict[str, list[Path]] = {}
+    seen_candidates: set[str] = set()
+    for root in (r for r in roots if r.is_dir()):
+        base_depth = len(root.parts)
+        for cur_dir, subdirs, files in os.walk(root):
+            cur_path = Path(cur_dir)
+            subdirs.sort()
+            if len(cur_path.parts) - base_depth >= max_depth:
+                subdirs[:] = []
+            for fname in sorted(files):
+                cand = cur_path / fname
+                cand_key = str(cand)
+                if cand_key not in seen_candidates:
+                    seen_candidates.add(cand_key)
+                    by_name.setdefault(_norm_filename(fname), []).append(cand)
+
+    relinked, still_missing = [], []
+    for obs_id, obs in project.get(cfg.OBSERVATIONS, {}).items():
+        if obs.get(cfg.TYPE) != cfg.MEDIA or not isinstance(obs.get(cfg.FILE), dict):
+            continue
+        missing_slots: list[tuple[str, list, int, str]] = []
+        blocked_raw: set[str] = set()
+        blocked_canon: set[str] = set()
+        for player_id, file_list in obs[cfg.FILE].items():
+            if not isinstance(file_list, list):
+                continue
+            for i, raw_path in enumerate(file_list):
+                if not raw_path:
+                    continue
+                if resolved := full_path(raw_path, project_file_name):
+                    blocked_raw.add(raw_path)
+                    blocked_canon.add(_canon_media_path(resolved))
+                else:
+                    missing_slots.append((str(player_id), file_list, i, raw_path))
+        missing_raw_set = {slot[3] for slot in missing_slots}
+        if isinstance(obs.get(cfg.MEDIA_INFO), dict):
+            for sub_val in obs[cfg.MEDIA_INFO].values():
+                if isinstance(sub_val, dict):
+                    for k in sub_val:
+                        if k not in missing_raw_set:
+                            blocked_raw.add(k)
+                            if res_k := full_path(k, project_file_name):
+                                blocked_canon.add(_canon_media_path(res_k))
+                            elif os.path.isabs(k):
+                                blocked_canon.add(_canon_media_path(k))
+        proposed: dict[str, str] = {}
+        target_claims: dict[str, list[str]] = {}
+        for old_p in dict.fromkeys(slot[3] for slot in missing_slots):
+            match = _pick_relink_candidate(old_p, by_name.get(_norm_filename(old_p), []))
+            if match is not None and (new_p := str(match)) not in blocked_raw and _canon_media_path(new_p) not in blocked_canon:
+                proposed[old_p] = new_p
+                target_claims.setdefault(new_p, []).append(old_p)
+        replacements: dict[str, str] = {}
+        for new_p, claimants in target_claims.items():
+            if len(claimants) == 1:
+                replacements[claimants[0]] = new_p
+            else:
+                new_parts = _norm_path_parts(new_p)
+                scored = [(_suffix_match_len(_norm_path_parts(old_p), new_parts), old_p) for old_p in claimants]
+                best = max(s for s, _ in scored)
+                winners = [old_p for s, old_p in scored if s == best]
+                if len(winners) == 1:
+                    replacements[winners[0]] = new_p
+        for player_id, file_list, i, raw_path in missing_slots:
+            if (match_str := replacements.get(raw_path)) is not None:
+                file_list[i] = match_str
+                relinked.append({"obs_id": obs_id, "player": player_id, "old_path": raw_path, "new_path": match_str})
+            else:
+                still_missing.append({"obs_id": obs_id, "player": player_id, "path": raw_path})
+        if replacements and isinstance(obs.get(cfg.MEDIA_INFO), dict):
+            for info_key, sub_val in list(obs[cfg.MEDIA_INFO].items()):
+                if isinstance(sub_val, dict):
+                    obs[cfg.MEDIA_INFO][info_key] = {replacements.get(k, k): v for k, v in sub_val.items()}
+    return {"relinked": relinked, "still_missing": still_missing}

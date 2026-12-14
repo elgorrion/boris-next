@@ -20,13 +20,10 @@ This file is part of BORIS.
 
 """
 
-import platform
 import subprocess
 import sys
 
-import matplotlib
 import numpy as np
-import pandas as pd
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QMessageBox
 
@@ -69,10 +66,22 @@ def actionAbout_activated(self):
     programs_versions.extend(["\nNumpy", f"version {np.__version__}", "https://numpy.org"])
 
     # matplotlib
-    programs_versions.extend(["\nMatplotlib", f"version {matplotlib.__version__}", "https://matplotlib.org"])
+    try:
+        import matplotlib
+
+        mpl_ver = f"version {matplotlib.__version__}"
+    except ModuleNotFoundError:
+        mpl_ver = "not installed (optional [analysis])"
+    programs_versions.extend(["\nMatplotlib", mpl_ver, "https://matplotlib.org"])
 
     # pandas
-    programs_versions.extend(["\nPandas", f"version {pd.__version__}", "https://pandas.pydata.org"])
+    try:
+        import pandas as pd
+
+        pd_ver = f"version {pd.__version__}"
+    except ModuleNotFoundError:
+        pd_ver = "not installed (optional [analysis])"
+    programs_versions.extend(["\nPandas", pd_ver, "https://pandas.pydata.org"])
 
     # graphviz
     gv_result = subprocess.getoutput(cmd="dot -V")

@@ -32,7 +32,7 @@ from PySide6.QtGui import QClipboard
 from PySide6.QtWidgets import QAbstractItemView, QApplication, QInputDialog, QLineEdit, QMessageBox
 
 from . import config as cfg
-from . import dialog, event_store, event_undo, select_modifiers, select_subj_behav, write_event
+from . import dialog, event_store, event_undo, select_modifiers, select_subj_behav, theme, write_event
 from . import utilities as util
 from .edit_event import DlgEditEvent, EditSelectedEvents
 
@@ -274,7 +274,7 @@ def _refresh_active_states(self) -> None:
     current_subj = getattr(self, "currentSubject", "")
     subject_idx = getattr(self, "subject_name_index", {}).get(current_subj, "") if current_subj else ""
     if hasattr(self, "lbCurrentStates"):
-        self.lbCurrentStates.setText(f"Observed behaviors: {', '.join(self.currentStates.get(subject_idx, ()))}")
+        self.lbCurrentStates.setText(theme.format_state_badges_html(self.currentStates.get(subject_idx, ()), getattr(self, "_active_theme", None)))
     if hasattr(self, "show_current_states_in_subjects_table"):
         self.show_current_states_in_subjects_table()
 
@@ -586,18 +586,15 @@ def edit_selected_events(self):
 
                     modifier_str = ""
                     if event["modifiers"]:
+                        orig_obs_id, orig_pj = self.observationId, self.pj
                         modifiers_selector = select_modifiers.ModifiersList(
                             behavior_codes[0], eval(str(event["modifiers"])), current_modifier
                         )
-                        if modifiers_selector.exec_():
-                            selected_modifiers = modifiers_selector.get_modifiers()
-                            for idx1 in util.sorted_keys(selected_modifiers):
-                                if modifier_str:
-                                    modifier_str += "|"
-                                if selected_modifiers[idx1]["type"] in (cfg.SINGLE_SELECTION, cfg.MULTI_SELECTION):
-                                    modifier_str += ",".join(selected_modifiers[idx1].get("selected", ""))
-                                if selected_modifiers[idx1]["type"] in (cfg.NUMERIC_MODIFIER, cfg.EXTERNAL_DATA_MODIFIER):
-                                    modifier_str += selected_modifiers[idx1].get("selected", "NA")
+                        r = modifiers_selector.exec_()
+                        if not orig_obs_id or self.pj is not orig_pj or self.observationId != orig_obs_id:
+                            return
+                        if r:
+                            modifier_str = select_modifiers.format_selected_modifiers(modifiers_selector.get_modifiers())
 
                     # set new modifier
                     for idx in mem_event_idx:

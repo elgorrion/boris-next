@@ -1,11 +1,11 @@
 import io
 import json
+import sys
 from decimal import Decimal
 from pathlib import Path
-import sys
 
 import numpy as np
-import pandas as pd
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "boris"))
@@ -97,6 +97,7 @@ class TestOfficialPluginsReleases:
 
 class TestPluginDataframeFilter:
     def test_user_defined_time_interval_accepts_decimal_bounds(self):
+        pd = pytest.importorskip("pandas")
         df = pd.DataFrame(
             [
                 {

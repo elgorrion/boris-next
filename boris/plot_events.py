@@ -23,13 +23,7 @@ This file is part of BORIS.
 import datetime as dt
 import pathlib as pl
 
-import matplotlib.dates
-import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.dates import (
-    DateFormatter,
-)
-from matplotlib.ticker import FuncFormatter
 
 from . import config as cfg
 from . import db_functions, observation_operations, project_functions
@@ -55,7 +49,8 @@ def _plot_time(seconds: float, epoch_date: dt.datetime, use_date_axis: bool) -> 
     Return the x value used by matplotlib for an event time.
     """
     if use_date_axis:
-        return matplotlib.dates.date2num(epoch_date + dt.timedelta(seconds=float(seconds)))
+        mdates = util.require_optional_package("matplotlib.dates", feature="Events plot")
+        return mdates.date2num(epoch_date + dt.timedelta(seconds=float(seconds)))
     return float(seconds)
 
 
@@ -153,6 +148,10 @@ def create_behaviors_bar_plot(
         return {"error": True, "message": msg}
 
     # extract all behaviors from ethogram for colors in plot
+    try:
+        plt = util.require_optional_package("matplotlib.pyplot", feature="Behaviors bar plot")
+    except ImportError as exc:
+        return {"error": True, "message": str(exc)}
     all_behaviors = util.all_behaviors(pj[cfg.ETHOGRAM])
 
     for obs_id in selected_observations:
@@ -391,6 +390,9 @@ def create_events_plot(
     create a time diagram plot (like a gantt chart)
     with matplotlib barh function (https://matplotlib.org/3.1.0/api/_as_gen/matplotlib.pyplot.barh.html)
     """
+    plt = util.require_optional_package("matplotlib.pyplot", feature="Events plot")
+    from matplotlib.dates import DateFormatter
+    from matplotlib.ticker import FuncFormatter
 
     selected_subjects = parameters[cfg.SELECTED_SUBJECTS]
     selected_behaviors = parameters[cfg.SELECTED_BEHAVIORS]

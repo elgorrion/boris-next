@@ -26,8 +26,6 @@ import time
 from decimal import Decimal as dec
 
 import numpy as np
-from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
-from matplotlib.figure import Figure
 from PySide6.QtCore import QEvent, QObject, QThread, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QApplication,
@@ -46,14 +44,22 @@ from . import utilities as util
 logger = logging.getLogger(__name__)
 
 
-class MyMplCanvas(FigureCanvas):
-    def __init__(self, parent=None):
-        self.fig = Figure()
-        self.axes = self.fig.add_subplot(1, 1, 1)
-        FigureCanvas.__init__(self, self.fig)
-        self.setParent(parent)
-        FigureCanvas.setSizePolicy(self, QSizePolicy.Expanding, QSizePolicy.Expanding)
-        FigureCanvas.updateGeometry(self)
+def MyMplCanvas(parent=None):
+    util.require_optional_package("matplotlib", feature="External data plotting")
+    try:
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+    except ImportError:
+        from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+    from matplotlib.figure import Figure
+
+    fig = Figure()
+    canvas = FigureCanvas(fig)
+    canvas.fig = fig
+    canvas.axes = fig.add_subplot(1, 1, 1)
+    canvas.setParent(parent)
+    canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+    canvas.updateGeometry()
+    return canvas
 
 
 class Plot_data(QWidget):
@@ -88,7 +94,11 @@ class Plot_data(QWidget):
             d[int(k)] = column_converter[k]
         column_converter = dict(d)
 
-        self.myplot = MyMplCanvas(self)
+        try:
+            self.myplot = MyMplCanvas(self)
+        except ImportError as exc:
+            self.error_msg = str(exc)
+            return
 
         self.button_plus = QPushButton("+", self)
         self.button_plus.clicked.connect(lambda: self.zoom(-1))

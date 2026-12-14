@@ -11,7 +11,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import pandas as pd
 from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtGui import QKeyEvent, QKeySequence
 
@@ -608,9 +607,24 @@ def test_f1_external_dirty_eof_autostop_live_restart_and_import(qapp):
     win = _build_window(qapp, [[dec("1.000"), "Alice", "Call", "", "a"]])
     try:
         assert write_event.write_event(win, ev_call, dec("2.000")) == 0
-        df = pd.DataFrame([{"TIME": dec("3.000"), "SUBJECT": "Alice", "CODE": "Call", "MODIFIER": "", "COMMENT": "imp"}])
+
+        class _Cols(list):
+            @property
+            def str(self):
+                return SimpleNamespace(upper=lambda: _Cols([c.upper() for c in self]))
+
+        class _FakeDF:
+            def __init__(self, rows):
+                self._rows = rows
+                self.columns = _Cols(list(rows[0].keys()))
+
+            def iterrows(self):
+                return enumerate(self._rows)
+
+        df = _FakeDF([{"TIME": dec("3.000"), "SUBJECT": "Alice", "CODE": "Call", "MODIFIER": "", "COMMENT": "imp"}])
+        fake_pd = SimpleNamespace(read_excel=lambda *_a, **_k: df)
         with (
-            patch.object(import_observations.pd, "read_excel", return_value=df),
+            patch.object(import_observations.util, "require_optional_package", return_value=fake_pd),
             patch.object(import_observations.QMessageBox, "information", return_value=None),
         ):
             import_observations.load_observations_from_spreadsheet(win, "dummy.xlsx")

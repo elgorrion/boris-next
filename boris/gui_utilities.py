@@ -24,18 +24,17 @@ import pathlib as pl
 
 from PySide6.QtCore import QRect, QSettings
 from PySide6.QtGui import QGuiApplication, QIcon
-from PySide6.QtWidgets import QApplication, QDockWidget, QWidget
+from PySide6.QtWidgets import QDockWidget, QWidget
+
+from . import theme
 
 logger = logging.getLogger(__name__)
 
 
-def theme_mode() -> str:
-    """
-    return the theme mode (dark or light) of the OS
-    """
-    palette = QApplication.instance().palette()
-    color = palette.window().color()
-    return "dark" if color.value() < 128 else "light"  # Dark mode if the color value is less than 128
+def theme_mode(self=None) -> str:
+    """Return icon theme mode ('dark' or 'light') honoring active theme or OS scheme."""
+    active = getattr(self, "_active_theme", None) if self is not None else None
+    return theme.icon_theme_mode(active)
 
 
 def save_geometry(widget: QWidget, widget_name: str):
@@ -78,49 +77,44 @@ def restore_geometry(widget: QWidget, widget_name: str, default_width_height):
         default_resize(widget, default_width_height)
 
 
+_ACTION_ICONS: tuple[tuple[str, str], ...] = (
+    # Toolbar & playback
+    ("action_obs_list", "observations_list"), ("actionPlay", "play"), ("actionReset", "reset"),
+    ("actionJumpBackward", "jump_backward"), ("actionJumpForward", "jump_forward"), ("actionFaster", "faster"),
+    ("actionSlower", "slower"), ("actionNormalSpeed", "normal_speed"), ("actionPrevious", "previous"),
+    ("actionNext", "next"), ("actionSnapshot", "snapshot"), ("actionFrame_backward", "frame_backward"),
+    ("actionFrame_forward", "frame_forward"), ("actionCloseObs", "close_observation"),
+    # Analysis & views
+    ("actionTime_budget", "time_budget"), ("actionCurrent_Time_Budget", "time_budget"),
+    ("actionPlot_events2", "plot_events"), ("actionPlot_current_observation", "plot_events"),
+    ("actionPlot_events_in_real_time", "plot_real_time"), ("actionBehavior_bar_plot", "plot_time_budget"),
+    ("actionPlot_current_time_budget", "plot_time_budget"), ("action_advanced_event_filtering", "filter"),
+    ("action_geometric_measurements", "measurement"), ("actionFind_in_current_obs", "find"),
+    ("actionExplore_project", "explore"), ("actionEdit_current_observation", "edit_observation"),
+    # File menu
+    ("actionNew_project", "new_project"), ("actionOpen_project", "open_project"),
+    ("actionSave_project", "save_project"), ("actionSave_project_as", "save_project"),
+    ("actionEdit_project", "edit_project"), ("actionExport_project", "export"),
+    ("actionPreferences", "preferences"), ("actionQuit", "quit"),
+    # Observations & events
+    ("actionNew_observation", "new_observation"), ("actionOpen_observation", "open_observation"),
+    ("actionObservationsList", "observations_list"), ("actionEdit_observation_2", "edit_observation"),
+    ("actionClose_observation", "close_observation"), ("actionAdd_event", "add_event"),
+    ("actionDelete_selected_events", "delete_event"), ("actionUndo", "undo"), ("actionRedo", "redo"),
+    ("actionFind_events", "find"), ("menuExport_events", "export"),
+    # Audio, tools, workspace UX & help
+    ("actionShow_the_sound_waveform", "waveform"), ("actionShow_spectrogram", "spectrogram"),
+    ("menuWorkspace", "workspace"), ("actionRelinkMissingMedia", "relink"),
+    ("actionCommandPalette", "command_palette"), ("btn_unpaired_states", "unpaired"),
+    ("actionUser_guide", "help"), ("actionAbout", "info"),
+)
+
+
 def set_icons(self, theme_mode: str) -> None:
-    """
-    set icons of actions
-    """
-
-    # menu
-    self.action_obs_list.setIcon(QIcon(f":/observations_list_{theme_mode}"))
-
-    self.actionTime_budget.setIcon(QIcon(f":/time_budget_{theme_mode}"))
-    self.actionPlot_events2.setIcon(QIcon(f":/plot_events_{theme_mode}"))
-    self.action_advanced_event_filtering.setIcon(QIcon(f":/filter_{theme_mode}"))
-
-    self.actionPreferences.setIcon(QIcon(f":/preferences_{theme_mode}"))
-
-    self.actionPlay.setIcon(QIcon(f":/play_{theme_mode}"))
-    self.actionReset.setIcon(QIcon(f":/reset_{theme_mode}"))
-    self.actionJumpBackward.setIcon(QIcon(f":/jump_backward_{theme_mode}"))
-    self.actionJumpForward.setIcon(QIcon(f":/jump_forward_{theme_mode}"))
-
-    self.actionFaster.setIcon(QIcon(f":/faster_{theme_mode}"))
-    self.actionSlower.setIcon(QIcon(f":/slower_{theme_mode}"))
-    self.actionNormalSpeed.setIcon(QIcon(f":/normal_speed_{theme_mode}"))
-
-    self.actionPrevious.setIcon(QIcon(f":/previous_{theme_mode}"))
-    self.actionNext.setIcon(QIcon(f":/next_{theme_mode}"))
-
-    self.actionSnapshot.setIcon(QIcon(f":/snapshot_{theme_mode}"))
-
-    self.actionFrame_backward.setIcon(QIcon(f":/frame_backward_{theme_mode}"))
-    self.actionFrame_forward.setIcon(QIcon(f":/frame_forward_{theme_mode}"))
-    self.actionCloseObs.setIcon(QIcon(f":/close_observation_{theme_mode}"))
-    self.actionCurrent_Time_Budget.setIcon(QIcon(f":/time_budget_{theme_mode}"))
-    self.actionPlot_current_observation.setIcon(QIcon(f":/plot_events_{theme_mode}"))
-
-    self.actionPlot_events_in_real_time.setIcon(QIcon(f":/plot_real_time_{theme_mode}"))
-
-    self.actionBehavior_bar_plot.setIcon(QIcon(f":/plot_time_budget_{theme_mode}"))
-    self.actionPlot_current_time_budget.setIcon(QIcon(f":/plot_time_budget_{theme_mode}"))
-    self.action_geometric_measurements.setIcon(QIcon(f":/measurement_{theme_mode}"))
-    self.actionFind_in_current_obs.setIcon(QIcon(f":/find_{theme_mode}"))
-    self.actionExplore_project.setIcon(QIcon(f":/explore_{theme_mode}"))
-
-    self.actionEdit_current_observation.setIcon(QIcon(f":/edit_observation_{theme_mode}"))
+    """Apply themed Lucide icons to actions, menus, and buttons present on `self`."""
+    for attr, alias in _ACTION_ICONS:
+        if (target := getattr(self, attr, None)) is not None and hasattr(target, "setIcon"):
+            target.setIcon(QIcon(f":/{alias}_{theme_mode}"))
 
 
 def resize_center(app, window, width: int, height: int) -> None:

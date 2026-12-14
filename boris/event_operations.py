@@ -336,10 +336,11 @@ def delete_all_events(self):
         # fill the undo list
         fill_events_undo_list(self, "Undo 'Delete all events'")
 
+        indices_to_delete = set(self.tv_idx2events_idx)
         self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS] = [
             event
             for event_idx, event in enumerate(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS])
-            if event_idx not in self.tv_idx2events_idx
+            if event_idx not in indices_to_delete
         ]
 
         self.update_realtime_plot(force_plot=True)

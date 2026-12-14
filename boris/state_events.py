@@ -26,7 +26,7 @@ from decimal import Decimal as dec
 from PySide6.QtWidgets import QAbstractItemView, QMessageBox
 
 from . import config as cfg
-from . import dialog, project_functions, select_observations
+from . import dialog, event_store, project_functions, select_observations
 
 
 def check_state_events(self, mode: str = "all") -> None:
@@ -137,9 +137,8 @@ def fix_unpaired_events(self, silent_mode: bool = False):
                         event[cfg.PJ_OBS_FIELDS[cfg.MEDIA][cfg.FRAME_INDEX]] = frame_idx
                 self.seek_mediaplayer(mem_time)
 
-            self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS].extend(events_to_add)
+            event_store.for_window(self).insert_many(events_to_add, keep_sorted=True)
             self.project_changed()
-            self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS].sort(key=lambda x: x[:3])
             self.load_tw_events(self.observationId)
 
             index = self.tv_events.model().index(
@@ -170,14 +169,15 @@ def fix_unpaired_events(self, silent_mode: bool = False):
                     self.pj[cfg.ETHOGRAM], self.pj[cfg.OBSERVATIONS][obs_id], fix_at_time
                 )
                 if events_to_add:
-                    events_backup = self.pj[cfg.OBSERVATIONS][obs_id][cfg.EVENTS][:]
-                    self.pj[cfg.OBSERVATIONS][obs_id][cfg.EVENTS].extend(events_to_add)
+                    store = event_store.for_window(self, obs_id)
+                    events_backup = [row[:] for row in store.events]
+                    store.insert_many(events_to_add)
 
                     # check if modified obs if fixed
                     r, msg = project_functions.check_state_events_obs(obs_id, self.pj[cfg.ETHOGRAM], self.pj[cfg.OBSERVATIONS][obs_id])
                     if "NOT PAIRED" in msg.upper():
                         out += f"The observation <b>{obs_id}</b> can not be automatically fixed.<br><br>"
-                        self.pj[cfg.OBSERVATIONS][obs_id][cfg.EVENTS] = events_backup
+                        store.replace_all(events_backup)
                     else:
                         out += f"<b>{obs_id}</b><br>"
                         self.project_changed()

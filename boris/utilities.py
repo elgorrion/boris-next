@@ -44,6 +44,7 @@ from PySide6.QtCore import qVersion
 from PySide6.QtGui import QImage, QPixmap
 
 from . import config as cfg
+from . import event_store as event_store_mod
 from . import media_backend, version
 
 logger = logging.getLogger(__name__)
@@ -637,14 +638,29 @@ def get_current_states_modifiers_by_subject(
         dict: current states by subject. dict of list
     """
     current_states: dict = {}
-    if time_.is_nan():
+    if (isinstance(time_, dec) and time_.is_nan()) or (isinstance(time_, float) and math.isnan(time_)):
         for idx in subjects:
             current_states[idx] = []
         return current_states
 
+    store = event_store_mod.lookup_store(events)
+    if store is not None:
+        return store.active_states_at(
+            time_,
+            state_codes=state_behaviors_codes,
+            subjects=subjects,
+            include_modifiers=include_modifiers,
+        )
+
     # check if time contains NA
-    # if [x for x in events if x[cfg.EVENT_TIME_FIELD_IDX].is_nan()]:
-    if any(isinstance(x[cfg.EVENT_TIME_FIELD_IDX], float) and math.isnan(x[cfg.EVENT_TIME_FIELD_IDX]) for x in events):
+    if any(
+        len(x) > cfg.PJ_OBS_FIELDS[cfg.IMAGES][cfg.IMAGE_INDEX]
+        and (
+            (isinstance(x[cfg.EVENT_TIME_FIELD_IDX], float) and math.isnan(x[cfg.EVENT_TIME_FIELD_IDX]))
+            or (isinstance(x[cfg.EVENT_TIME_FIELD_IDX], dec) and x[cfg.EVENT_TIME_FIELD_IDX].is_nan())
+        )
+        for x in events
+    ):
         check_index = cfg.PJ_OBS_FIELDS[cfg.IMAGES][cfg.IMAGE_INDEX]
     else:
         check_index = cfg.EVENT_TIME_FIELD_IDX

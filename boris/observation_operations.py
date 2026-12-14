@@ -214,6 +214,8 @@ def close_observation(self):
 
     self.close_observation_tools()
 
+    if hasattr(self, "detach_event_store"):
+        self.detach_event_store()
     self.observationId = ""
 
     # delete undo queue
@@ -422,6 +424,8 @@ def load_observation(self, obs_id: str, mode: str = cfg.OBS_START) -> str:
         return f"Error: Observation type {self.pj[cfg.OBSERVATIONS][obs_id][cfg.TYPE]} not found"
 
     self.observationId = obs_id
+    if hasattr(self, "get_event_store"):
+        self.get_event_store(obs_id)
 
     if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.IMAGES:
         self.image_idx = 0
@@ -1191,6 +1195,8 @@ def new_observation(self, mode: str = cfg.NEW, obsId: str = "") -> None:
         if mode == cfg.EDIT and new_obs_id != obsId:
             logger.info(f"observation id {obsId} changed in {new_obs_id}")
 
+            if getattr(self, "_event_store_obs_id", "") == obsId and hasattr(self, "detach_event_store"):
+                self.detach_event_store()
             self.pj[cfg.OBSERVATIONS][new_obs_id] = dict(self.pj[cfg.OBSERVATIONS][obsId])
             del self.pj[cfg.OBSERVATIONS][obsId]
 

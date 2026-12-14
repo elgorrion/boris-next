@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import config as cfg
-from . import dialog
+from . import dialog, event_store
 from . import utilities as util
 
 
@@ -197,7 +197,7 @@ def load_observations_from_spreadsheet(self, project_file_path: str):
         events.append([event["time"], event["subject"], event["code"], event["modifier"], event["comment"]])
 
     if events:
-        self.pj[cfg.OBSERVATIONS][self.observationId]["events"].extend(events)
+        event_store.for_window(self).insert_many(events)
         self.load_tw_events(self.observationId)
 
         QMessageBox.information(self, cfg.programName, "Observations imported successfully")

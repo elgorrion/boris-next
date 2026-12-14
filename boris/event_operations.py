@@ -32,7 +32,7 @@ from PySide6.QtGui import QClipboard
 from PySide6.QtWidgets import QAbstractItemView, QApplication, QInputDialog, QLineEdit, QMessageBox
 
 from . import config as cfg
-from . import dialog, select_modifiers, select_subj_behav, write_event
+from . import dialog, event_store, select_modifiers, select_subj_behav, write_event
 from . import utilities as util
 from .edit_event import DlgEditEvent, EditSelectedEvents
 
@@ -293,7 +293,7 @@ def undo_event_operation(self) -> None:
     events = self.undo_queue.pop()
 
     operation_description = self.undo_description.pop()
-    self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS] = events[:]
+    event_store.for_window(self).replace_all(events[:])
     self.project_changed()
 
     self.statusbar.showMessage(operation_description, 5000)
@@ -336,12 +336,7 @@ def delete_all_events(self):
         # fill the undo list
         fill_events_undo_list(self, "Undo 'Delete all events'")
 
-        indices_to_delete = set(self.tv_idx2events_idx)
-        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS] = [
-            event
-            for event_idx, event in enumerate(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS])
-            if event_idx not in indices_to_delete
-        ]
+        event_store.for_window(self).delete_indices(self.tv_idx2events_idx)
 
         self.update_realtime_plot(force_plot=True)
 
@@ -371,11 +366,7 @@ def delete_selected_events(self):
         for row in set([item.row() for item in self.tv_events.selectedIndexes()]):
             rows_to_delete.append(self.tv_idx2events_idx[row])
 
-        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS] = [
-            event
-            for event_idx, event in enumerate(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS])
-            if event_idx not in rows_to_delete
-        ]
+        event_store.for_window(self).delete_indices(rows_to_delete)
 
         self.update_realtime_plot(force_plot=True)
 
@@ -499,12 +490,13 @@ def add_comment(self):
     # fill the undo list
     fill_events_undo_list(self, "Undo last comment operation")
 
+    store = event_store.for_window(self)
+    comment_col = cfg.PJ_OBS_FIELDS[self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE]][cfg.COMMENT]
     for tvevents_row in tvevents_rows_to_edit:
         pj_event_idx = self.tv_idx2events_idx[tvevents_row]
-
-        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][pj_event_idx][
-            cfg.PJ_OBS_FIELDS[self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE]][cfg.COMMENT]
-        ] = new_comment
+        updated = list(store.events[pj_event_idx])
+        updated[comment_col] = new_comment
+        store.replace(pj_event_idx, updated)
 
     # reload all events in tw
     self.load_tw_events(self.observationId)
@@ -536,15 +528,14 @@ def edit_selected_events(self):
             # fill the undo list
             fill_events_undo_list(self, "Undo 'Edit selected event(s)'")
 
-            tsb_to_edit: list = []
-            for row in tvevents_rows_to_edit:
-                tsb_to_edit.append(self.tv_idx2events_idx[row])
+            store = event_store.for_window(self)
+            tsb_to_edit_set = {self.tv_idx2events_idx[row] for row in tvevents_rows_to_edit}
 
             behavior_codes: list = []
             modifiers_mem: list = []
             mem_event_idx: list = []
-            for idx, event in enumerate(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]):
-                if idx in tsb_to_edit:
+            for idx, event in enumerate(list(store.events)):
+                if idx in tsb_to_edit_set:
                     new_event = list(event)
                     if dialog_window.rbSubject.isChecked():
                         if dialog_window.newText.selectedItems()[0].text() == cfg.NO_FOCAL_SUBJECT:
@@ -562,7 +553,7 @@ def edit_selected_events(self):
                     if new_event[cfg.EVENT_MODIFIER_FIELD_IDX] not in modifiers_mem:
                         modifiers_mem.append(new_event[cfg.EVENT_MODIFIER_FIELD_IDX])
 
-                    self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][idx] = list(new_event)
+                    store.replace(idx, new_event)
                     mem_event_idx.append(idx)
                     self.project_changed()
 
@@ -603,9 +594,10 @@ def edit_selected_events(self):
                     modifier_str = ""
 
                 # set new modifier
-                for idx, event in enumerate(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]):
-                    if idx in mem_event_idx:
-                        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][idx][cfg.EVENT_MODIFIER_FIELD_IDX] = modifier_str
+                for idx in mem_event_idx:
+                    updated = list(store.events[idx])
+                    updated[cfg.EVENT_MODIFIER_FIELD_IDX] = modifier_str
+                    store.replace(idx, updated)
 
             self.load_tw_events(self.observationId)
 
@@ -884,31 +876,31 @@ def edit_time_selected_events(self):
     # fill the undo list
     fill_events_undo_list(self, "Undo 'Edit time'")
 
+    store = event_store.for_window(self)
+    time_col = cfg.PJ_OBS_FIELDS[self.playerType][cfg.TIME]
     mem_time = self.getLaps()
     for tw_event_idx in tvevents_rows_to_shift:
         pj_event_idx = self.tv_idx2events_idx[tw_event_idx]
 
-        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][pj_event_idx][cfg.PJ_OBS_FIELDS[self.playerType][cfg.TIME]] += dec(
-            f"{d:.3f}"
-        )
+        updated = list(store.events[pj_event_idx])
+        updated[time_col] += dec(f"{d:.3f}")
         # set new frame index
-        if self.playerType == cfg.MEDIA and not self.seek_mediaplayer(
-            self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][pj_event_idx][cfg.PJ_OBS_FIELDS[self.playerType][cfg.TIME]]
-        ):
+        if self.playerType == cfg.MEDIA and not self.seek_mediaplayer(updated[time_col]):
             # determine the new frame index
             time.sleep(0.1)
             frame_idx = self.get_frame_index()
-            if len(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][pj_event_idx]) == 6:
-                self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][pj_event_idx][-1] = frame_idx
-            elif len(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][pj_event_idx]) == 5:
-                self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][pj_event_idx].append(frame_idx)
+            if len(updated) == 6:
+                updated[-1] = frame_idx
+            elif len(updated) == 5:
+                updated.append(frame_idx)
 
+        store.replace(pj_event_idx, updated)
         self.project_changed()
 
     if self.playerType == cfg.MEDIA:
         self.seek_mediaplayer(mem_time)
 
-    self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS] = sorted(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS])
+    store.sort()
     self.load_tw_events(self.observationId)
 
     self.update_realtime_plot(force_plot=True)
@@ -972,6 +964,8 @@ def paste_clipboard_to_events(self):
 
         return
 
+    store = event_store.for_window(self)
+    rows_to_add: list = []
     for event in content:
         # convert time in decimal
         event[cfg.EVENT_TIME_FIELD_IDX] = dec(event[cfg.EVENT_TIME_FIELD_IDX])
@@ -983,14 +977,17 @@ def paste_clipboard_to_events(self):
                     pass
 
         # skip if event already present
-        if event in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]:
+        if event in store.events or event in rows_to_add:
             continue
 
-        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS].append(event)
+        rows_to_add.append(event)
 
         self.project_changed()
 
-    self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS] = sorted(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS])
+    if rows_to_add:
+        store.insert_many(rows_to_add, keep_sorted=True)
+    else:
+        store.sort()
     self.load_tw_events(self.observationId)
 
     self.update_realtime_plot(force_plot=True)
@@ -1017,15 +1014,17 @@ def add_frame_indexes(self):
     if self.playerType != cfg.MEDIA:
         return
 
+    store = event_store.for_window(self)
+    frame_col = cfg.PJ_OBS_FIELDS[cfg.MEDIA][cfg.FRAME_INDEX]
     mem_time = self.getLaps()
-    for idx, event in enumerate(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]):
+    for idx, event in enumerate(list(store.events)):
         if event[0] == "NA":
             continue
         if not self.seek_mediaplayer(event[0]):
             time.sleep(0.1)
-            self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][idx][cfg.PJ_OBS_FIELDS[cfg.MEDIA][cfg.FRAME_INDEX]] = (
-                self.get_frame_index()
-            )
+            updated = list(event)
+            updated[frame_col] = self.get_frame_index()
+            store.replace(idx, updated)
 
     self.seek_mediaplayer(mem_time)
 

@@ -64,6 +64,7 @@ from . import (
     connections,
     core_qrc,  # noqa: F401
     dialog,
+    event_store as event_store_mod,
     events_cursor,
     gui_utilities,
     media_backend,
@@ -254,6 +255,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     saved_state = None
     user_move_slider: bool = False
     observationId: str = ""  # current observation id
+    event_store: event_store_mod.EventStore | None = None
+    _event_store_obs_id: str = ""
     timeOffset: float = 0.0
     confirmSound: bool = False  # if True each keypress will be confirmed by a beep
     spectro: dict = {}
@@ -444,7 +447,10 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.tv_events.setItemDelegate(delegate)
 
         # PySide6
-        self.tv_events.setItemDelegate(events_cursor.StyledItemDelegateTriangle(self.events_current_row))
+        self.tv_events.setItemDelegate(events_cursor.StyledItemDelegateTriangle(self.events_current_row, self.tv_events))
+
+        self.event_store = None
+        self._event_store_obs_id = ""
 
         self.automaticBackupTimer = QTimer(self)
         self.automaticBackupTimer.timeout.connect(self.automatic_backup)
@@ -2331,6 +2337,34 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         # the hidden columns are reset by the new model
         column_visibility.apply_hidden_columns(self.tv_events, column_visibility.EVENTS)
 
+    def get_event_store(self, obs_id: str | None = None) -> event_store_mod.EventStore:
+        """Return the authoritative EventStore for obs_id, rebinding if observation or events list changed."""
+        target_obs_id = self.observationId if obs_id is None else obs_id
+        obs = self.pj[cfg.OBSERVATIONS][target_obs_id]
+        events = obs[cfg.EVENTS]
+        obs_type = obs.get(cfg.TYPE, getattr(self, "playerType", cfg.LIVE))
+        if (
+            self.event_store is not None
+            and self._event_store_obs_id == target_obs_id
+            and self.event_store.events is events
+            and self.event_store.obs_type == obs_type
+        ):
+            return self.event_store
+        if target_obs_id == self.observationId:
+            self.detach_event_store()
+            store = event_store_mod.EventStore(events, obs_type)
+            self.event_store = store
+            self._event_store_obs_id = target_obs_id
+            return store
+        return event_store_mod.EventStore.for_observation(self.pj, target_obs_id)
+
+    def detach_event_store(self) -> None:
+        """Detach and release the active observation EventStore."""
+        if self.event_store is not None:
+            self.event_store.detach()
+            self.event_store = None
+            self._event_store_obs_id = ""
+
     def load_tw_events(self, obs_id) -> None:
         """
         load events in table view and update START/STOP
@@ -2343,6 +2377,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
 
         logger.debug(f"begin load events from obs in tableView: {obs_id}")
+
+        self.get_event_store(obs_id)
 
         # t1 = time.time()
         self.populate_tv_events(
@@ -2811,6 +2847,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         Returns:
             None
         """
+        self.detach_event_store()
         self.pj = dict(pj)
         self.clear_interface()
         self.projectChanged = project_changed
@@ -3013,6 +3050,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
         logger.debug("initialize new project...")
 
+        self.detach_event_store()
         self.w_logo.setVisible(not flag_new)
         self.dwEthogram.setVisible(flag_new)
         self.dwSubjects.setVisible(flag_new)
@@ -3610,7 +3648,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         else:
             if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]:
                 if dialog.MessageDialog(cfg.programName, "Delete the current events?", (cfg.YES, cfg.NO)) == cfg.YES:
-                    self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS] = []
+                    event_store_mod.for_window(self).replace_all([])
                 self.project_changed()
                 self.load_tw_events(self.observationId)
 
@@ -4033,7 +4071,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         # logger.debug("get_events_current_row")
 
-        if not self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]:
+        store = event_store_mod.for_window(self)
+        if not store.events:
             return
         ct = self.getLaps()
 
@@ -4042,37 +4081,34 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             return
 
         # check if NaN in time column for observation from images
-        if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.IMAGES:
-            for event in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]:
-                if event[0].is_nan():
-                    return
+        if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.IMAGES and store.has_nan_time:
+            return
 
         # add time offset if any
         ct += dec(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TIME_OFFSET])
 
-        if ct >= self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][-1][cfg.TW_OBS_FIELD[self.playerType][cfg.TIME]]:
-            self.events_current_row = len(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS])
-
-            self.tv_events.scrollToBottom()
-            self.tv_events.setItemDelegate(events_cursor.StyledItemDelegateTriangle(len(self.tv_idx2events_idx)))
-
+        row = store.cursor_row(
+            ct,
+            tracking_cursor_above_event=self.config_param["tracking_cursor_above_event"],
+        )
+        if row is None:
             return
+
+        self.events_current_row = row
+        at_end = row == len(store.events)
+        delegate_row = len(self.tv_idx2events_idx) if at_end else self.events_current_row
+
+        delegate = self.tv_events.itemDelegate()
+        if isinstance(delegate, events_cursor.StyledItemDelegateTriangle):
+            if delegate.row != delegate_row:
+                delegate.row = delegate_row
+                self.tv_events.viewport().update()
         else:
-            cr_list = [
-                idx
-                for idx, x in enumerate(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][:-1])
-                if x[0] <= ct
-                and self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][idx + 1][cfg.TW_OBS_FIELD[self.playerType][cfg.TIME]] > ct
-            ]
+            self.tv_events.setItemDelegate(events_cursor.StyledItemDelegateTriangle(delegate_row, self.tv_events))
 
-            if cr_list:
-                self.events_current_row = cr_list[0]
-                if not self.config_param["tracking_cursor_above_event"]:
-                    self.events_current_row += 1
-            else:
-                self.events_current_row = -1
-
-        self.tv_events.setItemDelegate(events_cursor.StyledItemDelegateTriangle(self.events_current_row))
+        if at_end:
+            self.tv_events.scrollToBottom()
+            return
 
         index = self.tv_events.model().index(self.events_current_row, 0)
         self.tv_events.scrollTo(index, QAbstractItemView.EnsureVisible)
@@ -4357,9 +4393,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             if events_to_add:
                 self.statusbar.showMessage("The media changed. Some ongoing state events were stopped automatically", 0)
 
-                self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS].extend(events_to_add)
+                event_store_mod.for_window(self).insert_many(events_to_add, keep_sorted=True)
                 self.project_changed()
-                self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS].sort(key=lambda x: x[:3])
 
                 self.load_tw_events(self.observationId)
 
@@ -4447,9 +4482,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                     if events_to_add:
                         self.statusbar.showMessage("The playlist has finished. Some ongoing state events were stopped automatically", 0)
 
-                        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS].extend(events_to_add)
+                        event_store_mod.for_window(self).insert_many(events_to_add, keep_sorted=True)
                         self.project_changed()
-                        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS].sort(key=lambda x: x[:3])
 
                         self.load_tw_events(self.observationId)
 
@@ -4530,12 +4564,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         observation = self.pj[cfg.OBSERVATIONS][obs_id]
         observation_type = observation[cfg.TYPE]
         if observation_type in (cfg.MEDIA, cfg.LIVE, cfg.IMAGES):
-            fields = cfg.PJ_OBS_FIELDS[observation_type]
-            position_idx = fields[cfg.IMAGE_INDEX if observation_type == cfg.IMAGES else cfg.TIME]
-            subject_idx = fields[cfg.SUBJECT]
-            code_idx = fields[cfg.BEHAVIOR_CODE]
-
-            return (time, subject, code) in ((row[position_idx], row[subject_idx], row[code_idx]) for row in observation[cfg.EVENTS])
+            return event_store_mod.for_window(self, obs_id).has_duplicate(time, subject, code)
 
     def choose_behavior(self, idx_list: list) -> None | str:
         """
@@ -5433,22 +5462,17 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         # if self.find_replace_dialog.cbComment.isChecked():
         #    fields_list.append(cfg.PJ_OBS_FIELDS[self.playerType][cfg.COMMENT])
 
+        store = event_store_mod.for_window(self)
         number_replacement: int = 0
         insensitive_re = re.compile(re.escape(self.find_replace_dialog.findText.text()), re.IGNORECASE)
-        for event_idx, event in enumerate(self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS]):
+        for event_idx, event in enumerate(list(store.events)):
             # apply modif only to filtered subjects
             if self.filtered_subjects:
-                if (
-                    self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][event_idx][cfg.EVENT_SUBJECT_FIELD_IDX]
-                    not in self.filtered_subjects
-                ):
+                if event[cfg.EVENT_SUBJECT_FIELD_IDX] not in self.filtered_subjects:
                     continue
             # apply modif only to filtered behaviors
             if self.filtered_behaviors:
-                if (
-                    self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][event_idx][cfg.EVENT_BEHAVIOR_FIELD_IDX]
-                    not in self.filtered_behaviors
-                ):
+                if event[cfg.EVENT_BEHAVIOR_FIELD_IDX] not in self.filtered_behaviors:
                     continue
 
             if event_idx < self.find_replace_dialog.currentIdx:
@@ -5474,15 +5498,17 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                         number_replacement += 1
                         self.find_replace_dialog.currentIdx = event_idx
                         self.find_replace_dialog.currentIdx_idx = idx1
+                        updated_event = list(event)
                         if self.find_replace_dialog.cb_case_sensitive.isChecked():
-                            event[idx1] = event[idx1].replace(
+                            updated_event[idx1] = updated_event[idx1].replace(
                                 self.find_replace_dialog.findText.text(),
                                 self.find_replace_dialog.replaceText.text(),
                             )
                         if not self.find_replace_dialog.cb_case_sensitive.isChecked():
-                            event[idx1] = insensitive_re.sub(self.find_replace_dialog.replaceText.text(), event[idx1])
+                            updated_event[idx1] = insensitive_re.sub(self.find_replace_dialog.replaceText.text(), updated_event[idx1])
 
-                        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.EVENTS][event_idx] = event
+                        store.replace(event_idx, updated_event)
+                        event = updated_event
 
                         self.load_tw_events(self.observationId)
                         # self.twEvents.scrollToItem(self.twEvents.item(event_idx, 0))
@@ -5581,6 +5607,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if "refresh_preferences" not in self.config_param:
             config_file.save(self)
 
+        self.detach_event_store()
         self.close_tool_windows()
 
     def actionQuit_activated(self):

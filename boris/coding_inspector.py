@@ -459,8 +459,12 @@ class CodingInspectorController(QObject):
             fm_t = QFontMetrics(theme.cached_tabular_font())
             if has_subj:
                 time_w = max(136, fm_t.horizontalAdvance("00:00.000–00:00.000") + 7)
-                subj_w, mod_w = 54, 76
-                code_w = max(108, 378 - time_w - subj_w - mod_w)
+                subj_w = 54
+                eth = (getattr(win, "pj", None) or {}).get(cfg.ETHOGRAM) or {}
+                fm_c = tv.fontMetrics()
+                need_code = max((fm_c.horizontalAdvance(b) + 26 for b in util.all_behaviors(eth)), default=88)
+                code_w = max(76, min(114, need_code))
+                mod_w = max(76, 378 - time_w - subj_w - code_w)
             else:
                 time_w = max(136, fm_t.horizontalAdvance("00:00.000–00:00.000") + 7)
                 subj_w, code_w, mod_w = 58, 162, 76

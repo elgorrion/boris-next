@@ -1091,12 +1091,7 @@ class ResultsSheetDialog(QDialog):
         for d in blocking + advisories:
             raw_oid = d["obs_id"]
             disp_oid = self._display_obs_id(raw_oid) if raw_oid in obs_map else raw_oid
-            details = d["details"]
-            if blind:
-                if d["issue"] == "Missing media file":
-                    details = "Media file missing (masked in Blind Mode)"
-                elif raw_oid and raw_oid in obs_map and raw_oid in details:
-                    details = details.replace(raw_oid, disp_oid)
+            details = "Media file missing (masked in Blind Mode)" if (blind and d["issue"] == "Missing media file") else d["details"]
             rows.append([d["severity"], disp_oid, d["issue"], details])
         self._last_check_data = (headers, rows)
         self._fill_table(self.tw_check, headers, rows)

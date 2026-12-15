@@ -769,6 +769,15 @@ def test_f4_f5_blind_mode_masking_and_reliability_selection_gate(qapp, tmp_path:
         missing_named = tmp_path / "obs_02_treat_unpaired.mp4"
         pj = _multi_obs_project(str(media), str(missing_named))
         pj[cfg.OBSERVATIONS]["obs_02_treat_unpaired"][cfg.FILE][cfg.PLAYER1] = [str(missing_named)]
+        pj[cfg.OBSERVATIONS]["5"] = {
+            cfg.TYPE: cfg.LIVE,
+            "date": "2026-12-15T10:00:00",
+            cfg.DESCRIPTION: "numeric id",
+            cfg.TIME_OFFSET: dec("0.000"),
+            cfg.EVENTS: [[dec("5.000"), "DogA", "Walk", "", ""]],
+            cfg.OBSERVATION_TIME_INTERVAL: [0, 0],
+            cfg.INDEPENDENT_VARIABLES: {"Group": "Treatment", "Session": "2"},
+        }
         win.load_project(str(tmp_path / "study.boris"), False, pj)
         win.studio_stage.set_blind_mode(True, seed=1)
 
@@ -786,15 +795,18 @@ def test_f4_f5_blind_mode_masking_and_reliability_selection_gate(qapp, tmp_path:
                 it = dlg.lw_observations.item(i)
                 oid = it.data(Qt.ItemDataRole.UserRole)
                 assert aliases[oid] in it.text()
-                assert oid not in it.text()
+                if len(oid) > 1:
+                    assert oid not in it.text()
 
-            # Check tab table & Copy Table mask observation IDs AND missing-media filenames
+            # Check tab table & Copy Table mask observation IDs AND missing-media filenames without corrupting timestamps
             dlg.btn_check_copy.click()
             check_tsv = QApplication.clipboard().text()
             for oid in aliases:
-                assert oid not in check_tsv
+                if len(oid) > 1:
+                    assert oid not in check_tsv
             assert "obs_02_treat_unpaired.mp4" not in check_tsv
             assert "masked in Blind Mode" in check_tsv
+            assert "5.000" in check_tsv and f"{aliases['5']}.000" not in check_tsv
             assert aliases["obs_02_treat_unpaired"] in check_tsv
 
             # Time budget ungrouped rows & Copy Table mask observation IDs
@@ -802,7 +814,8 @@ def test_f4_f5_blind_mode_masking_and_reliability_selection_gate(qapp, tmp_path:
             dlg.btn_tb_copy.click()
             tb_tsv = QApplication.clipboard().text()
             for oid in aliases:
-                assert oid not in tb_tsv
+                if len(oid) > 1:
+                    assert oid not in tb_tsv
             assert aliases["obs_01_ctrl"] in tb_tsv
 
             # Reliability dropdowns & Copy methods text mask observation IDs
@@ -819,7 +832,8 @@ def test_f4_f5_blind_mode_masking_and_reliability_selection_gate(qapp, tmp_path:
             dlg.btn_exp_copy.click()
             exp_tsv = QApplication.clipboard().text()
             for oid in aliases:
-                assert oid not in exp_tsv
+                if len(oid) > 1:
+                    assert oid not in exp_tsv
             assert "Treatment" not in exp_tsv and "Control" not in exp_tsv
             assert "Masked" in exp_tsv
             assert aliases["obs_01_ctrl"] in exp_tsv

@@ -972,18 +972,6 @@ class ModifiersMapCreatorWindow(QMainWindow):
 
         self.pixmap.load(self.bitmapFileName)
 
-        # scale image
-        """
-        if self.pixmap.size().width() > maxSize or self.pixmap.size().height() > maxSize:
-            self.pixmap = self.pixmap.scaled(maxSize, maxSize, Qt.KeepAspectRatio)
-            QMessageBox.information(
-                self,
-                cfg.programName,
-                "The bitmap was resized to %d x %d pixels\nThe original file was not modified"
-                % (self.pixmap.size().width(), self.pixmap.size().height()),
-            )
-        """
-
         self.view.setSceneRect(0, 0, self.pixmap.size().width(), self.pixmap.size().height())
         pixitem = QGraphicsPixmapItem(self.pixmap)
         pixitem.setPos(0, 0)

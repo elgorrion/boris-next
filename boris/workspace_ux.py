@@ -260,6 +260,8 @@ class InlineEventFilterBar(qtw.QWidget):
         self.setVisible(True)
         self.search_edit.setFocus()
         self.search_edit.selectAll()
+        if (ci := getattr(self._window, "coding_inspector", None)) is not None:
+            ci.refresh_events_header()
     def clear_and_close(self) -> None:
         for flag in (True, False):
             self.search_edit.blockSignals(flag)
@@ -270,6 +272,8 @@ class InlineEventFilterBar(qtw.QWidget):
         self.apply_filter()
         self.setVisible(False)
         self._window.tv_events.setFocus()
+        if (ci := getattr(self._window, "coding_inspector", None)) is not None:
+            ci.refresh_events_header()
     def eventFilter(self, receiver, event) -> bool:
         if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
             self.clear_and_close()
@@ -306,6 +310,9 @@ def update_unpaired_badge(window) -> list[int]:
     if btn is not None:
         btn.setText(f"Unpaired: {len(rows)}" if rows else "")
         btn.setVisible(bool(rows))
+    if (ci := getattr(window, "coding_inspector", None)) is not None:
+        ci.btn_events_unpaired.setText(f"⚠ Unpaired: {len(rows)}" if rows else "")
+        ci.btn_events_unpaired.setVisible(bool(rows))
     return rows
 
 def jump_next_unpaired_state(window) -> int | None:

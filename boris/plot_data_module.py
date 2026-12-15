@@ -446,20 +446,6 @@ class Plotter(QObject):
 
 
 if __name__ == "__main__":
-    """
-    arguments:
-    1 file_name
-    2 columns_to_plot (example: 1,2)
-    3 substract_first_value:True/False
-    4 interval (in seconds)
-    5 column_converter
-
-    examples:
-    python3 plot_data_module.py data_file.csv 4,6 True 60 "{4:'hhmmss_2_seconds'}"
-    python3 plot_data_module.py data_file.csv 1,2 True 60 "{1:'convert_time_ecg'}"
-
-    """
-
     file_name = sys.argv[1]
     columns_to_plot = sys.argv[2]
     substract_first_value = sys.argv[3]

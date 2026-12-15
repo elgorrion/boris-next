@@ -1649,45 +1649,41 @@ def event_type(code: str, ethogram: dict) -> str | None:
     return None
 
 
-def _fix_unpaired_state_events(ethogram: dict, events: list, fix_at_time: dec, time_increment: dec = dec(0)) -> list:
-    closing_events_to_add: list = []
-    subjects: list = [event[cfg.EVENT_SUBJECT_FIELD_IDX] for event in events]
+def _fix_unpaired_state_events(ethogram: dict, events: list, fix_at_time: dec, time_increment: dec = dec(0), *, clamp_max: bool = False) -> list:
+    closing_events_to_add, unpaired = [], []
+    note = "Event automatically added by the fix unpaired state events function"
     ethogram_behaviors: set = {ethogram[idx][cfg.BEHAVIOR_CODE] for idx in ethogram}
-
-    for subject in sorted(set(subjects)):
-        behaviors: list = [event[cfg.EVENT_BEHAVIOR_FIELD_IDX] for event in events if event[cfg.EVENT_SUBJECT_FIELD_IDX] == subject]
-
-        for behavior in sorted(set(behaviors)):
-            if (behavior in ethogram_behaviors) and (event_type(behavior, ethogram) in cfg.STATE_EVENT_TYPES):
-                lst: list = []
-                for event in events:
-                    if event[cfg.EVENT_BEHAVIOR_FIELD_IDX] != behavior or event[cfg.EVENT_SUBJECT_FIELD_IDX] != subject:
-                        continue
-                    behav_modif = [event[cfg.EVENT_BEHAVIOR_FIELD_IDX], event[cfg.EVENT_MODIFIER_FIELD_IDX]]
-                    if behav_modif in lst:
-                        lst.remove(behav_modif)
-                    else:
-                        lst.append(behav_modif)
-
-                for event in lst:
-                    last_event_time = max([fix_at_time] + [x[0] for x in closing_events_to_add])
-                    closing_events_to_add.append(
-                        [
-                            last_event_time + time_increment,
-                            subject,
-                            behavior,
-                            event[1],  # modifiers
-                            "Event automatically added by the fix unpaired state events function",
-                            cfg.NA,  # frame index
-                        ]
-                    )
-
+    for subject in sorted({e[cfg.EVENT_SUBJECT_FIELD_IDX] for e in events}):
+        for behavior in sorted({e[cfg.EVENT_BEHAVIOR_FIELD_IDX] for e in events if e[cfg.EVENT_SUBJECT_FIELD_IDX] == subject}):
+            if behavior not in ethogram_behaviors or event_type(behavior, ethogram) not in cfg.STATE_EVENT_TYPES:
+                continue
+            starts: dict[str, dec] = {}
+            for event in events:
+                if event[cfg.EVENT_BEHAVIOR_FIELD_IDX] == behavior and event[cfg.EVENT_SUBJECT_FIELD_IDX] == subject:
+                    mod = event[cfg.EVENT_MODIFIER_FIELD_IDX]
+                    starts.pop(mod) if mod in starts else starts.__setitem__(mod, event[cfg.EVENT_TIME_FIELD_IDX])
+            unpaired.extend((subject, behavior, mod, start_t) for mod, start_t in starts.items())
+    if clamp_max and unpaired:
+        step = abs(time_increment) if time_increment else dec("0.001")
+        ordered = sorted(unpaired, key=lambda u: (u[3] if isinstance(u[3], dec) and not u[3].is_nan() else dec(0), u[0], u[1], u[2]))
+        n = len(ordered)
+        for i, (subject, behavior, mod, start_t) in enumerate(ordered):
+            if isinstance(start_t, dec) and not start_t.is_nan() and start_t >= fix_at_time:
+                continue
+            ts = fix_at_time - step * (n - 1 - i)
+            if isinstance(start_t, dec) and not start_t.is_nan() and ts <= start_t:
+                ts = min(fix_at_time, start_t + step)
+            closing_events_to_add.append([ts, subject, behavior, mod, note, cfg.NA])
+        return closing_events_to_add
+    for subject, behavior, mod, _start_t in unpaired:
+        last_t = max([fix_at_time] + [x[0] for x in closing_events_to_add])
+        closing_events_to_add.append([last_t + time_increment, subject, behavior, mod, note, cfg.NA])
     return closing_events_to_add
 
 
-def fix_unpaired_state_events(ethogram: dict, observation: dict, fix_at_time: dec) -> list:
+def fix_unpaired_state_events(ethogram: dict, observation: dict, fix_at_time: dec, *, clamp_max: bool = False) -> list:
     """Fix unpaired state events in observation."""
-    return _fix_unpaired_state_events(ethogram, observation[cfg.EVENTS], fix_at_time, dec("0.001"))
+    return _fix_unpaired_state_events(ethogram, observation[cfg.EVENTS], fix_at_time, dec("0.001"), clamp_max=clamp_max)
 
 
 def fix_unpaired_state_events2(ethogram: dict, events: list, fix_at_time: dec) -> list:

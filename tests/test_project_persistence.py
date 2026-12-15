@@ -1071,35 +1071,27 @@ def test_r2_b_close_event_unpaired_return_and_fix_before_save(qapp, tmp_path: Pa
         with event_undo.capture_deltas(win, store, "dummy"):
             store.insert([dec("2.000"), "Alice", "Call", "", "live_pt"], keep_sorted=True)
 
-        class _FakeResultsDialog:
-            def __init__(self, rc: int) -> None:
-                self._rc = rc
-                self.ptText = MagicMock()
-                self.pb1, self.pb2, self.pb3 = MagicMock(), MagicMock(), MagicMock()
-
-            def setWindowTitle(self, _t: str) -> None:
-                pass
+        class _FakeOpenStatesDialog:
+            def __init__(self, choice: str, rc: int) -> None:
+                self.choice, self._rc = choice, rc
 
             def exec(self) -> int:
                 return self._rc
 
-        # (1) Return to observation (exit code 2) rejects close and keeps active observation + undo stack
+        # (1) Cancel rejects close and keeps active observation + undo stack
         ev_ret = QCloseEvent()
-        with patch.object(core.observation_operations.dialog, "Results_dialog_exit_code", return_value=_FakeResultsDialog(2)):
+        with patch.object(core.observation_operations, "OpenStatesCloseDialog", return_value=_FakeOpenStatesDialog("cancel", 0)):
             win.closeEvent(ev_ret)
         assert not ev_ret.isAccepted()
         assert win.observationId == OBS_ID
         assert win.event_store is store
         assert win.undo_stack.count() == 1
 
-        # (2) Fix unpaired state events (exit code 3) runs BEFORE Save so Save commits the fixed row
-        fake_ask = MagicMock()
-        fake_ask.exec_.return_value = 1
-        fake_ask.time_widget.get_time.return_value = dec("5.000")
+        # (2) Stop at last event runs BEFORE Save (with zero Ask_time modal) so Save commits the fixed row
         ev_fix = QCloseEvent()
         with (
-            patch.object(core.observation_operations.dialog, "Results_dialog_exit_code", return_value=_FakeResultsDialog(3)),
-            patch.object(core.dialog, "Ask_time", return_value=fake_ask),
+            patch.object(core.observation_operations, "OpenStatesCloseDialog", return_value=_FakeOpenStatesDialog("last", 1)),
+            patch.object(core.dialog, "Ask_time", side_effect=AssertionError("Ask_time must not open")),
             patch.object(core.dialog, "MessageDialog", return_value=cfg.SAVE),
             patch.object(core.config_file, "save"),
             patch.object(win, "check_project_integrity_open_save"),

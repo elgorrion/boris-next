@@ -39,37 +39,19 @@ def check_state_events(self, mode: str = "all") -> None:
     """
 
     tot_out = ""
-    if mode == "current":
-        if self.observationId:
-            _, msg = project_functions.check_state_events_obs(
-                self.observationId,
-                self.pj[cfg.ETHOGRAM],
-                self.pj[cfg.OBSERVATIONS][self.observationId],
-                self.config_param["time_format"],
-            )
-            tot_out = f"Observation: <strong>{self.observationId}</strong><br>{msg}<br><br>"
+    if mode == "current" and self.observationId:
+        _, msg = project_functions.check_state_events_obs(self.observationId, self.pj[cfg.ETHOGRAM], self.pj[cfg.OBSERVATIONS][self.observationId], self.config_param["time_format"])
+        tot_out = f"Observation: <strong>{self.observationId}</strong><br>{msg}<br><br>"
 
     if mode == "all":
         if not self.pj[cfg.OBSERVATIONS]:
-            QMessageBox.warning(
-                self,
-                cfg.programName,
-                "The project does not contain any observation",
-                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
-                QMessageBox.StandardButton.NoButton,
-            )
+            QMessageBox.warning(self, cfg.programName, "The project does not contain any observation")
             return
-
-        # ask user observations to analyze
         _, selectedObservations = select_observations.select_observations2(self, mode=cfg.MULTIPLE, windows_title="")
         if not selectedObservations:
             return
-
         for obsId in sorted(selectedObservations):
-            r, msg = project_functions.check_state_events_obs(
-                obsId, self.pj[cfg.ETHOGRAM], self.pj[cfg.OBSERVATIONS][obsId], self.config_param["time_format"]
-            )
-
+            _, msg = project_functions.check_state_events_obs(obsId, self.pj[cfg.ETHOGRAM], self.pj[cfg.OBSERVATIONS][obsId], self.config_param["time_format"])
             tot_out += f"<strong>{obsId}</strong><br>{msg}<br>"
 
     results = dialog.Results_dialog()
@@ -80,55 +62,56 @@ def check_state_events(self, mode: str = "all") -> None:
     results.exec_()
 
 
-def fix_unpaired_events(self, silent_mode: bool = False):
+def fix_unpaired_events(self, silent_mode: bool = False, fix_at_time: dec | None = None):
     """
     fix unpaired state events
     """
 
     if self.observationId:
-        r, msg = project_functions.check_state_events_obs(
+        _, msg = project_functions.check_state_events_obs(
             self.observationId, self.pj[cfg.ETHOGRAM], self.pj[cfg.OBSERVATIONS][self.observationId]
         )
         if not silent_mode and "not PAIRED" not in msg:
-            QMessageBox.information(
-                None,
-                cfg.programName,
-                "All state events are already paired",
-                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
-                QMessageBox.StandardButton.NoButton,
-            )
+            QMessageBox.information(None, cfg.programName, "All state events are already paired")
             return
 
-        w = dialog.Ask_time(0)
-        w.setWindowTitle("Fix UNPAIRED state events")
-        w.label.setText("Fix UNPAIRED events at time:")
-        if self.config_param["time_format"] == cfg.S:
-            w.time_widget.rb_seconds.setChecked(True)
-            w.time_widget.le_seconds.setFocus()
-        if self.config_param["time_format"] == cfg.HHMMSS:
-            w.time_widget.rb_time.setChecked(True)
+        explicit_time = fix_at_time is not None
+        if not explicit_time:
+            w = dialog.Ask_time(0)
+            w.setWindowTitle("Fix UNPAIRED state events")
+            w.label.setText("Fix UNPAIRED events at time:")
+            if self.config_param["time_format"] == cfg.S:
+                w.time_widget.rb_seconds.setChecked(True)
+                w.time_widget.le_seconds.setFocus()
+            if self.config_param["time_format"] == cfg.HHMMSS:
+                w.time_widget.rb_time.setChecked(True)
 
-        if not w.exec_():
-            return
+            if not w.exec_():
+                return
 
-        fix_at_time = w.time_widget.get_time()
-        if fix_at_time.is_nan():
-            QMessageBox.warning(
-                self,
-                cfg.programName,
-                ("Select a time format"),
-            )
-            return
+            fix_at_time = w.time_widget.get_time()
+            if fix_at_time.is_nan():
+                QMessageBox.warning(self, cfg.programName, "Select a time format")
+                return
+        else:
+            fix_at_time = fix_at_time if isinstance(fix_at_time, dec) else dec(str(fix_at_time))
+            if fix_at_time.is_nan():
+                return
 
         events_to_add = project_functions.fix_unpaired_state_events(
             self.pj[cfg.ETHOGRAM],
             self.pj[cfg.OBSERVATIONS][self.observationId],
-            fix_at_time - dec("0.001"),
+            fix_at_time if explicit_time else (fix_at_time - dec("0.001")),
+            clamp_max=explicit_time,
         )
 
         if events_to_add:
             # determine the new frame index
-            if (self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.MEDIA) and self.playerType == cfg.MEDIA:
+            if (
+                self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.MEDIA
+                and self.playerType == cfg.MEDIA
+                and getattr(self, "dw_player", None)
+            ):
                 mem_time = self.getLaps()
                 for event in events_to_add:
                     if not self.seek_mediaplayer(event[0]):
@@ -159,7 +142,7 @@ def fix_unpaired_events(self, silent_mode: bool = False):
         # check if state events are paired
         out: str = ""
         for obs_id in selected_observations:
-            r, msg = project_functions.check_state_events_obs(obs_id, self.pj[cfg.ETHOGRAM], self.pj[cfg.OBSERVATIONS][obs_id])
+            _, msg = project_functions.check_state_events_obs(obs_id, self.pj[cfg.ETHOGRAM], self.pj[cfg.OBSERVATIONS][obs_id])
             if "NOT PAIRED" in msg.upper():
                 # determine max time of events
                 fix_at_time = max(x[0] for x in self.pj[cfg.OBSERVATIONS][obs_id][cfg.EVENTS])
@@ -173,7 +156,7 @@ def fix_unpaired_events(self, silent_mode: bool = False):
                     store.insert_many(events_to_add)
 
                     # check if modified obs if fixed
-                    r, msg = project_functions.check_state_events_obs(obs_id, self.pj[cfg.ETHOGRAM], self.pj[cfg.OBSERVATIONS][obs_id])
+                    _, msg = project_functions.check_state_events_obs(obs_id, self.pj[cfg.ETHOGRAM], self.pj[cfg.OBSERVATIONS][obs_id])
                     if "NOT PAIRED" in msg.upper():
                         out += f"The observation <b>{obs_id}</b> can not be automatically fixed.<br><br>"
                         store.replace_all(events_backup)
@@ -192,10 +175,4 @@ def fix_unpaired_events(self, silent_mode: bool = False):
             self.results.pbCancel.setVisible(True)
             self.results.exec_()
         else:
-            QMessageBox.information(
-                None,
-                cfg.programName,
-                "All state events are already paired",
-                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
-                QMessageBox.StandardButton.NoButton,
-            )
+            QMessageBox.information(None, cfg.programName, "All state events are already paired")

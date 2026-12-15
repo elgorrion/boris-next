@@ -16,8 +16,8 @@ from PySide6 import QtWidgets as qtw
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont, QIcon, QKeySequence, QPixmap
 
+from . import coding_inspector, gui_utilities, menu_options, project_functions, theme, timeline_widget
 from . import config as cfg
-from . import gui_utilities, menu_options, project_functions, theme, timeline_widget
 from . import utilities as util
 
 PAGE_WELCOME, PAGE_HUB, PAGE_STUDIO = 0, 1, 2
@@ -145,6 +145,8 @@ class StudioStage(qtw.QStackedWidget):
         self._blind_project_sig: tuple[str, ...] = ()
         self._replay_stop_at: float | None = None
         self._pre_slowmo_rate, self._img_zoom_idx, self._save_state, self._last_saved_ts = 1.0, 0, "idle", 0.0
+        self._audio_loader: Any = None
+        self._audio_enabled, self._audio_loaded_path = False, ""
         self._save_age_timer = QTimer(self)
         self._save_age_timer.setInterval(5000)
         self._save_age_timer.timeout.connect(self._refresh_save_pill_text)
@@ -157,7 +159,11 @@ class StudioStage(qtw.QStackedWidget):
         window.blind_mode_enabled = False
         if (pers := getattr(window, "persistence", None)) is not None and hasattr(pers, "save_state_changed"):
             pers.save_state_changed.connect(self.on_save_state_changed)
-        window.destroyed.connect(self._save_age_timer.stop)
+        window.destroyed.connect(self._on_window_destroyed)
+
+    def _on_window_destroyed(self) -> None:
+        self._save_age_timer.stop()
+        self.cancel_audio_loader()
 
     # --- Page 0: Welcome ---
     def _build_welcome_page(self) -> None:
@@ -398,24 +404,30 @@ class StudioStage(qtw.QStackedWidget):
     def _build_studio_page(self) -> None:
         self.page_studio = qtw.QWidget(self, objectName="studioPage")
         self.studio_stack = qtw.QStackedWidget(self.page_studio)
+        self.active_states_bar = coding_inspector.ActiveStatesBar(self.page_studio)
         _box(qtw.QVBoxLayout, self.page_studio, spacing=0).addWidget(self.studio_stack, 1)
         self._build_media_subpage()
         self._build_live_subpage()
         self._build_images_subpage()
         self._build_viewer_subpage()
+        self._media_states_slot.addWidget(self.active_states_bar)
         self.addWidget(self.page_studio)
 
     def _build_media_subpage(self) -> None:
         self.page_media = qtw.QWidget(self.studio_stack)
         mlay = _box(qtw.QVBoxLayout, self.page_media, spacing=0)
-        self.media_stage = qtw.QWidget(self.page_media, objectName="studioMediaStage")
+        self.media_splitter = qtw.QSplitter(Qt.Orientation.Vertical, self.page_media)
+        self.media_splitter.setObjectName("studioMediaSplitter")
+        media_top = qtw.QWidget(self.media_splitter)
+        t_outer = _box(qtw.QVBoxLayout, media_top, spacing=0)
+        self.media_stage = qtw.QWidget(media_top, objectName="studioMediaStage")
         self.media_stage.setSizePolicy(qtw.QSizePolicy.Policy.Expanding, qtw.QSizePolicy.Policy.Expanding)
         self.media_grid = qtw.QGridLayout(self.media_stage)
         self.media_grid.setContentsMargins(4, 4, 4, 4)
         self.media_grid.setSpacing(4)
-        mlay.addWidget(self.media_stage, 1)
+        t_outer.addWidget(self.media_stage, 1)
 
-        self.transport_bar = qtw.QWidget(self.page_media, objectName="studioTransportBar")
+        self.transport_bar = qtw.QWidget(media_top, objectName="studioTransportBar")
         tlay = _box(qtw.QVBoxLayout, self.transport_bar, (8, 4, 8, 6), 4)
         self.scrub_layout = _box(qtw.QHBoxLayout, spacing=0)
         tlay.addLayout(self.scrub_layout)
@@ -450,6 +462,8 @@ class StudioStage(qtw.QStackedWidget):
         self.btn_zoom = _tbtn("1×", "Cycle video zoom (1× / 2× / 3×)", self.cycle_zoom)
         self.btn_offset = _tbtn("Offset", "Adjust multi-camera player time offsets", self._open_player_offset)
         self.btn_offset.setVisible(False)
+        self.btn_timeline = _tbtn("Timeline", "Show or hide bottom timeline strip", self.toggle_media_timeline, checkable=True)
+        self.btn_timeline.setChecked(True)
         self.btn_snapshot = _tbtn("Snap", "Save video snapshot", self._take_snapshot)
         self.btn_mute = _tbtn("Mute", "Toggle mute on active player", self._toggle_active_mute)
 
@@ -460,7 +474,24 @@ class StudioStage(qtw.QStackedWidget):
         self.sl_volume.sliderMoved.connect(self._on_volume_slider_moved)
         ctrl.addWidget(self.sl_volume)
         tlay.addLayout(ctrl)
-        mlay.addWidget(self.transport_bar, 0)
+        t_outer.addWidget(self.transport_bar, 0)
+        self._media_states_slot = _box(qtw.QVBoxLayout, spacing=0)
+        t_outer.addLayout(self._media_states_slot)
+
+        self.media_timeline = timeline_widget.TimelineWidget(self.media_splitter)
+        self.media_timeline.setObjectName("studioMediaTimeline")
+        self.media_timeline.setMinimumHeight(140)
+        self.media_timeline.observation_type = cfg.MEDIA
+        if hasattr(self._win, "signal_from_widget"):
+            self.media_timeline.sendEvent.connect(self._win.signal_from_widget)
+        self.media_timeline.audioToggled.connect(self.toggle_media_audio)
+        for w in (media_top, self.media_timeline):
+            self.media_splitter.addWidget(w)
+        self.media_splitter.setCollapsible(1, True)
+        self.media_splitter.setStretchFactor(0, 4)
+        self.media_splitter.setStretchFactor(1, 1)
+        self.media_splitter.setSizes([835, 145])
+        mlay.addWidget(self.media_splitter, 1)
         self.studio_stack.addWidget(self.page_media)
 
     def _build_live_subpage(self) -> None:
@@ -487,7 +518,10 @@ class StudioStage(qtw.QStackedWidget):
         outer.addStretch(1)
         outer.addLayout(row)
         outer.addStretch(1)
+        self._live_states_slot = _box(qtw.QVBoxLayout, spacing=0)
+        outer.addLayout(self._live_states_slot)
         self.live_timeline = timeline_widget.TimelineWidget(self.page_live)
+        self.live_timeline.btn_audio.setVisible(False)
         self.live_timeline.setObjectName("studioLiveTimeline")
         self.live_timeline.setMinimumHeight(140)
         self.live_timeline.setMaximumHeight(240)
@@ -858,9 +892,106 @@ class StudioStage(qtw.QStackedWidget):
                 self.sl_volume.blockSignals(False)
             self.sync_zoom()
 
+    # --- Embedded Media Timeline & On-Demand AudioPeakLoader ---
+    def toggle_media_timeline(self, visible: bool | None = None) -> None:
+        show = (not self.media_timeline.isVisible()) if visible is None else bool(visible)
+        self.media_timeline.setVisible(show)
+        self.btn_timeline.blockSignals(True)
+        self.btn_timeline.setChecked(show)
+        self.btn_timeline.blockSignals(False)
+        if show:
+            self.sync_media_timeline(force=True)
+    def cancel_audio_loader(self) -> None:
+        if self._audio_loader is not None:
+            with contextlib.suppress(RuntimeError):
+                self._audio_loader.cancel()
+        self._audio_loaded_path = ""
+        self.media_timeline.set_audio_pyramid(None)
+        self.media_timeline.set_audio_peaks(None, None, 0.0)
+    def _set_audio_btn_checked(self, checked: bool, tooltip: str = "") -> None:
+        self._audio_enabled = checked
+        self.media_timeline.btn_audio.blockSignals(True)
+        self.media_timeline.btn_audio.setChecked(checked)
+        if tooltip:
+            self.media_timeline.btn_audio.setToolTip(tooltip)
+        self.media_timeline.btn_audio.blockSignals(False)
+    def toggle_media_audio(self, enabled: bool) -> None:
+        self._audio_enabled = bool(enabled)
+        if not self._audio_enabled:
+            self.cancel_audio_loader()
+            return self._set_audio_btn_checked(False, "Show or hide audio waveform strip")
+        self.sync_media_audio()
+    def _on_audio_peaks(self, pyramid: Any) -> None:
+        if not self._audio_enabled:
+            return
+        if (p_path := getattr(pyramid, "media_path", "")) and self._audio_loaded_path and p_path != self._audio_loaded_path:
+            return
+        win = self._win
+        off = None
+        if getattr(win, "observationId", "") and getattr(win, "dw_player", None):
+            base = float((win.pj or {}).get(cfg.OBSERVATIONS, {}).get(win.observationId, {}).get(cfg.TIME_OFFSET, 0) or 0)
+            p_idx, cumul = getattr(win.dw_player[0].player, "playlist_pos", 0) or 0, getattr(win.dw_player[0], "cumul_media_durations_sec", None) or ()
+            off = base + (float(cumul[p_idx]) if 0 <= p_idx < len(cumul) else 0.0)
+        self.media_timeline.set_audio_pyramid(pyramid, self._audio_loaded_path, start_time_s=off)
+        self.media_timeline.btn_audio.setToolTip(f"Audio waveform active ({Path(self._audio_loaded_path).name})")
+    def _on_audio_failed(self, message: str) -> None:
+        msg = f"Audio waveform unavailable: {message}"
+        self.cancel_audio_loader()
+        self._set_audio_btn_checked(False, msg)
+        if hasattr(self._win, "statusbar"):
+            self._win.statusbar.showMessage(msg, 5000)
+    def sync_media_audio(self) -> None:
+        win = self._win
+        if not self._audio_enabled or getattr(win, "playerType", "") != cfg.MEDIA or not getattr(win, "dw_player", None):
+            return self.cancel_audio_loader() if not self._audio_enabled else None
+        media_path = win.current_media_path(0)[1] if hasattr(win, "current_media_path") else ""
+        if not media_path or not Path(media_path).is_file():
+            return self._on_audio_failed("media file not found")
+        has_audio_map = (win.pj or {}).get(cfg.OBSERVATIONS, {}).get(getattr(win, "observationId", ""), {}).get(cfg.MEDIA_INFO, {}).get(cfg.HAS_AUDIO, {})
+        if media_path in has_audio_map and not has_audio_map[media_path]:
+            return self._on_audio_failed("no audio stream in current media file")
+        if media_path == self._audio_loaded_path and getattr(self.media_timeline, "_audio_pyramid", None) is not None:
+            return
+        self.media_timeline.set_audio_pyramid(None, "")
+        self._audio_loaded_path = media_path
+        ff_bin = getattr(win, "ffmpeg_bin", "") or (found if (found_ok := util.check_ffmpeg_path())[0] and (found := found_ok[1]) else "")
+        self.media_timeline.btn_audio.setToolTip("Loading audio waveform peaks…")
+        if self._audio_loader is None:
+            from . import audio_stream
+
+            self._audio_loader = audio_stream.AudioPeakLoader(self)
+            self._audio_loader.peaks_updated.connect(self._on_audio_peaks)
+            self._audio_loader.finished.connect(self._on_audio_peaks)
+            self._audio_loader.failed.connect(self._on_audio_failed)
+        self._audio_loader.start(media_path, ff_bin, cache_dir=win._audio_cache_dir() if hasattr(win, "_audio_cache_dir") else None)
+    def _configure_timeline(self, tl: timeline_widget.TimelineWidget, eth: dict[str, Any]) -> None:
+        tl.state_events_list = util.state_behavior_codes(eth)
+        tl.behav_color = coding_inspector.behavior_colors(eth)
+        if hasattr(self._win, "_bind_timeline_widget") and getattr(tl, "event_store", None) is not getattr(self._win, "event_store", None):
+            self._win._bind_timeline_widget(tl)
+    def sync_media_timeline(self, current_time: float | dec | None = None, *, force: bool = False) -> None:
+        win = self._win
+        if getattr(win, "playerType", "") != cfg.MEDIA or not getattr(win, "observationId", ""):
+            return
+        pj = getattr(win, "pj", None) or {}
+        obs = pj.get(cfg.OBSERVATIONS, {}).get(win.observationId, {})
+        self._configure_timeline(self.media_timeline, pj.get(cfg.ETHOGRAM, {}))
+        self.media_timeline.set_media_duration(_obs_duration_seconds(obs))
+        if current_time is None and hasattr(win, "getLaps") and getattr(win, "dw_player", None) and not (cur := win.getLaps()).is_nan():
+            current_time = cur + dec(str(obs.get(cfg.TIME_OFFSET, 0) or 0))
+        if current_time is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                if not math.isnan(t_val := float(current_time)):
+                    self.media_timeline.plot_events(t_val, force)
+        if self._audio_enabled and getattr(win, "dw_player", None) and hasattr(win, "current_media_path") and (cm := win.current_media_path(0)[1]) and cm != self._audio_loaded_path:
+            self.sync_media_audio()
+
     def sync_media_time(self, cur_s: float | dec | None, dur_s: float | dec | None, frame_idx: int | str) -> None:
         frame_txt = f"#{frame_idx}" if frame_idx not in (None, "", cfg.NA) else "#0"
         self.lb_studio_timecode.setText(f"{format_timecode_ms(cur_s)} / {format_timecode_ms(dur_s)} · {frame_txt}")
+        if dur_s is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                self.media_timeline.set_media_duration(float(dur_s))
         if self._replay_stop_at is not None and cur_s is not None:
             try:
                 if float(cur_s) >= self._replay_stop_at:
@@ -886,17 +1017,7 @@ class StudioStage(qtw.QStackedWidget):
         else:
             self.lb_live_scan.setVisible(False)
         if getattr(win, "observationId", "") and hasattr(win, "_bind_timeline_widget"):
-            ethogram = pj.get(cfg.ETHOGRAM, {})
-            self.live_timeline.state_events_list = util.state_behavior_codes(ethogram)
-            self.live_timeline.behav_color = {
-                b: (
-                    c if (c := util.behavior_user_color(ethogram, b)) is not None
-                    else cfg.BEHAVIORS_PLOT_COLORS[i % len(cfg.BEHAVIORS_PLOT_COLORS)]
-                )
-                for i, b in enumerate(util.all_behaviors(ethogram))
-            }
-            if getattr(self.live_timeline, "event_store", None) is not getattr(win, "event_store", None):
-                win._bind_timeline_widget(self.live_timeline)
+            self._configure_timeline(self.live_timeline, pj.get(cfg.ETHOGRAM, {}))
             t_cur = float((cur if cur_valid else dec(0)) + dec(obs.get(cfg.TIME_OFFSET, 0)))
             self.live_timeline.plot_events(t_cur, True)
 
@@ -915,22 +1036,29 @@ class StudioStage(qtw.QStackedWidget):
                 parts.append(Path(imgs[idx]).name)
         self.lb_images_info.setText(" · ".join(parts))
 
+    def _reset_studio_session(self, w: Any) -> None:
+        self.live_timeline.set_event_store(None)
+        self.media_timeline.set_event_store(None)
+        self.cancel_audio_loader()
+        self._set_audio_btn_checked(False, "Show or hide audio waveform strip")
+        self.active_states_bar.clear_states()
+        if (ci := getattr(w, "coding_inspector", None)) is not None:
+            ci.on_observation_closed()
+        self.release_players()
+        self.unmount_video_slider()
+
     def sync_state(self, win: Any = None) -> None:
         w = self._win if win is None else win
         if hasattr(w, "w_logo"):
             w.w_logo.setVisible(False)
         if not getattr(w, "project", False):
-            self.live_timeline.set_event_store(None)
+            self._reset_studio_session(w)
             self.set_blind_mode(False)
-            self.release_players()
-            self.unmount_video_slider()
             self.refresh_recent_projects()
             self.setCurrentIndex(PAGE_WELCOME)
             return
         if not getattr(w, "observationId", ""):
-            self.live_timeline.set_event_store(None)
-            self.release_players()
-            self.unmount_video_slider()
+            self._reset_studio_session(w)
             for d in (w.dwEthogram, w.dwSubjects, w.dwEvents, w.dw_info):
                 d.setVisible(False)
             self.refresh_hub()
@@ -940,17 +1068,28 @@ class StudioStage(qtw.QStackedWidget):
         ptype = getattr(w, "playerType", "")
         if ptype != cfg.LIVE:
             self.live_timeline.set_event_store(None)
+        if ptype != cfg.MEDIA:
+            self.media_timeline.set_event_store(None)
+            self.cancel_audio_loader()
+            self._set_audio_btn_checked(False, "Show or hide audio waveform strip")
         if ptype == cfg.MEDIA:
+            self._media_states_slot.addWidget(self.active_states_bar)
             self.studio_stack.setCurrentIndex(STUDIO_MEDIA)
             self.sync_play_state()
             self.sync_play_rate()
             self.sync_active_player()
+            self.sync_media_timeline(force=True)
         elif ptype == cfg.LIVE:
+            self._live_states_slot.addWidget(self.active_states_bar)
             self.studio_stack.setCurrentIndex(STUDIO_LIVE)
             self.sync_live_state()
         elif ptype == cfg.IMAGES:
+            self.active_states_bar.clear_states()
             self.studio_stack.setCurrentIndex(STUDIO_IMAGES)
             self.sync_images_state()
         else:
+            self.active_states_bar.clear_states()
             self.studio_stack.setCurrentIndex(STUDIO_VIEWER)
             self.lb_viewer_info.setText(f"View-only mode — {self.blind_label_for(w.observationId)}")
+        if (ci := getattr(w, "coding_inspector", None)) is not None:
+            ci.on_observation_loaded()

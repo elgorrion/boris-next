@@ -39,12 +39,18 @@ from PySide6.QtGui import QFont, QIcon, QTextCursor
 from PySide6.QtWidgets import (
     QComboBox,
     QDateTimeEdit,
+    QDialog,
     QDockWidget,
     QFileDialog,
+    QHBoxLayout,
+    QLabel,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
     QSlider,
     QTableWidgetItem,
+    QVBoxLayout,
 )
 
 from . import async_workers, dialog, event_undo, gui_utilities, menu_options, project_functions, select_modifiers, theme
@@ -213,34 +219,73 @@ def _shutdown_mpv_player(player, player_number: int, release_video_output=None) 
         logger.warning(f"Error terminating media player #{player_number}: {exc}")
 
 
+def _obs_end_of_media_time(self, obs: dict) -> dec | None:
+    if self.playerType != cfg.MEDIA:
+        return None
+    dur_s = dec(sum(self.dw_player[0].media_durations)) / dec(1000) if (getattr(self, "dw_player", None) and getattr(self.dw_player[0], "media_durations", None)) else dec(0)
+    if dur_s <= 0:
+        lengths = obs.get(cfg.MEDIA_INFO, {}).get(cfg.LENGTH, {})
+        dur_s = sum((dec(str(lengths.get(fp, 0) or 0)) for fp in obs.get(cfg.FILE, {}).get(cfg.PLAYER1, [])), dec(0))
+    return (dur_s + dec(str(obs.get(cfg.TIME_OFFSET, 0) or 0))).quantize(dec("0.001")) if dur_s > 0 else None
+
+
+class OpenStatesCloseDialog(QDialog):
+    """Single-dialog guard for closing an observation that still has open state behaviors."""
+
+    def __init__(self, msg_html: str, *, can_stop_last: bool, can_stop_end: bool, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("openStatesGuardDialog")
+        self.setWindowTitle(f"{cfg.programName} - Open state behaviors")
+        self.choice, lay = "cancel", QVBoxLayout(self)
+        lay.addWidget(QLabel("The current observation still has open (unpaired) state behavior(s):", self))
+        txt = QPlainTextEdit(self, readOnly=True)
+        txt.appendHtml(msg_html)
+        txt.setMinimumSize(460, 140)
+        lay.addWidget(txt)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        for attr, label, key, vis, default in (
+            ("btn_stop_last", "Stop at last event", "last", can_stop_last, False),
+            ("btn_stop_end", "Stop at end of media", "end", can_stop_end, False),
+            ("btn_leave_open", "Leave open", "leave", True, False),
+            ("btn_cancel", "Cancel", "cancel", True, True),
+        ):
+            btn = QPushButton(label, self, objectName=f"btn_open_states_{key}", visible=vis, default=default)
+            btn.clicked.connect(lambda _c=False, k=key: (setattr(self, "choice", k), self.accept() if k != "cancel" else self.reject()))
+            setattr(self, attr, btn)
+            row.addWidget(btn)
+        lay.addLayout(row)
+
+
+def _can_stop_unpaired_at(ethogram: dict, obs: dict, target_t: dec | None) -> bool:
+    """Return True if every unpaired state start has a valid stop interval (start, target_t]."""
+    if target_t is None or target_t.is_nan():
+        return False
+    unpaired = project_functions._fix_unpaired_state_events(ethogram, obs.get(cfg.EVENTS, []), target_t, dec("0.001"), clamp_max=False)
+    clamped = project_functions._fix_unpaired_state_events(ethogram, obs.get(cfg.EVENTS, []), target_t, dec("0.001"), clamp_max=True)
+    return bool(unpaired) and len(clamped) == len(unpaired)
+
+
 def check_unpaired_before_close_observation(self) -> bool:
-    """Check unpaired state events before closing observation; return False to return to observation."""
-    flag_ok, msg = project_functions.check_state_events_obs(
-        self.observationId,
-        self.pj[cfg.ETHOGRAM],
-        self.pj[cfg.OBSERVATIONS][self.observationId],
-        time_format=cfg.HHMMSS,
-    )
+    """Check unpaired state events before closing observation; return False to stay in observation."""
+    obs = self.pj[cfg.OBSERVATIONS][self.observationId]
+    flag_ok, msg = project_functions.check_state_events_obs(self.observationId, self.pj[cfg.ETHOGRAM], obs, time_format=cfg.HHMMSS)
     if flag_ok:
         return True
-    out = f"The current observation has state event(s) that are not PAIRED:<br><br>{msg}"
-    results = dialog.Results_dialog_exit_code()
-    results.setWindowTitle(f"{cfg.programName} - Check selected observations")
-    results.ptText.setReadOnly(True)
-    results.ptText.appendHtml(out)
-    results.pb1.setText("Close observation")
-    results.pb2.setText("Return to observation")
-    if self.playerType == cfg.IMAGES:
-        results.pb3.setVisible(False)
-    else:
-        results.pb3.setText("Fix unpaired state events")
-    r = results.exec()
-    if r == 2:  # Return to observation
+    valid_times = [dec(str(e[0])) for e in obs.get(cfg.EVENTS, ()) if e and not dec(str(e[0])).is_nan()]
+    last_t, end_t = (max(valid_times) if valid_times else None), _obs_end_of_media_time(self, obs)
+    can_stop_end = _can_stop_unpaired_at(self.pj[cfg.ETHOGRAM], obs, end_t)
+    dlg = OpenStatesCloseDialog(msg, can_stop_last=self.playerType != cfg.IMAGES and last_t is not None, can_stop_end=can_stop_end, parent=self if isinstance(self, QMainWindow) else None)
+    if not dlg.exec() or dlg.choice == "cancel":
         return False
-    if r == 3:  # Fix unpaired state events
+    if dlg.choice in ("last", "end"):
         from . import state_events
 
-        state_events.fix_unpaired_events(self, silent_mode=True)
+        target_t = (last_t + dec("0.001")) if (dlg.choice == "last" and last_t is not None) else end_t
+        if dlg.choice == "end" and not can_stop_end:
+            return False
+        if target_t is not None:
+            state_events.fix_unpaired_events(self, silent_mode=True, fix_at_time=target_t.quantize(dec("0.001")))
     return True
 
 
@@ -1954,7 +1999,7 @@ def initialize_new_media_observation(self) -> bool:
     if first_layout:
         if getattr(self, "studio_stage", None) is not None:
             self.dw_info.setVisible(False)
-            self.resizeDocks([self.dwEthogram, self.dwEvents], [320, 380], Qt.Orientation.Horizontal)
+            self.resizeDocks([self.dwEthogram, self.dwEvents], [355, 375], Qt.Orientation.Horizontal)
         self.saved_state = self.saveState()
         self.restoreState(self.saved_state)
     else:

@@ -85,6 +85,7 @@ _ACTION_ICONS: tuple[tuple[str, str], ...] = (
     ("actionNext", "next"), ("actionSnapshot", "snapshot"), ("actionFrame_backward", "frame_backward"),
     ("actionFrame_forward", "frame_forward"), ("actionCloseObs", "close_observation"),
     # Analysis & views
+    ("actionResults", "time_budget"),
     ("actionTime_budget", "time_budget"), ("actionCurrent_Time_Budget", "time_budget"),
     ("actionPlot_events2", "plot_events"), ("actionPlot_current_observation", "plot_events"),
     ("actionPlot_events_in_real_time", "plot_real_time"), ("actionBehavior_bar_plot", "plot_time_budget"),

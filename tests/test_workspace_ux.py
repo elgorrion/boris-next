@@ -352,13 +352,24 @@ def test_non_modal_modifier_popover_keyboard_flow_zero_modal_exec(qapp, monkeypa
 def test_inline_filter_preserves_ctrl_f_and_slash_shortcut_rules(qapp, tmp_path, monkeypatch):
     win = _make_window(qapp, tmp_path, monkeypatch)
     try:
-        # CRITICAL: Ctrl+F stays strictly bound to actionJumpForward
+        # Standard OS keymap is default: Ctrl+O/N/S/Q standard OS, Ctrl+F inline filter, Alt+Right jump forward
+        assert win.actionOpen_project.shortcut() == QKeySequence("Ctrl+O")
+        assert win.actionNew_project.shortcut() == QKeySequence("Ctrl+N")
+        assert win.actionSave_project.shortcut() == QKeySequence("Ctrl+S")
+        assert win.actionQuit.shortcut() == QKeySequence("Ctrl+Q")
+        assert win._sc_inline_filter.key() == QKeySequence("Ctrl+F")
+        assert win.actionJumpForward.shortcut() == QKeySequence("Alt+Right")
+
+        # Classic BORIS keymap restores Ctrl+F strictly to actionJumpForward
+        win.apply_keymap_preset(cfg.KEYMAP_CLASSIC)
         assert win.actionJumpForward.shortcut() == QKeySequence("Ctrl+F")
+        assert win._sc_inline_filter.key() == QKeySequence("Ctrl+Shift+F")
         jumped = Mock()
         monkeypatch.setattr(win, "jumpForward_activated", jumped)
         win.actionJumpForward.setEnabled(True)
         win.actionJumpForward.trigger()
         jumped.assert_called_once()
+        win.apply_keymap_preset(cfg.KEYMAP_STANDARD)
 
         # Load project WITHOUT '/' assigned in ethogram/subjects
         pj = _sample_project(str(tmp_path / "a.mp4"), slash_shortcut=False)
@@ -655,13 +666,16 @@ def test_e2e_headless_gui_workflow_zero_modal_interruptions(qapp, tmp_path, monk
         assert not win.inline_event_filter.isVisible()
         assert win.tv_events.model().rowCount() == 20
 
-        # 8) Ctrl+F still triggers actionJumpForward
+        # 8) Keymap switch: Standard OS uses Ctrl+F for inline filter, Classic BORIS restores Ctrl+F to JumpForward
+        assert win._sc_inline_filter.key() == QKeySequence("Ctrl+F")
+        win.apply_keymap_preset(cfg.KEYMAP_CLASSIC)
         jumped = Mock()
         monkeypatch.setattr(win, "jumpForward_activated", jumped)
         assert win.actionJumpForward.shortcut() == QKeySequence("Ctrl+F")
         win.actionJumpForward.setEnabled(True)
         win.actionJumpForward.trigger()
         jumped.assert_called_once()
+        win.apply_keymap_preset(cfg.KEYMAP_STANDARD)
 
         # 9) Export CSV and TSV
         params = {

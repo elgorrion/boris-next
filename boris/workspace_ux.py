@@ -212,11 +212,24 @@ class CommandPalette(qtw.QFrame):
         return super().eventFilter(receiver, event)
 
 
+def _is_text_input_focused() -> bool:
+    fw = qtw.QApplication.focusWidget()
+    return isinstance(fw, _TEXT_INPUTS) or (isinstance(fw, qtw.QComboBox) and fw.isEditable())
+
+
+def _is_project_coding_key(window, ch: str) -> bool:
+    pj = getattr(window, "pj", None) or {}
+    return any(b.get(cfg.BEHAVIOR_KEY) == ch for b in pj.get(cfg.ETHOGRAM, {}).values()) or any(
+        s.get(cfg.SUBJECT_KEY) == ch for s in pj.get(cfg.SUBJECTS, {}).values()
+    )
+
+
 def should_open_inline_filter_on_slash(window) -> bool:
-    fw, pj = qtw.QApplication.focusWidget(), getattr(window, "pj", None) or {}
-    if isinstance(fw, _TEXT_INPUTS) or (isinstance(fw, qtw.QComboBox) and fw.isEditable()):
-        return False
-    return not (any(b.get(cfg.BEHAVIOR_KEY) == "/" for b in pj.get(cfg.ETHOGRAM, {}).values()) or any(s.get(cfg.SUBJECT_KEY) == "/" for s in pj.get(cfg.SUBJECTS, {}).values()))
+    return not _is_text_input_focused() and not _is_project_coding_key(window, "/")
+
+
+def should_open_shortcuts_sheet_on_question(window) -> bool:
+    return not _is_text_input_focused() and not _is_project_coding_key(window, "?")
 
 
 class InlineEventFilterBar(qtw.QWidget):
@@ -439,4 +452,326 @@ def install_workspace_ux(window) -> None:
     btn.clicked.connect(lambda _c=False: jump_next_unpaired_state(window))
     window.statusbar.addPermanentWidget(btn)
     window.setAcceptDrops(True)
+    install_studio_chrome(window)
+    apply_keymap_preset(window, window.config_param.get(cfg.KEYMAP_PRESET, cfg.KEYMAP_STANDARD))
     gui_utilities.set_icons(window, theme_mode=gui_utilities.theme_mode(window))
+
+
+_STANDARD_SHORTCUTS: tuple[tuple[str, str], ...] = (
+    ("actionOpen_project", "Ctrl+O"),
+    ("actionNew_project", "Ctrl+N"),
+    ("actionSave_project", "Ctrl+S"),
+    ("actionQuit", "Ctrl+Q"),
+    ("actionNew_observation", "Ctrl+Shift+N"),
+    ("actionOpen_observation", "Ctrl+Shift+O"),
+    ("actionClose_observation", "Ctrl+W"),
+    ("actionAdd_event", "Ctrl+Shift+A"),
+    ("actionJumpForward", "Alt+Right"),
+    ("actionJumpBackward", "Ctrl+B"),
+    ("actionJumpTo", "Ctrl+T"),
+    ("actionObservationsList", "Ctrl+L"),
+    ("actionEdit_observation_2", "Ctrl+E"),
+    ("actionClose_unpaired_events", "Ctrl+U"),
+)
+
+_CLASSIC_SHORTCUTS: tuple[tuple[str, str], ...] = (
+    ("actionOpen_project", ""),
+    ("actionNew_project", ""),
+    ("actionSave_project", "Ctrl+S"),
+    ("actionQuit", ""),
+    ("actionNew_observation", "Ctrl+N"),
+    ("actionOpen_observation", "Ctrl+O"),
+    ("actionClose_observation", "Ctrl+Q"),
+    ("actionAdd_event", "Ctrl+A"),
+    ("actionJumpForward", "Ctrl+F"),
+    ("actionJumpBackward", "Ctrl+B"),
+    ("actionJumpTo", "Ctrl+T"),
+    ("actionObservationsList", "Ctrl+L"),
+    ("actionEdit_observation_2", "Ctrl+E"),
+    ("actionClose_unpaired_events", "Ctrl+U"),
+)
+
+
+def apply_keymap_preset(window, preset: str) -> str:
+    """Apply 'standard' (OS-standard default) or 'classic' (BORIS) shortcut preset live."""
+    norm = preset if preset in cfg.KEYMAP_PRESETS else cfg.KEYMAP_STANDARD
+    window.config_param[cfg.KEYMAP_PRESET] = norm
+    window._active_keymap = norm
+    mapping = _CLASSIC_SHORTCUTS if norm == cfg.KEYMAP_CLASSIC else _STANDARD_SHORTCUTS
+    for attr, seq in mapping:
+        if (act := getattr(window, attr, None)) is not None:
+            act.setShortcut(QKeySequence(seq) if seq else QKeySequence())
+    if (act := getattr(window, "actionUndo", None)) is not None:
+        act.setShortcut(QKeySequence("Ctrl+Z"))
+    if (act := getattr(window, "actionRedo", None)) is not None:
+        act.setShortcuts([QKeySequence("Ctrl+Shift+Z"), QKeySequence("Ctrl+Y")])
+    if (sc := getattr(window, "_sc_inline_filter", None)) is not None:
+        sc.setKey(QKeySequence("Ctrl+Shift+F" if norm == cfg.KEYMAP_CLASSIC else "Ctrl+F"))
+    return norm
+
+
+class ShortcutsCheatsheetDialog(qtw.QDialog):
+    """Dynamic keyboard shortcuts reference generated from active keymap and loaded project."""
+
+    def __init__(self, window, parent=None) -> None:
+        super().__init__(parent or window)
+        self.setWindowTitle("Keyboard Shortcuts")
+        self.resize(740, 560)
+        lay = qtw.QVBoxLayout(self)
+        keymap = getattr(window, "config_param", {}).get(cfg.KEYMAP_PRESET, cfg.KEYMAP_STANDARD)
+        keymap_label = "Classic BORIS" if keymap == cfg.KEYMAP_CLASSIC else "Standard OS"
+        self.lb_header = qtw.QLabel(f"<b>Active keymap:</b> {keymap_label}  (change in Edit → Preferences → Interface)")
+        lay.addWidget(self.lb_header)
+
+        tabs = qtw.QTabWidget(self)
+        self.tabs = tabs
+        lay.addWidget(tabs, 1)
+
+        # Tab 1: Core & Transport
+        core_rows = [
+            ("Play / Pause (or Start/Stop Live)", "Space"),
+            ("Step frame backward / forward", "Left / Right"),
+            ("Fine seek ±1 s", "Shift+Left / Shift+Right"),
+            ("Jump backward / forward", f"{window.actionJumpBackward.shortcut().toString()} / {window.actionJumpForward.shortcut().toString()}"),
+            ("Jump to timestamp", window.actionJumpTo.shortcut().toString() or "Ctrl+T"),
+            ("Slow-motion toggle (0.5× / 1×)", "Q (if unassigned in project)"),
+            ("Replay ±1.5 s", "Transport button (±1.5s)"),
+            ("Inline event filter", "/  or  " + ("Ctrl+Shift+F" if keymap == cfg.KEYMAP_CLASSIC else "Ctrl+F")),
+            ("Command palette", "Ctrl+K"),
+            ("Undo / Redo", "Ctrl+Z  /  Ctrl+Shift+Z, Ctrl+Y"),
+            ("Open / New / Save project", f"{window.actionOpen_project.shortcut().toString() or '—'} / {window.actionNew_project.shortcut().toString() or '—'} / {window.actionSave_project.shortcut().toString() or '—'}"),
+            ("New / Open / Close observation", f"{window.actionNew_observation.shortcut().toString() or '—'} / {window.actionOpen_observation.shortcut().toString() or '—'} / {window.actionClose_observation.shortcut().toString() or '—'}"),
+            ("Add event modal", window.actionAdd_event.shortcut().toString() or "—"),
+            ("Quit", window.actionQuit.shortcut().toString() or "—"),
+            ("Keyboard shortcuts cheatsheet", "? (if unassigned in project)"),
+        ]
+        self.tbl_core = self._make_table(["Action", "Shortcut"], core_rows)
+        tabs.addTab(self.tbl_core, "Navigation & App")
+
+        # Tab 2: Project Ethogram Keys
+        pj = getattr(window, "pj", None) or {}
+        etho = pj.get(cfg.ETHOGRAM, {})
+        etho_rows = [
+            (
+                etho[k].get(cfg.BEHAVIOR_KEY, ""),
+                etho[k].get(cfg.BEHAVIOR_CODE, ""),
+                "State" if cfg.STATE in str(etho[k].get(cfg.TYPE, "")).upper() else "Point",
+                etho[k].get(cfg.BEHAVIOR_CATEGORY, ""),
+            )
+            for k in util.sorted_keys(etho)
+        ]
+        self.tbl_ethogram = self._make_table(["Key", "Behavior", "Type", "Category"], etho_rows)
+        tabs.addTab(self.tbl_ethogram, f"Ethogram ({len(etho_rows)})")
+
+        # Tab 3: Project Subject Keys
+        subjs = pj.get(cfg.SUBJECTS, {})
+        subj_rows = [(subjs[k].get(cfg.SUBJECT_KEY, ""), subjs[k].get(cfg.SUBJECT_NAME, "")) for k in util.sorted_keys(subjs)]
+        self.tbl_subjects = self._make_table(["Key", "Subject"], subj_rows)
+        if subj_rows:
+            tabs.addTab(self.tbl_subjects, f"Subjects ({len(subj_rows)})")
+
+        btn_row = qtw.QHBoxLayout()
+        btn_row.addStretch(1)
+        btn_close = qtw.QPushButton("Close", self)
+        btn_close.clicked.connect(self.accept)
+        btn_row.addWidget(btn_close)
+        lay.addLayout(btn_row)
+
+    @staticmethod
+    def _make_table(headers: list[str], rows: list[tuple[str, ...]]) -> qtw.QTableWidget:
+        tbl = qtw.QTableWidget(len(rows), len(headers))
+        tbl.setHorizontalHeaderLabels(headers)
+        tbl.setEditTriggers(qtw.QAbstractItemView.EditTrigger.NoEditTriggers)
+        tbl.setSelectionBehavior(qtw.QAbstractItemView.SelectionBehavior.SelectRows)
+        tbl.verticalHeader().setVisible(False)
+        for r, vals in enumerate(rows):
+            for c, v in enumerate(vals):
+                tbl.setItem(r, c, qtw.QTableWidgetItem(str(v)))
+        tbl.horizontalHeader().setStretchLastSection(True)
+        tbl.resizeColumnsToContents()
+        return tbl
+
+
+def show_shortcuts_cheatsheet(window) -> ShortcutsCheatsheetDialog:
+    dlg = ShortcutsCheatsheetDialog(window)
+    window._last_shortcuts_dialog = dlg
+    dlg.exec()
+    return dlg
+
+
+def _toggle_theme_cycle(window) -> None:
+    from . import theme
+    order = ("system", "light", "dark")
+    cur = theme.normalize_preference(window.config_param.get(cfg.UI_THEME, cfg.UI_THEME_DEFAULT))
+    nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "light"
+    window.config_param[cfg.UI_THEME] = nxt
+    theme.apply_theme(window, nxt)
+    if (btn := getattr(window, "btn_theme_toggle", None)) is not None:
+        labels = {"system": "Theme: Auto", "light": "Theme: Light", "dark": "Theme: Dark"}
+        btn.setText(labels.get(nxt, "Theme"))
+
+
+def _open_results_sheet(window, initial_tab: str = "time_budget") -> None:
+    from . import results_sheet
+    results_sheet.open_results_sheet(window, initial_tab=initial_tab)
+
+
+def install_studio_chrome(window) -> None:
+    """Streamline top-level menus (File/Edit/Observation/View/Analysis/Help) and top studio toolbar."""
+    window.coding_keys_enabled = True
+
+    # Ensure Results and Keyboard Shortcuts actions exist
+    if not hasattr(window, "actionResults"):
+        window.actionResults = QAction("Results…", window)
+        window.actionResults.setObjectName("actionResults")
+        window.actionResults.triggered.connect(lambda: _open_results_sheet(window, "time_budget"))
+    if not hasattr(window, "actionKeyboard_shortcuts"):
+        window.actionKeyboard_shortcuts = QAction("Keyboard Shortcuts (?)", window)
+        window.actionKeyboard_shortcuts.setObjectName("actionKeyboard_shortcuts")
+        window.actionKeyboard_shortcuts.triggered.connect(lambda: show_shortcuts_cheatsheet(window))
+
+    # Streamline top-level menus: File | Edit | Observation | View | Analysis | Help
+    window.menuFile.setTitle("File")
+    window.menuObservations.setTitle("Observation")
+
+    window.menuEdit = qtw.QMenu("Edit", window.menubar)
+    window.menuEdit.setObjectName("menuEdit")
+    window.menuEdit.setToolTipsVisible(True)
+    window.menuObservations.removeAction(window.actionUndo)
+    if hasattr(window, "actionRedo"):
+        window.menuObservations.removeAction(window.actionRedo)
+    window.menuEdit.addAction(window.actionUndo)
+    if hasattr(window, "actionRedo"):
+        window.menuEdit.addAction(window.actionRedo)
+    window.menuEdit.addSeparator()
+    window.menuEdit.addAction(window.actionEdit_project)
+    window.menuEdit.addSeparator()
+    window.menuEdit.addAction(window.actionPreferences)
+
+    window.menuView = qtw.QMenu("View", window.menubar)
+    window.menuView.setObjectName("menuView")
+    window.menuView.setToolTipsVisible(True)
+    window.menuTools.setToolTipsVisible(True)
+    window.menuView.addMenu(window.menuWorkspace)
+    window.menuView.addAction(window.action_block_dockwidgets)
+    window.menuView.addSeparator()
+    for act in (
+        window.actionPlot_events_in_real_time,
+        window.actionShow_the_sound_waveform,
+        window.actionShow_spectrogram,
+        window.actionShow_data_files,
+    ):
+        window.menuView.addAction(act)
+    window.menuView.addSeparator()
+    for act in (
+        window.actionZoom_level,
+        window.actionRotate_current_video,
+        window.actionDisplay_subtitles,
+        window.actionVideo_equalizer,
+        window.action_change_time_offset_of_players,
+    ):
+        window.menuView.addAction(act)
+    window.menuView.addSeparator()
+    window.menuView.addAction(window.actionRelinkMissingMedia)
+    window.menuView.addAction(window.actionCommandPalette)
+    window.menuView.addSeparator()
+    window.menuView.addMenu(window.menuPlayback)
+    window.menuView.addMenu(window.menuTools)
+
+    # Put Results right at top of Analysis menu
+    analyze_actions = window.menuAnalyze.actions()
+    window.menuAnalyze.insertAction(analyze_actions[0] if analyze_actions else None, window.actionResults)
+    window.menuAnalyze.insertSeparator(analyze_actions[0] if analyze_actions else None)
+
+    # Add Keyboard Shortcuts (?) to Help menu
+    help_actions = window.menuHelp.actions()
+    insert_before = help_actions[1] if len(help_actions) > 1 else None
+    window.menuHelp.insertAction(insert_before, window.actionKeyboard_shortcuts)
+
+    # Rebuild menubar order cleanly: File | Edit | Observation | View | Analysis | Help
+    mb = window.menubar
+    for act in list(mb.actions()):
+        mb.removeAction(act)
+    for menu in (window.menuFile, window.menuEdit, window.menuObservations, window.menuView, window.menuAnalyze, window.menuHelp):
+        mb.addAction(menu.menuAction())
+
+    # Streamline top studio toolbar while preserving status pills on right
+    tb = window.toolBar
+    stage = getattr(window, "studio_stage", None)
+    if stage is not None:
+        stage.lb_blind_pill.setParent(window)
+        stage.lb_save_state.setParent(window)
+    tb.clear()
+    tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+
+    for act in (window.actionOpen_project, window.actionSave_project):
+        tb.addAction(act)
+    tb.addSeparator()
+    tb.addAction(window.actionUndo)
+    if hasattr(window, "actionRedo"):
+        tb.addAction(window.actionRedo)
+    tb.addSeparator()
+    for act in (
+        window.actionEdit_project,
+        window.actionPlot_events_in_real_time,
+        window.actionResults,
+        window.actionCommandPalette,
+    ):
+        tb.addAction(act)
+    tb.addSeparator()
+
+    btn_keys = qtw.QToolButton(tb)
+    btn_keys.setObjectName("btn_keys_lock")
+    btn_keys.setCheckable(True)
+    btn_keys.setChecked(True)
+    btn_keys.setText("Keys")
+    btn_keys.setToolTip("Coding keys active — click to lock keyboard behavior/subject shortcuts")
+    btn_keys.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def _on_keys_toggled(enabled: bool) -> None:
+        window.coding_keys_enabled = bool(enabled)
+        btn_keys.setText("Keys" if enabled else "Keys Locked")
+        btn_keys.setToolTip(
+            "Coding keys active — click to lock keyboard behavior/subject shortcuts"
+            if enabled
+            else "Coding keys locked — Space, arrows, Undo/Redo, and palette buttons still work"
+        )
+        window.statusbar.showMessage("Coding keys unlocked" if enabled else "Coding keys locked", 2500)
+
+    btn_keys.toggled.connect(_on_keys_toggled)
+    window.btn_keys_lock = btn_keys
+    tb.addWidget(btn_keys)
+
+    btn_help = qtw.QToolButton(tb)
+    btn_help.setObjectName("btn_shortcuts_sheet")
+    btn_help.setText("?")
+    btn_help.setToolTip("Keyboard Shortcuts (?)")
+    btn_help.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    btn_help.clicked.connect(lambda: show_shortcuts_cheatsheet(window))
+    window.btn_shortcuts_sheet = btn_help
+    tb.addWidget(btn_help)
+
+    btn_theme = qtw.QToolButton(tb)
+    btn_theme.setObjectName("btn_theme_toggle")
+    cur_t = window.config_param.get(cfg.UI_THEME, cfg.UI_THEME_DEFAULT)
+    btn_theme.setText({"system": "Theme: Auto", "light": "Theme: Light", "dark": "Theme: Dark"}.get(cur_t, "Theme"))
+    btn_theme.setToolTip("Cycle theme: System / Light / Dark")
+    btn_theme.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    btn_theme.clicked.connect(lambda: _toggle_theme_cycle(window))
+    window.btn_theme_toggle = btn_theme
+    tb.addWidget(btn_theme)
+
+    for w in tb.findChildren(qtw.QToolButton):
+        w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    if stage is not None:
+        spacer = qtw.QWidget(tb)
+        spacer.setObjectName("studioToolbarSpacer")
+        spacer.setSizePolicy(qtw.QSizePolicy.Policy.Expanding, qtw.QSizePolicy.Policy.Preferred)
+        spacer.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        tb.addWidget(spacer)
+        stage._blind_pill_action = tb.addWidget(stage.lb_blind_pill)
+        stage._blind_pill_action.setVisible(bool(getattr(window, "blind_mode_enabled", False)))
+        stage._save_pill_action = tb.addWidget(stage.lb_save_state)
+        stage._save_pill_action.setVisible(stage._save_state != "idle" and bool(getattr(window, "project", False)))
+    menu_options.update_menu(window)

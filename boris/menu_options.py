@@ -93,6 +93,7 @@ _DISABLED_ACTION_TIPS: dict[str, str] = {
     "actionCoding_pad": "Open an observation to use the coding pad",
     "actionSubjects_pad": "Open an observation to use the subjects pad",
     "actionBehaviors_coding_map": "Open an observation to use a behaviors coding map",
+    "actionResults": "Create or open an observation to inspect results, reliability, or exports",
     "actionTime_budget": "Create or open an observation to run time budget analysis",
     "actionTime_budget_by_behaviors_category": "Create or open an observation to run category time budget",
     "actionTime_budget_report": "Create or open an observation to create a time budget report",
@@ -105,7 +106,7 @@ _DISABLED_ACTION_TIPS: dict[str, str] = {
 
 
 def _apply_disabled_tooltips(self) -> None:
-    for menu_attr in ("menuFile", "menuObservations", "menuPlayback", "menuTools", "menuAnalyze"):
+    for menu_attr in ("menuFile", "menuEdit", "menuObservations", "menuView", "menuPlayback", "menuTools", "menuAnalyze", "menuHelp"):
         if (menu := getattr(self, menu_attr, None)) is not None and hasattr(menu, "setToolTipsVisible"):
             menu.setToolTipsVisible(True)
     for attr, reason in _DISABLED_ACTION_TIPS.items():
@@ -266,6 +267,7 @@ def update_menu(self):
 
     # Analysis
     for w in [
+        *( [self.actionResults] if hasattr(self, "actionResults") else [] ),
         self.actionTime_budget,
         self.actionTime_budget_by_behaviors_category,
         self.actionTime_budget_report,

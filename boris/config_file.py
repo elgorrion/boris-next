@@ -315,6 +315,11 @@ def read(self) -> None:
             ui_theme = settings.value(cfg.UI_THEME)
             self.config_param[cfg.UI_THEME] = ui_theme if ui_theme in ("system", "light", "dark", "high_contrast") else cfg.UI_THEME_DEFAULT
 
+        # Keymap preset
+        if self.config_param.get(cfg.KEYMAP_PRESET) not in cfg.KEYMAP_PRESETS:
+            keymap = settings.value(cfg.KEYMAP_PRESET)
+            self.config_param[cfg.KEYMAP_PRESET] = keymap if keymap in cfg.KEYMAP_PRESETS else cfg.KEYMAP_STANDARD
+
     else:  # no .boris file found
         logger.info("No config file found")
         # ask user for checking for new version
@@ -406,6 +411,7 @@ def save(self, lastCheckForNewVersion=0):
     # behavioral categories colors
     settings.setValue("behav_category_colors", "|".join(self.config_param["behav_category_colors"]))
     settings.setValue(cfg.UI_THEME, self.config_param.get(cfg.UI_THEME, cfg.UI_THEME_DEFAULT))
+    settings.setValue(cfg.KEYMAP_PRESET, self.config_param.get(cfg.KEYMAP_PRESET, cfg.KEYMAP_STANDARD))
 
     # recent projects
     logger.debug("Save recent projects")

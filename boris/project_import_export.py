@@ -20,6 +20,7 @@ This file is part of BORIS.
 
 """
 
+import copy
 import json
 import logging
 import pathlib as pl
@@ -37,6 +38,14 @@ from . import dialog, export_observation, param_panel, project_functions
 from . import utilities as util
 
 logger = logging.getLogger(__name__)
+
+
+def _normalize_categories_conf(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return copy.deepcopy(raw)
+    if isinstance(raw, list):
+        return {str(idx): (copy.deepcopy(bc) if isinstance(bc, dict) else {"name": str(bc)}) for idx, bc in enumerate(raw)}
+    return {}
 
 
 def export_project_as_pickle_object(pj: dict) -> None:
@@ -87,7 +96,7 @@ def export_ethogram(self) -> None:
 
         # behavioral categories
         pj[cfg.BEHAVIORAL_CATEGORIES] = list(self.pj.get(cfg.BEHAVIORAL_CATEGORIES, []))
-        pj[cfg.BEHAVIORAL_CATEGORIES_CONF] = dict(self.pj.get(cfg.BEHAVIORAL_CATEGORIES_CONF, {}))
+        pj[cfg.BEHAVIORAL_CATEGORIES_CONF] = _normalize_categories_conf(self.pj.get(cfg.BEHAVIORAL_CATEGORIES_CONF, {}))
 
         # project file indentation
         file_indentation = self.config_param.get(cfg.PROJECT_FILE_INDENTATION, cfg.PROJECT_FILE_INDENTATION_DEFAULT_VALUE)
@@ -303,7 +312,7 @@ def import_ethogram_from_dict(self, project: dict):
     """
     # import behavioral_categories
     self.pj[cfg.BEHAVIORAL_CATEGORIES] = list(project.get(cfg.BEHAVIORAL_CATEGORIES, []))
-    self.pj[cfg.BEHAVIORAL_CATEGORIES_CONF] = list(project.get(cfg.BEHAVIORAL_CATEGORIES_CONF, {}))
+    self.pj[cfg.BEHAVIORAL_CATEGORIES_CONF] = _normalize_categories_conf(project.get(cfg.BEHAVIORAL_CATEGORIES_CONF, {}))
 
     # configuration of behaviours
     if not (cfg.ETHOGRAM in project and project[cfg.ETHOGRAM]):
@@ -337,6 +346,8 @@ def import_ethogram_from_dict(self, project: dict):
         self.twBehaviors.setRowCount(self.twBehaviors.rowCount() + 1)
 
         for field in project[cfg.ETHOGRAM][i]:
+            if field not in cfg.behavioursFields:
+                continue
             item = QTableWidgetItem()
 
             if field == cfg.TYPE:

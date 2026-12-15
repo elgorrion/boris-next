@@ -1999,7 +1999,7 @@ def initialize_new_media_observation(self) -> bool:
     if first_layout:
         if getattr(self, "studio_stage", None) is not None:
             self.dw_info.setVisible(False)
-            self.resizeDocks([self.dwEthogram, self.dwEvents], [355, 375], Qt.Orientation.Horizontal)
+            self.resizeDocks([self.dwEthogram, self.dwEvents], [355, 388], Qt.Orientation.Horizontal)
         self.saved_state = self.saveState()
         self.restoreState(self.saved_state)
     else:

@@ -334,6 +334,9 @@ def test_p1_3_and_p2_4_multisubj_events_columns_and_ethogram_type_header(qapp, t
 
         fm_t = QFontMetrics(theme.cached_tabular_font())
         assert win.tv_events.columnWidth(0) >= fm_t.horizontalAdvance("00:00.000–00:00.000") + 7
+        mod_col = fields.index(cfg.MODIFIER)
+        assert win.tv_events.columnWidth(mod_col) >= 76
+        assert win.tv_events.columnViewportPosition(mod_col) + win.tv_events.fontMetrics().horizontalAdvance("Toy · High") + 10 <= win.tv_events.viewport().width()
         total_w = sum(win.tv_events.columnWidth(c) for c in vis_cols)
         assert total_w <= 385, f"Multi-subject Events columns overflow 380px dock: {total_w}"
 

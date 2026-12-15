@@ -399,7 +399,8 @@ class StudioStage(qtw.QStackedWidget):
                     f.setBold(True)
                     cell.setFont(f)
                 self.hub_table.setItem(row, col, cell)
-        self.lb_hub_relink.setText(f"{missing_count} observation{'s' * (missing_count != 1)} have missing media files.")
+        verb = "has" if missing_count == 1 else "have"
+        self.lb_hub_relink.setText(f"{missing_count} observation{'s' * (missing_count != 1)} {verb} missing media files.")
         self.hub_relink_banner.setVisible(bool(missing_count and not blind))
         if n > 0 and self.hub_table.currentRow() < 0:
             self.hub_table.selectRow(0)
@@ -1076,6 +1077,7 @@ class StudioStage(qtw.QStackedWidget):
             self.refresh_hub()
             self.setCurrentIndex(PAGE_HUB)
             return
+        prev_page = self.currentIndex()
         self.setCurrentIndex(PAGE_STUDIO)
         ptype = getattr(w, "playerType", "")
         if ptype != cfg.LIVE:
@@ -1105,3 +1107,5 @@ class StudioStage(qtw.QStackedWidget):
             self.lb_viewer_info.setText(f"View-only mode — {self.blind_label_for(w.observationId)}")
         if (ci := getattr(w, "coding_inspector", None)) is not None:
             ci.on_observation_loaded()
+        if prev_page != PAGE_STUDIO and hasattr(w, "resizeDocks") and hasattr(w, "dwEthogram") and hasattr(w, "dwEvents"):
+            w.resizeDocks([w.dwEthogram, w.dwEvents], [355, 388], Qt.Orientation.Horizontal)

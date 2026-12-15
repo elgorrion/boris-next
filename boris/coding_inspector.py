@@ -18,6 +18,7 @@ from . import event_store as event_store_mod
 from . import utilities as util
 
 _NF = Qt.FocusPolicy.NoFocus
+_ELAPSED_ROLE = int(Qt.ItemDataRole.UserRole) + 42
 
 
 def behavior_colors(eth: dict[str, Any]) -> dict[str, str]:
@@ -75,7 +76,7 @@ def _set_checked(btn: qtw.QAbstractButton, checked: bool) -> None:
 
 
 class _EthogramPaletteDelegate(qtw.QStyledItemDelegate):
-    """Display-only [k] and Pt/St formatting while keeping twEthogram.item(r, c).text() raw."""
+    """Display-only [k], Pt/St, and active-state elapsed badge while keeping twEthogram.item(r, c).text() raw."""
 
     def initStyleOption(self, option, index) -> None:
         super().initStyleOption(option, index)
@@ -84,6 +85,23 @@ class _EthogramPaletteDelegate(qtw.QStyledItemDelegate):
             option.text = f"[{txt}]"
         elif col == 2:
             option.text = "St" if "state" in txt.lower() else ("Pt" if "point" in txt.lower() else txt)
+
+    def paint(self, painter, option, index) -> None:
+        elapsed = str(index.data(_ELAPSED_ROLE) or "") if index.column() == 1 else ""
+        if not elapsed:
+            return super().paint(painter, option, index)
+        opt = qtw.QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        badge_w, style = opt.fontMetrics.horizontalAdvance(elapsed) + 12, (opt.widget.style() if opt.widget else qtw.QApplication.style())
+        style.drawPrimitive(qtw.QStyle.PrimitiveElement.PE_PanelItemViewItem, opt, painter, opt.widget)
+        text_opt = qtw.QStyleOptionViewItem(opt)
+        text_opt.rect, text_opt.backgroundBrush = opt.rect.adjusted(0, 0, -badge_w, 0), QBrush(Qt.BrushStyle.NoBrush)
+        super().paint(painter, text_opt, index)
+        painter.save()
+        painter.setFont(theme.cached_tabular_font())
+        painter.setPen(opt.palette.highlightedText().color() if (opt.state & qtw.QStyle.StateFlag.State_Selected) else theme.state_cell_brush(cfg.START, is_bg=False).color())
+        painter.drawText(opt.rect.adjusted(opt.rect.width() - badge_w, 0, -4, 0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, elapsed)
+        painter.restore()
 
 
 class ActiveStatesBar(qtw.QFrame):
@@ -98,25 +116,28 @@ class ActiveStatesBar(qtw.QFrame):
         _clear_layout(self._lay)
         self.setVisible(False)
 
-    def update_states(self, entries: list[tuple[str, str, str, int, dec]], current_time: dec, on_end, on_cancel) -> None:
+    def update_states(self, entries: list[tuple[str, str, str, int, dec, bool]], current_time: dec, on_end, on_cancel) -> None:
         if not entries:
             return self.clear_states() if (self._sig or self.isVisible()) else None
-        sig = [(s, c, m, idx) for s, c, m, idx, _t in entries]
+        sig = [(s, c, m, idx, paired) for s, c, m, idx, _t, paired in entries]
         if sig != self._sig:
             self.clear_states()
             self._sig = sig
             self._lay.addWidget(qtw.QLabel("Active:", self))
-            for subj, code, mod, row_idx, start_t in entries:
+            for subj, code, mod, row_idx, start_t, is_paired in entries:
                 chip = qtw.QWidget(self, objectName="activeStateChip")
                 lb = qtw.QLabel(self._chip_text(subj, code, mod, start_t, current_time), chip)
                 self._chip_labels.append(lb)
-                b_end = _tbtn(chip, "End", f"Stop '{code}' now", lambda _c=False, s=subj, b=code: on_end(s, b), name="btn_active_state_end")
-                b_del = _tbtn(chip, "×", f"Cancel unpaired start of '{code}'", lambda _c=False, r=row_idx: on_cancel(r), name="btn_active_state_cancel")
-                _box(qtw.QHBoxLayout, chip, s=3, items=(lb, b_end, b_del))
+                items: tuple[qtw.QWidget, ...] = (lb,)
+                if not is_paired:
+                    b_end = _tbtn(chip, "End", f"Stop '{code}' now", lambda _c=False, s=subj, b=code, m=mod: on_end(s, b, m), name="btn_active_state_end")
+                    b_del = _tbtn(chip, "×", f"Cancel unpaired start of '{code}'", lambda _c=False, r=row_idx: on_cancel(r), name="btn_active_state_cancel")
+                    items = (lb, b_end, b_del)
+                _box(qtw.QHBoxLayout, chip, s=3, items=items)
                 self._lay.addWidget(chip)
             self._lay.addStretch(1)
         else:
-            for lb, (subj, code, mod, _r, start_t) in zip(self._chip_labels, entries):
+            for lb, (subj, code, mod, _r, start_t, _p) in zip(self._chip_labels, entries):
                 lb.setText(self._chip_text(subj, code, mod, start_t, current_time))
         self.setVisible(True)
 
@@ -124,7 +145,7 @@ class ActiveStatesBar(qtw.QFrame):
     def _chip_text(subj: str, code: str, mod: str, start_t: dec, cur_t: dec) -> str:
         el = max(dec(0), cur_t - start_t) if (not cur_t.is_nan() and not start_t.is_nan()) else dec(0)
         mod_txt = " · ".join(mod.split("|")) if "|" in mod else mod
-        return f"{f'{subj} · ' if subj else ''}{code}{f' ({mod_txt})' if mod_txt else ''} · {_fmt_t(el)}"
+        return f"{f'{subj} · ' if subj else ''}{code}{f' ({mod_txt})' if mod_txt else ''} · {_fmt_t(start_t)} · {_fmt_t(el)}"
 
 
 class CodingInspectorController(QObject):
@@ -133,7 +154,7 @@ class CodingInspectorController(QObject):
     def __init__(self, window: Any) -> None:
         super().__init__(window)
         self._win, self._subject_buttons, self._last_opdef_code = window, {}, ""
-        self._active_row_idx = self._pair_start_idx = self._pair_end_idx = self._last_sel_model = None
+        self._active_row_idx = self._pair_start_idx = self._pair_end_idx = self._last_sel_model = self._last_events_click_pos = None
         self._build_left_dock()
         self._build_right_dock()
 
@@ -157,8 +178,11 @@ class CodingInspectorController(QObject):
         self.ethogram_category.currentIndexChanged.connect(lambda _i: self.apply_ethogram_filter())
         self.btn_edit_ethogram = _tbtn(self.palette_header, "Edit", "Edit project ethogram", lambda: win.actionEdit_project.trigger())
         _box(qtw.QHBoxLayout, self.palette_header, (0, 2, 0, 2), 4, ((self.ethogram_search, 1), self.ethogram_category, self.btn_edit_ethogram))
+        if hasattr(win, "verticalLayout_5"):
+            win.verticalLayout_5.setContentsMargins(4, 4, 4, 4)
         win.verticalLayout_4.insertWidget(0, self.subject_bar)
         win.verticalLayout_4.insertWidget(1, self.palette_header)
+        win.twEthogram.verticalHeader().setVisible(False)
         win.twEthogram.setItemDelegate(_EthogramPaletteDelegate(win.twEthogram))
         win.twEthogram.setFocusPolicy(_NF)
         win.twEthogram.cellClicked.connect(lambda r, _c: self.show_behavior_definition(it.text()) if (it := win.twEthogram.item(r, 1)) else None)
@@ -166,7 +190,7 @@ class CodingInspectorController(QObject):
     def _build_right_dock(self) -> None:
         win = self._win
         self.events_header = qtw.QWidget(win.dockWidgetContents_2, objectName="codingEventsHeader")
-        self.lb_events_count = qtw.QLabel("0 events", self.events_header)
+        self.lb_events_count = qtw.QLabel("Events (0)", self.events_header)
         self.btn_events_unpaired = _tbtn(self.events_header, "", "Jump to next unpaired state event", self._jump_unpaired, name="eventsUnpairedPill")
         self.btn_events_unpaired.setVisible(False)
         self.btn_events_filter = _tbtn(self.events_header, "Filter (/)", "Toggle inline event filter (/)", lambda: (ief.clear_and_close() if ief.isVisible() else ief.open_and_focus(), self.refresh_events_header()) if (ief := getattr(win, "inline_event_filter", None)) is not None else None, checkable=True)
@@ -198,7 +222,8 @@ class CodingInspectorController(QObject):
         win.splitter.setCollapsible(1, True)
         win.splitter.setStretchFactor(0, 3)
         win.splitter.setStretchFactor(1, 2)
-        win.tv_events.clicked.connect(lambda idx: idx.isValid() and (self._seek_to_row(m.map_proxy_to_source(idx.row()) if hasattr(m := win.tv_events.model(), "map_proxy_to_source") else idx.row()), self.refresh_inspector()))
+        win.tv_events.viewport().installEventFilter(self)
+        win.tv_events.clicked.connect(self._on_events_clicked)
         self.refresh_inspector()
 
     def _make_boundary_row(self, label: str, mono: QFont, is_end: bool):
@@ -215,11 +240,28 @@ class CodingInspectorController(QObject):
         return (row_w, lb_role, lb_tc, *btns)
 
     def eventFilter(self, receiver, event) -> bool:
-        if receiver is self.ethogram_search and event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+        ev_type = event.type()
+        if ev_type == QEvent.Type.KeyPress and receiver is self.ethogram_search and event.key() == Qt.Key.Key_Escape:
             self.ethogram_search.clear()
             self.ethogram_search.clearFocus()
             return True
+        if ev_type in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease) and receiver is self._win.tv_events.viewport():
+            self._last_events_click_pos = event.position()
         return super().eventFilter(receiver, event)
+
+    def _on_events_clicked(self, idx) -> None:
+        if not idx.isValid():
+            return
+        win, click_pos, self._last_events_click_pos = self._win, self._last_events_click_pos, None
+        m = win.tv_events.model()
+        target_row = src_row = m.map_proxy_to_source(idx.row()) if hasattr(m, "map_proxy_to_source") else idx.row()
+        if idx.column() == 0 and click_pos is not None and (store := getattr(win, "event_store", None)) is not None and 0 <= src_row < len(store.events):
+            rect = win.tv_events.visualRect(idx)
+            if rect.isValid() and rect.contains(int(click_pos.x()), int(click_pos.y())) and click_pos.x() >= rect.center().x():
+                p_start, p_end = self._find_state_pair(store, src_row)
+                target_row = p_end if (p_start == src_row and p_end is not None) else src_row
+        self._seek_to_row(target_row)
+        self.refresh_inspector()
 
     def configure_ethogram_table(self) -> None:
         tw, eth, meta = self._win.twEthogram, (getattr(self._win, "pj", None) or {}).get(cfg.ETHOGRAM, {}), self._meta()
@@ -234,7 +276,9 @@ class CodingInspectorController(QObject):
         hdr = tw.horizontalHeader()
         hdr.setStretchLastSection(False)
         if tw.columnCount() >= 3:
-            for c, mode, w in ((0, qtw.QHeaderView.ResizeMode.Fixed, 42), (1, qtw.QHeaderView.ResizeMode.Stretch, 0), (2, qtw.QHeaderView.ResizeMode.Fixed, 38)):
+            fm = tw.fontMetrics()
+            k_w, t_w = max(34, fm.horizontalAdvance("[W]") + 10), max(30, fm.horizontalAdvance("St") + 10)
+            for c, mode, w in ((0, qtw.QHeaderView.ResizeMode.Fixed, k_w), (1, qtw.QHeaderView.ResizeMode.Stretch, 0), (2, qtw.QHeaderView.ResizeMode.Fixed, t_w)):
                 hdr.setSectionResizeMode(c, mode)
                 if w:
                     tw.setColumnWidth(c, w)
@@ -290,7 +334,7 @@ class CodingInspectorController(QObject):
         self.subject_bar.setVisible(True)
         self.sync_subject_selection()
 
-    def sync_subject_selection(self, entries: list[tuple[str, str, str, int, dec]] | None = None) -> None:
+    def sync_subject_selection(self, entries: list[tuple[str, str, str, int, dec, bool]] | None = None) -> None:
         cur, counts = getattr(self._win, "currentSubject", ""), {}
         for subj, *_ in (self._open_states_snapshot()[0] if entries is None else entries):
             counts[subj] = counts.get(subj, 0) + 1
@@ -305,25 +349,27 @@ class CodingInspectorController(QObject):
         cur = win.getLaps() if hasattr(win, "getLaps") else dec("NaN")
         return (cur + dec(str(obs.get(cfg.TIME_OFFSET, 0) or 0))) if (obs.get(cfg.TYPE) in (cfg.MEDIA, cfg.LIVE) and isinstance(cur, dec) and not cur.is_nan()) else (cur if isinstance(cur, dec) else dec("NaN"))
 
-    def _open_states_snapshot(self) -> tuple[list[tuple[str, str, str, int, dec]], dec]:
+    def _open_states_snapshot(self) -> tuple[list[tuple[str, str, str, int, dec, bool]], dec]:
         win, store, scodes = self._win, getattr(self._win, "event_store", None), set(getattr(self._win, "state_behaviors_codes", ()) or ())
         if not getattr(win, "observationId", "") or store is None or not store.events or not scodes:
             return [], dec("NaN")
-        cur_t, open_map = self._current_obs_time(), {}
+        cur_t, open_map, paired_keys = self._current_obs_time(), {}, set()
         for idx, row in enumerate(store.events):
             if (code := row[2]) not in scodes:
                 continue
             t_dec = row[0] if isinstance(row[0], dec) else dec(str(row[0]))
-            if not cur_t.is_nan() and not t_dec.is_nan() and t_dec > cur_t:
-                break
             key = (str(row[1]), str(code), str(row[3]))
+            if not cur_t.is_nan() and not t_dec.is_nan() and t_dec > cur_t:
+                if key in open_map:
+                    paired_keys.add(key)
+                continue
             open_map.pop(key) if key in open_map else open_map.__setitem__(key, (idx, t_dec))
-        return sorted([(s, c, m, r_idx, t0) for (s, c, m), (r_idx, t0) in open_map.items()], key=lambda e: (e[4] if not e[4].is_nan() else dec(0), e[3])), cur_t
+        return sorted([(s, c, m, r_idx, t0, (s, c, m) in paired_keys) for (s, c, m), (r_idx, t0) in open_map.items()], key=lambda e: (e[4] if not e[4].is_nan() else dec(0), e[3])), cur_t
 
     def refresh_active_states(self) -> None:
         win, (entries, cur_t) = self._win, self._open_states_snapshot()
         cur_subj, active_focal = getattr(win, "currentSubject", ""), {}
-        for subj, code, _m, _r, t0 in entries:
+        for subj, code, _m, _r, t0, _p in entries:
             if subj == cur_subj and code not in active_focal:
                 active_focal[code] = max(dec(0), cur_t - t0) if (not cur_t.is_nan() and not t0.is_nan()) else dec(0)
         tw, meta, bg_br, fg_br, clr = win.twEthogram, self._meta(), theme.state_cell_brush(cfg.START, is_bg=True), theme.state_cell_brush(cfg.START, is_bg=False), QBrush()
@@ -333,6 +379,7 @@ class CodingInspectorController(QObject):
                 f = QFont(it1.font())
                 f.setBold(is_act)
                 it1.setFont(f)
+                it1.setData(_ELAPSED_ROLE, _fmt_t(active_focal[code]) if is_act else "")
                 tip = self._behavior_tooltip(meta.get(code, {}), code, active_focal.get(code))
                 for c in range(min(3, tw.columnCount())):
                     if (it := tw.item(r, c)) is not None:
@@ -343,11 +390,14 @@ class CodingInspectorController(QObject):
         if (stage := getattr(win, "studio_stage", None)) is not None and (bar := getattr(stage, "active_states_bar", None)) is not None:
             bar.update_states(entries, cur_t, self._end_open_state, self._cancel_open_state) if getattr(win, "playerType", "") in (cfg.MEDIA, cfg.LIVE) else bar.clear_states()
 
-    def _end_open_state(self, subject: str, code: str) -> None:
+    def _end_open_state(self, subject: str, code: str, modifier: str | None = None) -> bool:
         win = self._win
         eth_idx = next((k for k, v in (win.pj or {}).get(cfg.ETHOGRAM, {}).items() if v.get(cfg.BEHAVIOR_CODE) == code), None) if getattr(win, "observationId", "") and getattr(win, "playerType", "") not in cfg.VIEWERS else None
         if eth_idx is None:
-            return
+            return False
+        entries, _ = self._open_states_snapshot()
+        if not any(s == subject and c == code and (modifier is None or m == modifier) and not is_paired for s, c, m, _r, _t, is_paired in entries):
+            return False
         prev_subj, win.currentSubject = win.currentSubject, subject
         try:
             ev, obs = win.full_event(eth_idx), self._obs()
@@ -356,6 +406,7 @@ class CodingInspectorController(QObject):
             elif obs[cfg.TYPE] == cfg.IMAGES:
                 ev[cfg.IMAGE_INDEX], ev[cfg.IMAGE_PATH] = win.image_idx + 1, win.images_list[win.image_idx]
             write_event.write_event(win, ev, win.get_obs_time()[0] if (obs.get(cfg.MEDIA_CREATION_DATE_AS_OFFSET, False) and hasattr(win, "get_obs_time")) else win.getLaps())
+            return True
         finally:
             win.currentSubject = prev_subj
             self.refresh_active_states()
@@ -371,17 +422,28 @@ class CodingInspectorController(QObject):
         self.refresh_inspector()
         return res
 
-    def _cancel_open_state(self, row_idx: int) -> None:
-        if getattr(self._win, "observationId", "") and (s := getattr(self._win, "event_store", None)) is not None and 0 <= row_idx < len(s.events):
-            self._run_store_edit("Cancel open state", lambda st: st.delete_indices([row_idx]))
+    def _cancel_open_state(self, row_idx: int) -> bool:
+        if not getattr(self._win, "observationId", "") or (s := getattr(self._win, "event_store", None)) is None or not (0 <= row_idx < len(s.events)):
+            return False
+        row = s.events[row_idx]
+        if row[2] not in set(getattr(self._win, "state_behaviors_codes", ()) or ()):
+            return False
+        occ = self._state_occurrences(s, row)
+        if (pos := occ.index(row_idx)) % 2 != 0 or pos + 1 < len(occ):
+            return False
+        self._run_store_edit("Cancel open state", lambda st: st.delete_indices([row_idx]))
+        return True
 
     def apply_default_events_columns(self, *, created_model: bool, cols_changed: bool) -> None:
         win, tv = self._win, self._win.tv_events
+        src = m.sourceModel() if (m := tv.model()) is not None and hasattr(m, "sourceModel") else m
+        if hasattr(src, "set_paired_time_display"):
+            src.set_paired_time_display(True)
         fields = cfg.TW_EVENTS_FIELDS.get(getattr(win, "playerType", cfg.LIVE), ())
         if not column_visibility.hidden_columns(column_visibility.EVENTS) and cfg.SUBJECT in fields:
             tv.setColumnHidden(fields.index(cfg.SUBJECT), not bool((getattr(win, "pj", None) or {}).get(cfg.SUBJECTS)))
         if created_model or cols_changed:
-            widths = {"time": 88, cfg.FRAME_INDEX: 48, cfg.SUBJECT: 62, cfg.BEHAVIOR_CODE: 148, "type": 44, cfg.MODIFIER: 112, cfg.COMMENT: 110}
+            widths = {"time": 144, cfg.FRAME_INDEX: 46, cfg.SUBJECT: 58, cfg.BEHAVIOR_CODE: 148, "type": 44, cfg.MODIFIER: 112, cfg.COMMENT: 110}
             for col, field in enumerate(fields):
                 if field in widths:
                     tv.setColumnWidth(col, widths[field])
@@ -393,7 +455,7 @@ class CodingInspectorController(QObject):
         win, store = self._win, getattr(self._win, "event_store", None)
         total = len(store.events) if store is not None else 0
         shown = win.tv_events.model().rowCount() if (hasattr(win, "tv_events") and win.tv_events.model() is not None) else total
-        self.lb_events_count.setText(f"{shown}/{total} events" if shown != total else f"{total} event{'s' * (total != 1)}")
+        self.lb_events_count.setText(f"Events ({shown}/{total})" if shown != total else f"Events ({total})")
         from . import workspace_ux
 
         unpaired = workspace_ux.unpaired_state_rows(win)
@@ -420,13 +482,25 @@ class CodingInspectorController(QObject):
             win.image_idx = max(0, int(row[ic]) - 1)
             win.extract_frame(win.dw_player[0])
 
+    @staticmethod
+    def _state_occurrences(store: event_store_mod.EventStore, row: list[Any]) -> list[int]:
+        key = (row[1], row[2], row[3])
+        return [i for i, r in enumerate(store.events) if (r[1], r[2], r[3]) == key]
+
     def _find_state_pair(self, store: event_store_mod.EventStore, row_idx: int) -> tuple[int | None, int | None]:
         row = store.events[row_idx]
         if row[2] not in set(getattr(self._win, "state_behaviors_codes", ()) or ()):
             return None, None
-        occ = [i for i, r in enumerate(store.events) if (r[1], r[2], r[3]) == (row[1], row[2], row[3])]
+        occ = self._state_occurrences(store, row)
         pos = occ.index(row_idx)
         return ((row_idx, occ[pos + 1]) if pos + 1 < len(occ) else (None, None)) if pos % 2 == 0 else (occ[pos - 1], row_idx)
+
+    @staticmethod
+    def _next_paired_start(store: event_store_mod.EventStore, p_end: int) -> int | None:
+        r = store.events[p_end]
+        key = (r[1], r[2], r[3])
+        later = [i for i in range(p_end + 1, len(store.events)) if (store.events[i][1], store.events[i][2], store.events[i][3]) == key]
+        return later[0] if len(later) >= 2 else None
 
     def _err(self, msg: str) -> bool:
         self.lb_inspector_error.setText(msg)
@@ -458,7 +532,7 @@ class CodingInspectorController(QObject):
         self.row_end.setVisible(paired)
         if paired:
             self.lb_end_tc.setText(_fmt_t(store.events[p_end][0], ms=True))
-        nxt = next((i for i in range(p_end + 1, len(store.events)) if (store.events[i][1], store.events[i][2], store.events[i][3]) == (row[1], row[2], row[3])), None) if paired else None
+        nxt = self._next_paired_start(store, p_end) if paired else None
         self.btn_split.setEnabled(editable and paired)
         self.btn_merge.setEnabled(editable and paired and nxt is not None)
         for b in (self.btn_primary_m1f, self.btn_primary_p1f, self.btn_primary_set, self.btn_end_m1f, self.btn_end_p1f, self.btn_end_set, self.btn_delete):
@@ -480,8 +554,13 @@ class CodingInspectorController(QObject):
         obs, old_row = self._obs(), store.events[row_idx]
         offset = dec(str(obs.get(cfg.TIME_OFFSET, 0) or 0))
         quantized, (p_start, p_end) = max(min(dec("0.000"), offset), new_time.quantize(dec("0.001"))), self._find_state_pair(store, row_idx)
-        if p_start is not None and p_end is not None and ((row_idx == p_start and quantized >= dec(str(store.events[p_end][0]))) or (row_idx == p_end and quantized <= dec(str(store.events[p_start][0])))):
-            return self._err("Start time must stay before End time." if row_idx == p_start else "End time must stay after Start time.")
+        if old_row[2] in set(getattr(win, "state_behaviors_codes", ()) or ()):
+            occ = self._state_occurrences(store, old_row)
+            pos = occ.index(row_idx)
+            if pos > 0 and not (prev_t := dec(str(store.events[occ[pos - 1]][0]))).is_nan() and quantized <= prev_t:
+                return self._err("End time must stay after Start time." if (p_end == row_idx and p_start == occ[pos - 1]) else "Timestamp cannot cross or overlap the previous bout.")
+            if pos + 1 < len(occ) and not (next_t := dec(str(store.events[occ[pos + 1]][0]))).is_nan() and quantized >= next_t:
+                return self._err("Start time must stay before End time." if (p_start == row_idx and p_end == occ[pos + 1]) else "Timestamp cannot cross or overlap the next bout.")
         if any(i != row_idx and r[0] == quantized and r[1] == old_row[1] and r[2] == old_row[2] for i, r in enumerate(store.events)):
             return self._err("Duplicate event timestamp for the same subject and behavior.")
         self._err("")
@@ -519,10 +598,8 @@ class CodingInspectorController(QObject):
         store = getattr(self._win, "event_store", None)
         if store is None or self._pair_start_idx is None or self._pair_end_idx is None:
             return False
-        r = store.events[self._pair_end_idx]
-        nxt = next((i for i in range(self._pair_end_idx + 1, len(store.events)) if (store.events[i][1], store.events[i][2], store.events[i][3]) == (r[1], r[2], r[3])), None)
-        if nxt is None:
-            return self._err("No following bout with matching subject, behavior, and modifier to merge.")
+        if (nxt := self._next_paired_start(store, self._pair_end_idx)) is None:
+            return self._err("No following complete bout with matching subject, behavior, and modifier to merge.")
         self._err("")
         self._run_store_edit("Merge state bouts", lambda s: s.delete_indices([self._pair_end_idx, nxt]))
         return True

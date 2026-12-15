@@ -13,8 +13,8 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QPointF, Qt, QTimer
-from PySide6.QtGui import QColor, QImage, QKeyEvent, QMouseEvent
-from PySide6.QtWidgets import QApplication, QDialog, QStyleOptionViewItem
+from PySide6.QtGui import QColor, QImage, QKeyEvent, QMouseEvent, QPainter
+from PySide6.QtWidgets import QApplication, QDialog, QLineEdit, QStyleOptionViewItem, QVBoxLayout
 
 from boris import (
     audio_stream,
@@ -22,6 +22,7 @@ from boris import (
     dialog,
     observation_operations,
     player_dock_widget,
+    project_functions,
     select_modifiers,
     workspace_ux,
 )
@@ -218,9 +219,9 @@ def test_dense_ethogram_palette_subjects_and_alert_no_focal(qapp, tmp_path, monk
         workspace_ux.apply_workspace_preset(win, "coding")
         assert win.dwSubjects.isVisible()
 
-        # 2) Dense 24-behavior palette: full Code column >= 200 px, raw item text preserved, delegate formats [k] & St/Pt
+        # 2) Dense 24-behavior palette: full Code column >= 240 px, raw item text preserved, delegate formats [k] & St/Pt
         assert win.twEthogram.rowCount() == 24
-        assert win.twEthogram.columnWidth(1) >= 200
+        assert win.twEthogram.columnWidth(1) >= 240
         assert win.twEthogram.item(0, 0).text() == "a"
         assert win.twEthogram.item(0, 1).text() == "ApproachTowardOwner"
         assert win.twEthogram.item(0, 2).text() == "State event"
@@ -260,7 +261,7 @@ def test_dense_ethogram_palette_subjects_and_alert_no_focal(qapp, tmp_path, monk
         assert len(win.event_store.events) == 0
         win.config_param["alert_if_no_focal_subject"] = False
 
-        # 3) >= 2 subjects: keyed pill bar visible with focal highlight & live open-state count badge
+        # 3) >= 2 subjects: keyed pill bar visible with focal highlight, live open-state count badge, Code >= 240 px & video >= 40%
         observation_operations.close_observation(win, check_unpaired=False)
         pj_two = _dense_24_project(
             str(media),
@@ -272,19 +273,46 @@ def test_dense_ethogram_palette_subjects_and_alert_no_focal(qapp, tmp_path, monk
         pj_two[cfg.OBSERVATIONS]["obs1"][cfg.EVENTS] = [[dec("5.000"), "Alice", "ApproachTowardToy", "", "", 125]]
         win.load_project(str(tmp_path / "dense2.boris"), False, pj_two)
         assert observation_operations.load_observation(win, "obs1", cfg.OBS_START) == ""
+        win.resize(1920, 1080)
         win.dw_player[0].player.time_pos = 15.0
         win.mpv_timer_out(value=15.0, force=True)
-        qapp.processEvents()
+        for _ in range(3):
+            qapp.processEvents()
 
         assert ci.subject_bar.isVisible()
+        assert win.studio_stage.active_states_bar.isVisible()
+        assert win.studio_stage.media_timeline.isVisible()
         assert "Alice" in ci._subject_buttons and "Bob" in ci._subject_buttons
         assert "· 1" in ci._subject_buttons["Alice"].text()
         ci._subject_buttons["Alice"].click()
         assert win.currentSubject == "Alice"
         assert ci._subject_buttons["Alice"].isChecked()
-        # Active state highlighted in twEthogram with bold font & elapsed duration tooltip
+        for dock_widths in (None, [360, 390]):
+            if dock_widths is not None:
+                win.resizeDocks([win.dwEthogram, win.dwEvents], dock_widths, Qt.Orientation.Horizontal)
+                for _ in range(3):
+                    qapp.processEvents()
+            assert win.twEthogram.columnWidth(1) >= 240, f"Code col too narrow ({win.twEthogram.columnWidth(1)}) for docks={dock_widths}"
+            dw0 = win.dw_player[0]
+            ratio = (dw0.width() * dw0.height()) / (win.width() * win.height())
+            assert ratio >= 0.40, f"Video area ratio {ratio:.4f} < 0.40 for docks={dock_widths}"
+        # Active state highlighted in twEthogram with bold font, elapsed tooltip, AND visibly painted elapsed badge (raw text preserved)
+        assert win.twEthogram.item(2, 1).text() == "ApproachTowardToy"
         assert win.twEthogram.item(2, 1).font().bold()
         assert "elapsed 00:10" in win.twEthogram.item(2, 1).toolTip()
+        drawn_palette: list[str] = []
+        orig_draw = QPainter.drawText
+
+        def _spy_palette(self_p, *args, **kwargs):
+            for a in args:
+                if isinstance(a, str):
+                    drawn_palette.append(a)
+            return orig_draw(self_p, *args, **kwargs)
+
+        monkeypatch.setattr(QPainter, "drawText", _spy_palette)
+        win.twEthogram.viewport().render(QImage(max(1, win.twEthogram.viewport().width()), max(1, win.twEthogram.viewport().height()), QImage.Format.Format_ARGB32))
+        assert any("00:10" in s for s in drawn_palette)
+        assert win.twEthogram.item(2, 1).text() == "ApproachTowardToy"
     finally:
         _teardown(qapp, win)
 
@@ -313,7 +341,7 @@ def test_active_states_bar_end_ask_at_stop_and_cancel_undo(qapp, tmp_path, monke
         qapp.processEvents()
 
         assert bar.isVisible()
-        assert any("ApproachTowardToy" in lb.text() and "00:12" in lb.text() for lb in bar._chip_labels)
+        assert any("ApproachTowardToy" in lb.text() and "00:10" in lb.text() and "00:12" in lb.text() for lb in bar._chip_labels)
 
         # Cancel (×) deletes unpaired open start undoably
         cancel_btn = bar.findChild(type(win.coding_inspector.btn_edit_ethogram), "btn_active_state_cancel")
@@ -355,6 +383,51 @@ def test_active_states_bar_end_ask_at_stop_and_cancel_undo(qapp, tmp_path, monke
         _teardown(qapp, win)
 
 
+def test_active_states_bar_protects_paired_bouts_during_playback(qapp, tmp_path, monkeypatch):
+    win = _make_window(qapp, tmp_path, monkeypatch)
+    try:
+        media = tmp_path / "clip.mp4"
+        media.write_bytes(b"mp4")
+        pj = _dense_24_project(str(media), subjects={})
+        pj[cfg.OBSERVATIONS]["obs1"][cfg.EVENTS] = [
+            [dec("10.000"), "", "ApproachTowardOwner", "Owner|Toy", "", 250],
+            [dec("20.000"), "", "ApproachTowardOwner", "Owner|Toy", "", 500],
+            [dec("30.000"), "", "ApproachTowardOwner", "Owner|Toy", "", 750],
+            [dec("40.000"), "", "ApproachTowardOwner", "Owner|Toy", "", 1000],
+        ]
+        win.load_project(str(tmp_path / "paired.boris"), False, pj)
+        assert observation_operations.load_observation(win, "obs1", cfg.OBS_START) == ""
+        win.show()
+        win.dw_player[0].player.time_pos = 15.0
+        win.mpv_timer_out(value=15.0, force=True)
+        qapp.processEvents()
+
+        ci, bar, store = win.coding_inspector, win.studio_stage.active_states_bar, win.event_store
+        assert bar.isVisible()
+        assert any("ApproachTowardOwner" in lb.text() and "00:10" in lb.text() and "00:05" in lb.text() for lb in bar._chip_labels)
+        # Paired historical bout must NOT expose Cancel (×) or End, and handlers must refuse
+        assert bar.findChild(type(ci.btn_edit_ethogram), "btn_active_state_cancel") is None
+        assert bar.findChild(type(ci.btn_edit_ethogram), "btn_active_state_end") is None
+        assert ci._cancel_open_state(0) is False
+        assert ci._end_open_state("", "ApproachTowardOwner", "Owner|Toy") is False
+        assert [r[0] for r in store.events] == [dec("10.000"), dec("20.000"), dec("30.000"), dec("40.000")]
+        assert project_functions.check_state_events_obs("obs1", win.pj[cfg.ETHOGRAM], win.pj[cfg.OBSERVATIONS]["obs1"])[0] is True
+
+        # A genuinely unpaired start CAN still be canceled cleanly with Undo
+        store.insert([dec("50.000"), "", "ApproachTowardToy", "", "", 1250], keep_sorted=True)
+        win.dw_player[0].player.time_pos = 55.0
+        win.mpv_timer_out(value=55.0, force=True)
+        qapp.processEvents()
+        cancel_btn = bar.findChild(type(ci.btn_edit_ethogram), "btn_active_state_cancel")
+        assert cancel_btn is not None
+        cancel_btn.click()
+        assert [r[0] for r in store.events] == [dec("10.000"), dec("20.000"), dec("30.000"), dec("40.000")]
+        win.undo_stack.undo()
+        assert [r[0] for r in store.events] == [dec("10.000"), dec("20.000"), dec("30.000"), dec("40.000"), dec("50.000")]
+    finally:
+        _teardown(qapp, win)
+
+
 def test_modifier_popover_restores_focus_to_parent(qapp, tmp_path, monkeypatch):
     win = _make_window(qapp, tmp_path, monkeypatch)
     try:
@@ -373,6 +446,42 @@ def test_modifier_popover_restores_focus_to_parent(qapp, tmp_path, monkeypatch):
         assert "activate" in focus_calls and "focus" in focus_calls
         pop.deleteLater()
     finally:
+        _teardown(qapp, win)
+
+
+def test_modifier_popover_restores_focus_to_active_child_dialog(qapp, tmp_path, monkeypatch):
+    win = _make_window(qapp, tmp_path, monkeypatch)
+    child_dlg = QDialog(win)
+    try:
+        lay = QVBoxLayout(child_dlg)
+        child_edit = QLineEdit(child_dlg)
+        lay.addWidget(child_edit)
+        win.show()
+        child_dlg.show()
+        child_dlg.activateWindow()
+        child_edit.setFocus()
+        qapp.processEvents()
+
+        monkeypatch.setattr(QApplication, "activeWindow", classmethod(lambda _cls: child_dlg))
+        monkeypatch.setattr(QApplication, "focusWidget", classmethod(lambda _cls: child_edit))
+        events: list[str] = []
+        orig_win_act, orig_dlg_act, orig_edit_focus = win.activateWindow, child_dlg.activateWindow, child_edit.setFocus
+        monkeypatch.setattr(win, "activateWindow", lambda: (events.append("win_activate"), orig_win_act()))
+        monkeypatch.setattr(child_dlg, "activateWindow", lambda: (events.append("dlg_activate"), orig_dlg_act()))
+        monkeypatch.setattr(child_edit, "setFocus", lambda: (events.append("edit_focus"), orig_edit_focus()))
+
+        mods = {"0": {"name": "Speed", "type": cfg.SINGLE_SELECTION, "values": ["Fast", "Slow"]}}
+        pop = select_modifiers.ModifiersList("RUN", copy.deepcopy(mods), "", parent=win)
+        pop.show_non_modal()
+        assert pop.parentWidget() is win
+        assert pop._prev_window is not None and pop._prev_window() is child_dlg
+        pop.reject()
+        assert "dlg_activate" in events and "edit_focus" in events
+        assert "win_activate" not in events
+        pop.deleteLater()
+    finally:
+        child_dlg.hide()
+        child_dlg.deleteLater()
         _teardown(qapp, win)
 
 
@@ -398,9 +507,12 @@ def test_events_header_columns_single_click_seek_and_inspector_actions(qapp, tmp
 
         ci = win.coding_inspector
         proxy = win.tv_events.model()
-        assert ci.lb_events_count.text() == "5 events"
+        assert ci.lb_events_count.text() == "Events (5)"
         assert ci.btn_events_unpaired.isVisible() and "1" in ci.btn_events_unpaired.text()
         assert not win.inline_event_filter.isVisible()
+        # Paired state START row Time cell formats "start – end"
+        time_cell_text = str(proxy.data(proxy.index(0, 0), Qt.ItemDataRole.DisplayRole))
+        assert "–" in time_cell_text and "10.000" in time_cell_text and "20.000" in time_cell_text
 
         # Filter (/) toggle button opens & closes inline_event_filter
         ci.btn_events_filter.click()
@@ -420,8 +532,18 @@ def test_events_header_columns_single_click_seek_and_inspector_actions(qapp, tmp
         assert proxy.data(proxy.index(0, mod_col), Qt.ItemDataRole.DisplayRole) == "Owner · Toy"
         assert win.event_store.events[0][3] == "Owner|Toy"
 
-        # Single-click seeks video & populates paired Start/End inspector
+        # Single-click seeks video & populates paired Start/End inspector; clicking left vs right half of Time seeks start vs end
         win.tv_events.selectRow(0)
+        rect0 = win.tv_events.visualRect(proxy.index(0, 0))
+        vp = win.tv_events.viewport()
+        QApplication.sendEvent(vp, _mouse_event(QEvent.Type.MouseButtonPress, rect0.left() + 6, rect0.center().y(), Qt.MouseButton.LeftButton))
+        QApplication.sendEvent(vp, _mouse_event(QEvent.Type.MouseButtonRelease, rect0.left() + 6, rect0.center().y(), Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton))
+        qapp.processEvents()
+        assert float(win.dw_player[0].player.time_pos) == pytest.approx(10.0, abs=0.05)
+        QApplication.sendEvent(vp, _mouse_event(QEvent.Type.MouseButtonPress, rect0.right() - 6, rect0.center().y(), Qt.MouseButton.LeftButton))
+        QApplication.sendEvent(vp, _mouse_event(QEvent.Type.MouseButtonRelease, rect0.right() - 6, rect0.center().y(), Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton))
+        qapp.processEvents()
+        assert float(win.dw_player[0].player.time_pos) == pytest.approx(20.0, abs=0.05)
         win.tv_events.clicked.emit(proxy.index(0, 0))
         qapp.processEvents()
         assert float(win.dw_player[0].player.time_pos) == pytest.approx(10.0, abs=0.05)
@@ -437,10 +559,18 @@ def test_events_header_columns_single_click_seek_and_inspector_actions(qapp, tmp
         stack.undo()
         assert win.event_store.events[0][0] == dec("10.000")
 
-        # Validation banner (non-modal) when attempting Start >= End
+        # Validation banner (non-modal) when attempting Start >= End OR crossing another bout of the same key
         win.dw_player[0].player.time_pos = 25.0
         assert ci.set_event_to_playhead(0) is False
         assert ci.lb_inspector_error.isVisible() and "before End" in ci.lb_inspector_error.text()
+        win.dw_player[0].player.time_pos = 35.0
+        assert ci.set_event_to_playhead(1) is False
+        assert ci.lb_inspector_error.isVisible() and "cross" in ci.lb_inspector_error.text().lower()
+        assert [r[0] for r in win.event_store.events] == [dec("10.000"), dec("20.000"), dec("30.000"), dec("40.000"), dec("50.000")]
+        win.dw_player[0].player.time_pos = 15.0
+        assert ci.set_event_to_playhead(2) is False
+        assert ci.lb_inspector_error.isVisible() and "cross" in ci.lb_inspector_error.text().lower()
+        assert [r[0] for r in win.event_store.events] == [dec("10.000"), dec("20.000"), dec("30.000"), dec("40.000"), dec("50.000")]
 
         # Set End boundary to current playhead (18.0s), undoable
         win.tv_events.selectRow(0)
@@ -461,11 +591,24 @@ def test_events_header_columns_single_click_seek_and_inspector_actions(qapp, tmp
 
         # Merge bout [10, 20] with next bout [30, 40] -> single [10, 40] bout in 1 undoable macro
         win.tv_events.selectRow(0)
+        assert ci.btn_merge.isEnabled()
         assert ci.merge_with_next_bout() is True
         assert len(win.event_store.events) == 3
         assert [r[0] for r in win.event_store.events[:2]] == [dec("10.000"), dec("40.000")]
         stack.undo()
         assert len(win.event_store.events) == 5
+
+        # Merge MUST disable & refuse if the next matching event is an unpaired start (40 s removed)
+        win.event_store.delete_indices([3])
+        win.load_tw_events("obs1")
+        win.tv_events.selectRow(0)
+        ci.refresh_inspector()
+        assert not ci.btn_merge.isEnabled()
+        assert ci.merge_with_next_bout() is False
+        assert [r[0] for r in win.event_store.events] == [dec("10.000"), dec("20.000"), dec("30.000"), dec("50.000")]
+        # Restore 40 s for unpaired-delete check
+        win.event_store.insert([dec("40.000"), "", "ApproachTowardOwner", "Owner|Toy", "", 1000], keep_sorted=True)
+        win.load_tw_events("obs1")
 
         # Unpaired jump pill jumps to unpaired event row 4, Delete removes it undoably
         ci.btn_events_unpaired.click()
@@ -510,6 +653,37 @@ def test_single_dialog_close_observation_open_states_guard(qapp, tmp_path, monke
         assert len(events) == expected_events
         if expected_stop_time is not None:
             assert events[-1][0] == expected_stop_time
+    finally:
+        _teardown(qapp, win)
+
+
+def test_close_observation_stop_at_end_keeps_multiple_unpaired_within_media_duration(qapp, tmp_path, monkeypatch):
+    win = _make_window(qapp, tmp_path, monkeypatch)
+    try:
+        media = tmp_path / "clip.mp4"
+        media.write_bytes(b"mp4")
+        pj = _dense_24_project(str(media))
+        pj[cfg.OBSERVATIONS]["obs1"][cfg.EVENTS] = [
+            [dec("50.000"), "", "ApproachTowardToy", "", "", 1250],
+            [dec("60.000"), "", "ApproachTowardOwner", "Owner|Toy", "", 1500],
+        ]
+        win.load_project(str(tmp_path / "guard_multi.boris"), False, pj)
+        assert observation_operations.load_observation(win, "obs1", cfg.OBS_START) == ""
+
+        orig_exec = QDialog.exec
+        monkeypatch.setattr(
+            observation_operations.OpenStatesCloseDialog,
+            "exec",
+            lambda dlg_self: (QTimer.singleShot(0, dlg_self.btn_stop_end.click), orig_exec(dlg_self))[1],
+        )
+        assert observation_operations.check_unpaired_before_close_observation(win) is True
+        obs = win.pj[cfg.OBSERVATIONS]["obs1"]
+        events = obs[cfg.EVENTS]
+        assert len(events) == 4
+        assert project_functions.check_state_events_obs("obs1", win.pj[cfg.ETHOGRAM], obs)[0] is True
+        inserted_stops = [e[0] for e in events if e[0] > dec("60.000")]
+        assert len(inserted_stops) == 2
+        assert all(dec("60.000") < ts <= dec("120.000") for ts in inserted_stops)
     finally:
         _teardown(qapp, win)
 
@@ -593,18 +767,55 @@ def test_embedded_media_timeline_labels_zoom_audio_pyramid_and_live_scrub(qapp, 
         _teardown(qapp, win)
 
 
+def test_studio_stage_clears_previous_waveform_immediately_on_clip_switch(qapp, tmp_path, monkeypatch):
+    win = _make_window(qapp, tmp_path, monkeypatch)
+    try:
+        clip1, clip2 = tmp_path / "clip1.mp4", tmp_path / "clip2.mp4"
+        clip1.write_bytes(b"mp4-1")
+        clip2.write_bytes(b"mp4-2")
+        pj = _dense_24_project(str(clip1), has_audio=True)
+        pj[cfg.OBSERVATIONS]["obs1"][cfg.MEDIA_INFO][cfg.HAS_AUDIO][str(clip2)] = True
+        win.load_project(str(tmp_path / "switch.boris"), False, pj)
+        assert observation_operations.load_observation(win, "obs1", cfg.OBS_START) == ""
+
+        stage = win.studio_stage
+        tl = stage.media_timeline
+        mins = np.full(100, -12000, dtype=np.int16)
+        maxs = np.full(100, 12000, dtype=np.int16)
+        pyr1 = audio_stream.AudioPeakPyramid(sample_rate=1000, bin_sizes=(500,), levels=((mins, maxs),), total_samples=50_000, media_path=str(clip1), complete=True)
+        tl.set_audio_pyramid(pyr1, str(clip1), start_time_s=0.0)
+        stage._audio_enabled = True
+        stage._audio_loaded_path = str(clip1)
+        delayed_loader = SimpleNamespace(start=Mock(), cancel=Mock())
+        stage._audio_loader = delayed_loader
+
+        monkeypatch.setattr(win, "current_media_path", lambda _idx=0: (0, str(clip2)))
+        stage.sync_media_audio()
+
+        assert tl._audio_pyramid is None
+        assert tl._audio_media_path == ""
+        assert delayed_loader.start.call_count == 1
+        assert delayed_loader.start.call_args.args[0] == str(clip2)
+    finally:
+        _teardown(qapp, win)
+
+
 def test_timeline_track_labels_omit_no_focal_prefix(qapp, monkeypatch):
+    assert TimelineWidget._format_track_label("", "Groom", "self", False) == "Groom"
+    assert TimelineWidget._format_track_label("Alice", "Rest", "calm", False) == "Alice · Rest"
+    assert TimelineWidget._format_track_label("", "Groom", "self", True) == "Groom (self)"
+    assert TimelineWidget._format_track_label("Alice", "Rest", "calm", True) == "Alice · Rest (calm)"
+
     store = EventStore([
         [dec("5.000"), "", "Groom", "self", ""],
         [dec("10.000"), "Alice", "Rest", "calm", ""],
     ], cfg.MEDIA)
     w = TimelineWidget()
-    w.resize(600, 180)
+    w.resize(800, 180)
     w.set_event_store(store)
     w.set_view_range(0.0, 20.0)
 
     drawn: list[str] = []
-    from PySide6.QtGui import QPainter
     orig_draw = QPainter.drawText
 
     def _spy_draw(self, *args, **kwargs):
@@ -614,14 +825,14 @@ def test_timeline_track_labels_omit_no_focal_prefix(qapp, monkeypatch):
         return orig_draw(self, *args, **kwargs)
 
     monkeypatch.setattr(QPainter, "drawText", _spy_draw)
-    w.render(QImage(600, 180, QImage.Format.Format_ARGB32))
+    w.render(QImage(800, 180, QImage.Format.Format_ARGB32))
     assert any("Groom" in s for s in drawn)
     assert any("Alice · Rest" in s for s in drawn)
     assert not any("No focal" in s for s in drawn)
 
     drawn.clear()
     w.change_mode()
-    w.render(QImage(600, 180, QImage.Format.Format_ARGB32))
+    w.render(QImage(800, 180, QImage.Format.Format_ARGB32))
     assert any("Groom (self)" in s for s in drawn)
     assert any("Alice · Rest (calm)" in s for s in drawn)
     assert not any("No focal" in s for s in drawn)

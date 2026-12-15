@@ -349,8 +349,7 @@ class EventStore:
         else:
             self._event_key_counts[key] = nxt
 
-    def state_occurrence_parity(self, row_idx: int) -> int | None:
-        """Return 0 (START) or 1 (STOP) parity for row_idx in O(log K), or None if unindexed."""
+    def _state_occ_pos(self, row_idx: int) -> tuple[int, list[Any], bool] | None:
         self._ensure_fresh()
         if not self._index_valid or row_idx < 0 or row_idx >= len(self._events):
             return None
@@ -368,11 +367,25 @@ class EventStore:
                     r = events[i]
                     if r[_SUBJECT_COL] == subj and r[_CODE_COL] == code and r[_MODIFIER_COL] == mod:
                         before += 1
-            return before & 1
+            return before, ts, True
         if self._unsorted_ready and not self._unsorted_has_skipped:
             rows = self._unsorted_scmt.get(subj, {}).get(code, {}).get(mod)
-            return None if not rows else (bisect_left(rows, row_idx) & 1)
+            return None if not rows else (bisect_left(rows, row_idx), rows, False)
         return None
+
+    def state_occurrence_parity(self, row_idx: int) -> int | None:
+        """Return 0 (START) or 1 (STOP) parity for row_idx in O(log K), or None if unindexed."""
+        info = self._state_occ_pos(row_idx)
+        return None if info is None else (info[0] & 1)
+
+    def state_pair_end_time(self, row_idx: int) -> Any | None:
+        """Return the matching STOP time for a paired START row_idx in O(log K), or None."""
+        info = self._state_occ_pos(row_idx)
+        if info is None or (info[0] & 1) != 0 or info[0] + 1 >= len(info[1]):
+            return None
+        if info[2]:
+            return info[1][info[0] + 1] if self._state_key_col == _TIME_COL else None
+        return self._events[info[1][info[0] + 1]][_TIME_COL] if info[1][info[0]] == row_idx else None
 
     def last_state_row_index(self, subject: str, code: str, modifier: str) -> int:
         """Return an upper-bound row index for the last occurrence of (subject, code, modifier), or -1 if none."""

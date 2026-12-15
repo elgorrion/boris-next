@@ -490,7 +490,7 @@ class StudioStage(qtw.QStackedWidget):
         self.media_splitter.setCollapsible(1, True)
         self.media_splitter.setStretchFactor(0, 4)
         self.media_splitter.setStretchFactor(1, 1)
-        self.media_splitter.setSizes([790, 180])
+        self.media_splitter.setSizes([835, 145])
         mlay.addWidget(self.media_splitter, 1)
         self.studio_stack.addWidget(self.page_media)
 
@@ -924,6 +924,8 @@ class StudioStage(qtw.QStackedWidget):
     def _on_audio_peaks(self, pyramid: Any) -> None:
         if not self._audio_enabled:
             return
+        if (p_path := getattr(pyramid, "media_path", "")) and self._audio_loaded_path and p_path != self._audio_loaded_path:
+            return
         win = self._win
         off = None
         if getattr(win, "observationId", "") and getattr(win, "dw_player", None):
@@ -950,6 +952,7 @@ class StudioStage(qtw.QStackedWidget):
             return self._on_audio_failed("no audio stream in current media file")
         if media_path == self._audio_loaded_path and getattr(self.media_timeline, "_audio_pyramid", None) is not None:
             return
+        self.media_timeline.set_audio_pyramid(None, "")
         self._audio_loaded_path = media_path
         ff_bin = getattr(win, "ffmpeg_bin", "") or (found if (found_ok := util.check_ffmpeg_path())[0] and (found := found_ok[1]) else "")
         self.media_timeline.btn_audio.setToolTip("Loading audio waveform peaks…")

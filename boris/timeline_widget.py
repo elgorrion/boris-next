@@ -237,7 +237,7 @@ class TimelineWidget(QWidget):
 
     def _geometry_metrics(self) -> tuple[float, float, float, float, float, float]:
         w, plot_h = float(max(1, self.width())), float(max(_RULER_H + 16, self.height() - _BAR_H))
-        lw, ty0 = min(150.0, max(64.0, w * 0.2)), float(_RULER_H + (_AUDIO_H if self._has_audio() else 0))
+        lw, ty0 = min(180.0, max(96.0, w * 0.24)), float(_RULER_H + (_AUDIO_H if self._has_audio() else 0))
         return lw, lw, max(1.0, w - _RIGHT_PAD - lw), ty0, max(1.0, plot_h - ty0), plot_h
 
     def time_to_x(self, t: float) -> float:
@@ -414,6 +414,11 @@ class TimelineWidget(QWidget):
         painter.setPen(QPen(theme.timeline_palette()["border"], 1.0))
         painter.drawLine(QLineF(0.0, y1, float(self.width()), y1))
 
+    @staticmethod
+    def _format_track_label(subj: str, code: str, mod: str, include_mods: bool) -> str:
+        base = f"{subj} · {code}" if subj else code
+        return f"{base} ({mod})" if (include_mods and mod) else base
+
     def paintEvent(self, _event: Any) -> None:
         painter, tp = QPainter(self), theme.timeline_palette()
         label_w, x0, tw, ty0, th, plot_h = self._geometry_metrics()
@@ -451,8 +456,7 @@ class TimelineWidget(QWidget):
                     painter.fillRect(QRectF(0.0, ly, width_f, lane_h), alt_col)
                 lane_lines.append(QLineF(0.0, ly + lane_h, width_f, ly + lane_h))
                 painter.fillRect(QRectF(4.0, ly + 0.5 * (lane_h - 8.0), 8.0, 8.0), self._color_for_code(code, idx))
-                base_label = f"{subj} · {code}" if subj else code
-                raw_label = f"{base_label} ({mod})" if (include_mods and mod) else base_label
+                raw_label = self._format_track_label(subj, code, mod, include_mods)
                 painter.setPen(text_col)
                 painter.drawText(QRectF(16.0, ly, label_w - 18.0, lane_h), _ALIGN_L, fm.elidedText(raw_label, Qt.TextElideMode.ElideRight, int(label_w - 18.0)))
             painter.setPen(grid_pen)

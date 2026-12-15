@@ -75,7 +75,8 @@ def fix_unpaired_events(self, silent_mode: bool = False, fix_at_time: dec | None
             QMessageBox.information(None, cfg.programName, "All state events are already paired")
             return
 
-        if fix_at_time is None:
+        explicit_time = fix_at_time is not None
+        if not explicit_time:
             w = dialog.Ask_time(0)
             w.setWindowTitle("Fix UNPAIRED state events")
             w.label.setText("Fix UNPAIRED events at time:")
@@ -100,7 +101,8 @@ def fix_unpaired_events(self, silent_mode: bool = False, fix_at_time: dec | None
         events_to_add = project_functions.fix_unpaired_state_events(
             self.pj[cfg.ETHOGRAM],
             self.pj[cfg.OBSERVATIONS][self.observationId],
-            fix_at_time - dec("0.001"),
+            fix_at_time if explicit_time else (fix_at_time - dec("0.001")),
+            clamp_max=explicit_time,
         )
 
         if events_to_add:

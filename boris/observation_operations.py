@@ -271,7 +271,7 @@ def check_unpaired_before_close_observation(self) -> bool:
     if dlg.choice in ("last", "end"):
         from . import state_events
 
-        target_t = (last_t + dec("0.001")) if (dlg.choice == "last" and last_t is not None) else (max(end_t, last_t + dec("0.001")) if (end_t is not None and last_t is not None) else end_t)
+        target_t = (last_t + dec("0.001")) if (dlg.choice == "last" and last_t is not None) else end_t
         if target_t is not None:
             state_events.fix_unpaired_events(self, silent_mode=True, fix_at_time=target_t.quantize(dec("0.001")))
     return True
@@ -1987,7 +1987,7 @@ def initialize_new_media_observation(self) -> bool:
     if first_layout:
         if getattr(self, "studio_stage", None) is not None:
             self.dw_info.setVisible(False)
-            self.resizeDocks([self.dwEthogram, self.dwEvents], [320, 380], Qt.Orientation.Horizontal)
+            self.resizeDocks([self.dwEthogram, self.dwEvents], [355, 375], Qt.Orientation.Horizontal)
         self.saved_state = self.saveState()
         self.restoreState(self.saved_state)
     else:

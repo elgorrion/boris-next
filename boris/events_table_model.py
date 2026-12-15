@@ -46,7 +46,7 @@ class EventsTableModel(QAbstractTableModel):
         self._state_codes: frozenset[str] = frozenset()
         self._col_map: tuple[int | None, ...] = ()
         self._type_col = self._frame_col = self._image_path_col = self._code_col = self._mod_col = self._frame_idx = self._synced_revision = self._fallback_rev = -1
-        self._is_media, self._mask_image_paths, self._pending_op, self._fallback_states = False, False, "", []
+        self._is_media, self._mask_image_paths, self._paired_time_display, self._pending_op, self._fallback_states = False, False, False, "", []
         self._behavior_colors: dict[str, QColor] = {}
         self._proxy_ref: weakref.ReferenceType[EventsFilterProxyModel] | None = None
 
@@ -228,6 +228,26 @@ class EventsTableModel(QAbstractTableModel):
             return cfg.STOP if parity else cfg.START
         return self._compute_fallback_states()[row_idx]
 
+    def set_paired_time_display(self, enabled: bool) -> None:
+        """Toggle display-only 'start – end' formatting on paired state START rows."""
+        enabled = bool(enabled)
+        if enabled == self._paired_time_display:
+            return
+        self._paired_time_display = enabled
+        if self._store is not None and self._store.events:
+            self.dataChanged.emit(self.index(0, 0), self.index(len(self._store.events) - 1, 0), _DISPLAY_ROLES)
+
+    def paired_end_time(self, row_idx: int) -> Any | None:
+        """Return matching STOP timestamp for a paired START row_idx, or None."""
+        store = self._store
+        if store is None or not self._state_codes or row_idx < 0 or row_idx >= len(store.events):
+            return None
+        row = store.events[row_idx]
+        if len(row) <= _CODE_IDX or row[_CODE_IDX] not in self._state_codes:
+            return None
+        end_t = store.state_pair_end_time(row_idx)
+        return None if (end_t is None or event_store_mod._is_nan(end_t)) else end_t
+
     def raw_row(self, row_idx: int) -> list[Any]:
         assert self._store is not None
         return self._store.events[row_idx]
@@ -252,7 +272,10 @@ class EventsTableModel(QAbstractTableModel):
                 return self.state_for_row(row_idx)
             row = events[row_idx]
             if col_idx == 0:
-                return util.convertTime(self._time_format, row[event_col])
+                t_str = util.convertTime(self._time_format, row[event_col])
+                if self._paired_time_display and not event_store_mod._is_nan(row[event_col]) and (end_t := self.paired_end_time(row_idx)) is not None:
+                    return f"{t_str} – {util.convertTime(self._time_format, end_t)}"
+                return t_str
             if self._mask_image_paths and col_idx == self._image_path_col:
                 return "Masked"
             if event_col < len(row):
@@ -271,22 +294,23 @@ class EventsTableModel(QAbstractTableModel):
                 return theme.state_cell_brush(state, is_bg=(role == _BG_ROLE))
         return None
 
-    def _emit_state_range(self, first_row: int, last_row: int) -> bool:
-        n = 0 if self._store is None else len(self._store.events)
-        if self._type_col < 0 or n == 0:
-            return False
-        lo, hi = max(0, first_row), min(n - 1, last_row)
-        if lo > hi:
-            return False
+    def _emit_col_range(self, lo: int, hi: int, col: int, roles: list[int], *, respect_state_filter: bool = False) -> None:
         proxy = self._proxy()
-        suppress = proxy is not None and proxy.is_filtered and not proxy.depends_on_state_type and proxy.dynamicSortFilter()
+        suppress = proxy is not None and proxy.is_filtered and proxy.dynamicSortFilter() and (not respect_state_filter or not proxy.depends_on_state_type)
         if suppress:
             proxy.setDynamicSortFilter(False)
         try:
-            self.dataChanged.emit(self.index(lo, self._type_col), self.index(hi, self._type_col), _STATE_ROLES)
+            self.dataChanged.emit(self.index(lo, col), self.index(hi, col), roles)
         finally:
             if suppress:
                 proxy.setDynamicSortFilter(True)
+
+    def _emit_state_range(self, first_row: int, last_row: int) -> bool:
+        n = 0 if self._store is None else len(self._store.events)
+        lo, hi = max(0, first_row), min(n - 1, last_row)
+        if self._type_col < 0 or n == 0 or lo > hi:
+            return False
+        self._emit_col_range(lo, hi, self._type_col, _STATE_ROLES, respect_state_filter=True)
         return True
 
     def _state_key(self, row: Sequence[Any]) -> tuple[str, str, str] | None:
@@ -366,6 +390,8 @@ class EventsTableModel(QAbstractTableModel):
                 self._emit_state_range(min(old_idx, new_idx), max(old_idx, new_idx))
             else:
                 self._emit_state_keys_from(((old_idx, old_key), (new_idx, new_key)))
+        if self._paired_time_display and store.events:
+            self._emit_col_range(0, len(store.events) - 1, 0, _DISPLAY_ROLES)
 
 
 class EventsFilterProxyModel(QSortFilterProxyModel):

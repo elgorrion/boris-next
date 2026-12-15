@@ -2,6 +2,7 @@
 BORIS
 Behavioral Observation Research Interactive Software
 Copyright 2012-2026 Olivier Friard
+Modified 2026 ElGorrion (non-destructive master-detail Project & Ethogram Editor)
 
 This file is part of BORIS.
 
@@ -17,2135 +18,1230 @@ This file is part of BORIS.
 
   You should have received a copy of the GNU General Public License
   along with this program; if not see <http://www.gnu.org/licenses/>.
-
 """
 
+from __future__ import annotations
+
+import copy
 import json
-import logging
-import re
+from typing import Any
 
 from PySide6.QtCore import QDateTime, Qt
-from PySide6.QtGui import QColor, QKeySequence
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QCheckBox,
     QColorDialog,
+    QComboBox,
+    QDateTimeEdit,
     QDialog,
-    QFileDialog,
+    QFormLayout,
+    QGridLayout,
+    QGroupBox,
     QHBoxLayout,
-    QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
-    QSizePolicy,
-    QSpacerItem,
+    QRadioButton,
+    QScrollArea,
+    QSplitter,
+    QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
+    QWidget,
 )
 
-from . import add_modifier, converters, dialog, exclusion_matrix, project_import_export
-from . import behavior_shortcut_qevent as behavior_shortcut
 from . import config as cfg
+from . import project_import_export
 from . import utilities as util
-from .project_ui import Ui_dlgProject
+
+_STATE_TYPES = set(cfg.STATE_EVENT_TYPES)
+_INDVAR_TYPES = (cfg.TEXT, cfg.NUMERIC, cfg.SET_OF_VALUES, cfg.TIMESTAMP)
 
 
-class BehavioralCategories(QDialog):
-    """
-    Class for managing the behavioral categories
-    """
+def _is_state_type(btype: str) -> bool:
+    return btype in _STATE_TYPES or cfg.STATE in str(btype or "").upper()
 
-    def __init__(self, pj):
-        super().__init__()
 
-        self.pj = pj
-        self.setWindowTitle("Behavioral categories")
+def _parse_excluded(raw: str) -> list[str]:
+    return [tok.strip() for tok in (raw or "").split(",") if tok.strip()]
 
-        self.renamed = None
-        self.removed = None
 
-        self.vbox = QVBoxLayout(self)
+def _format_excluded(items: list[str]) -> str:
+    seen: list[str] = []
+    for item in items:
+        if item and item not in seen:
+            seen.append(item)
+    return ",".join(seen)
 
-        self.label = QLabel()
-        self.label.setText("Behavioral categories")
-        self.vbox.addWidget(self.label)
 
-        # self.lw = QListWidget()
-        self.lw = QTableWidget()
-        self.lw.cellDoubleClicked[int, int].connect(self.lw_double_clicked)
+def used_codes_and_subjects(pj: dict[str, Any]) -> tuple[set[str], set[str]]:
+    """Return behavior codes and subject names referenced by any coded event."""
+    used_behaviors: set[str] = set()
+    used_subjects: set[str] = set()
+    for obs in (pj.get(cfg.OBSERVATIONS) or {}).values():
+        for ev in obs.get(cfg.EVENTS) or ():
+            if len(ev) > cfg.EVENT_BEHAVIOR_FIELD_IDX and ev[cfg.EVENT_BEHAVIOR_FIELD_IDX]:
+                used_behaviors.add(str(ev[cfg.EVENT_BEHAVIOR_FIELD_IDX]))
+            if len(ev) > cfg.EVENT_SUBJECT_FIELD_IDX and ev[cfg.EVENT_SUBJECT_FIELD_IDX]:
+                used_subjects.add(str(ev[cfg.EVENT_SUBJECT_FIELD_IDX]))
+    return used_behaviors, used_subjects
 
-        # add categories
-        self.lw.setColumnCount(2)
-        self.lw.setHorizontalHeaderLabels(["Category name", "Color"])
-        self.lw.setEditTriggers(QAbstractItemView.NoEditTriggers)
 
-        self.lw.setSelectionMode(QAbstractItemView.SingleSelection)
+def propagate_renames(
+    pj: dict[str, Any],
+    behavior_renames: dict[str, str],
+    subject_renames: dict[str, str],
+    current_subject: str = "",
+) -> str:
+    """Propagate behavior and subject renames across observations, exclusions, and coding maps."""
+    bmap = {old: new for old, new in behavior_renames.items() if old and new and old != new}
+    smap = {old: new for old, new in subject_renames.items() if old and new and old != new}
+    if not bmap and not smap:
+        return current_subject
 
-        behavioral_categories: list = []
+    for obs in (pj.get(cfg.OBSERVATIONS) or {}).values():
+        for ev in obs.get(cfg.EVENTS) or ():
+            if bmap and len(ev) > cfg.EVENT_BEHAVIOR_FIELD_IDX and ev[cfg.EVENT_BEHAVIOR_FIELD_IDX] in bmap:
+                ev[cfg.EVENT_BEHAVIOR_FIELD_IDX] = bmap[ev[cfg.EVENT_BEHAVIOR_FIELD_IDX]]
+            if smap and len(ev) > cfg.EVENT_SUBJECT_FIELD_IDX and ev[cfg.EVENT_SUBJECT_FIELD_IDX] in smap:
+                ev[cfg.EVENT_SUBJECT_FIELD_IDX] = smap[ev[cfg.EVENT_SUBJECT_FIELD_IDX]]
+        for key, mapping in (("filtered_behaviors", bmap), ("FILTERED_BEHAVIORS", bmap), ("filtered_subjects", smap), ("FILTERED_SUBJECTS", smap)):
+            if mapping and isinstance(obs.get(key), list):
+                obs[key] = [mapping.get(v, v) for v in obs[key]]
 
-        if cfg.BEHAVIORAL_CATEGORIES_CONF in pj:
-            self.lw.setRowCount(len(pj.get(cfg.BEHAVIORAL_CATEGORIES_CONF, {})))
-            behav_cat = pj.get(cfg.BEHAVIORAL_CATEGORIES_CONF, {})
-            for idx, key in enumerate(behav_cat.keys()):
-                # name
-                item = QTableWidgetItem()
-                item.setText(behav_cat[key]["name"])
-                behavioral_categories.append(behav_cat[key]["name"])
-                self.lw.setItem(idx, 0, item)
-                # color
-                item = QTableWidgetItem()
-                item.setText(behav_cat[key].get(cfg.COLOR, ""))
-                if behav_cat[key].get(cfg.COLOR, ""):
-                    item.setBackground(QColor(behav_cat[key].get(cfg.COLOR, "")))
-                else:
-                    item.setBackground(self.not_editable_column_color())
-                self.lw.setItem(idx, 1, item)
-        else:
-            self.lw.setRowCount(len(pj.get(cfg.BEHAVIORAL_CATEGORIES, [])))
-            for idx, category in enumerate(sorted(pj.get(cfg.BEHAVIORAL_CATEGORIES, []))):
-                # name
-                item = QTableWidgetItem()
-                item.setText(category)
-                behavioral_categories.append(category)
-                self.lw.setItem(idx, 0, item)
-                # color
-                item = QTableWidgetItem()
-                item.setText("")
+    if bmap:
+        for beh in (pj.get(cfg.ETHOGRAM) or {}).values():
+            if beh.get("excluded"):
+                beh["excluded"] = _format_excluded([bmap.get(c, c) for c in _parse_excluded(beh["excluded"])])
+        for bcm in pj.get(cfg.BEHAVIORS_CODING_MAP) or ():
+            for area in (bcm.get("areas") or {}).values():
+                if area.get("code") in bmap:
+                    area["code"] = bmap[area["code"]]
 
-                self.lw.setItem(idx, 1, item)
+    return smap.get(current_subject, current_subject)
 
-        self.vbox.addWidget(self.lw)
 
-        self.hbox0 = QHBoxLayout()
-        self.pbAddCategory = QPushButton("Add category", clicked=self.add_behavioral_category)
-        self.pbRemoveCategory = QPushButton("Remove category", clicked=self.remove_behavioral_category)
-        self.pb_rename_category = QPushButton("Rename category", clicked=self.pb_rename_category_clicked)
+class _ModifiersSummaryDelegate(QStyledItemDelegate):
+    def displayText(self, value: Any, locale) -> str:
+        raw = str(value or "").strip()
+        if not raw:
+            return ""
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            return raw
+        if isinstance(data, dict) and data:
+            return f"{len(data)} set{'s' * (len(data) != 1)}"
+        return raw
 
-        spacerItem = QSpacerItem(40, 20, QSizePolicy.Expanding, QSizePolicy.Minimum)
-        self.hbox0.addItem(spacerItem)
-        self.hbox0.addWidget(self.pb_rename_category)
-        self.hbox0.addWidget(self.pbRemoveCategory)
-        self.hbox0.addWidget(self.pbAddCategory)
-        self.vbox.addLayout(self.hbox0)
 
-        hbox1 = QHBoxLayout()
-        self.pbOK = QPushButton(cfg.OK, clicked=self.accept)
-        self.pbCancel = QPushButton(cfg.CANCEL, clicked=self.accept)
+class _ExcludedCountDelegate(QStyledItemDelegate):
+    def displayText(self, value: Any, locale) -> str:
+        items = _parse_excluded(str(value or ""))
+        return f"{len(items)}" if items else ""
 
-        spacerItem = QSpacerItem(40, 20, QSizePolicy.Expanding, QSizePolicy.Minimum)
-        hbox1.addItem(spacerItem)
-        hbox1.addWidget(self.pbCancel)
-        hbox1.addWidget(self.pbOK)
-        self.vbox.addLayout(hbox1)
 
-        self.setLayout(self.vbox)
+class projectDialog(QDialog):
+    """Non-destructive resizable Master-Detail Project & Ethogram Editor."""
 
-        # check if behavioral categories are present in events
-        behavioral_categories_in_ethogram = set(
-            sorted([pj[cfg.ETHOGRAM][idx].get(cfg.BEHAVIOR_CATEGORY, "") for idx in pj.get(cfg.ETHOGRAM, {})])
+    def __init__(
+        self,
+        pj: dict[str, Any] | None = None,
+        config_param: dict[str, Any] | None = None,
+        *,
+        mode: str = cfg.EDIT,
+        project_file_name: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowFlags(
+            self.windowFlags()
+            | Qt.WindowType.WindowMaximizeButtonHint
+            | Qt.WindowType.WindowMinimizeButtonHint
         )
+        self.resize(1100, 680)
+        self.setMinimumSize(820, 520)
+        self.setWindowTitle("New project" if mode == cfg.NEW else "Project & Ethogram Editor")
 
-        if behavioral_categories_in_ethogram.difference(set(behavioral_categories)) and behavioral_categories_in_ethogram.difference(
-            set(behavioral_categories)
-        ) != {""}:
-            if (
-                dialog.MessageDialog(
-                    cfg.programName,
-                    (
-                        "There are behavioral categories that are present in ethogram but not defined.<br>"
-                        f"{behavioral_categories_in_ethogram.difference(set(behavioral_categories))}<br>"
-                        "<br>"
-                        "Do you want to add them in the behavioral categories list?"
-                    ),
-                    [cfg.YES, cfg.NO],
-                )
-                == cfg.YES
-            ):
-                # add behavioral categories present in ethogram in behavioal categories list
-                rc = self.lw.rowCount()
-                self.lw.setRowCount(rc + len(behavioral_categories_in_ethogram.difference(set(behavioral_categories))))
-                for idx, category in enumerate(sorted(list(behavioral_categories_in_ethogram.difference(set(behavioral_categories))))):
-                    # name
-                    item = QTableWidgetItem()
-                    item.setText(category)
-                    # behavioral_categories.append(category)
-                    self.lw.setItem(rc + idx, 0, item)
-                    # color
-                    item = QTableWidgetItem()
-                    item.setText("")
+        self.pj: dict[str, Any] = copy.deepcopy(pj) if pj is not None else copy.deepcopy(cfg.EMPTY_PROJECT)
+        self.config_param: dict[str, Any] = dict(config_param) if config_param is not None else dict(cfg.INIT_PARAM)
+        self._mode = mode
+        self._project_file_name = project_file_name
+        self._syncing_detail = False
+        self._syncing_mod = False
+        self.behavior_renames: dict[str, str] = {}
+        self.subject_renames: dict[str, str] = {}
+        self.exclusion_chips: dict[str, QPushButton] = {}
+        self.lbObservationsState = QLabel("")
 
-                    self.lw.setItem(rc + idx, 1, item)
+        self._build_ui()
+        self.load_from_project(self.pj, project_file_name=project_file_name)
 
-    def not_editable_column_color(self):
-        """
-        return a color for the not editable column
-        """
-        window_color = QApplication.instance().palette().window().color()
-        return QColor(
-            window_color.red() - cfg.DARKER_DIFFERENCE,
-            window_color.green() - cfg.DARKER_DIFFERENCE,
-            window_color.blue() - cfg.DARKER_DIFFERENCE,
-        )
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(8)
 
-    def lw_double_clicked(self, row: int, column: int):
-        """
-        change color
-        """
+        self.tabProject = QTabWidget(self)
+        root.addWidget(self.tabProject, 1)
 
-        if column != 1:
-            return
-        col_diag = QColorDialog()
-        col_diag.setOptions(QColorDialog.DontUseNativeDialog)
+        self._build_ethogram_tab()
+        self._build_subjects_tab()
+        self._build_vars_categories_tab()
+        self._build_project_info_tab()
 
-        if self.lw.item(row, 1).text():
-            current_color = QColor(self.lw.item(row, 1).text())
-            if current_color.isValid():
-                col_diag.setCurrentColor(current_color)
-
-        if col_diag.exec_():
-            color = col_diag.currentColor()
-            if color.name() == "#000000":  # black -> delete color
-                self.lw.item(row, 1).setText("")
-                self.lw.item(row, 1).setBackground(self.not_editable_column_color())
-            elif color.isValid():
-                self.lw.item(row, 1).setText(color.name())
-                self.lw.item(row, 1).setBackground(color)
-
-    def add_behavioral_category(self):
-        """
-        add a behavioral category
-        """
-        category, ok = QInputDialog.getText(self, "New behavioral category", "Category name:")
-        if ok:
-            self.lw.insertRow(self.lw.rowCount())
-            item = QTableWidgetItem(category)
-            self.lw.setItem(self.lw.rowCount() - 1, 0, item)
-
-            item = QTableWidgetItem("")
-            # item.setFlags(Qt.ItemIsEnabled)
-            self.lw.setItem(self.lw.rowCount() - 1, 1, item)
-
-    def remove_behavioral_category(self):
-        """
-        remove the selected behavioral category
-        """
-
-        for selected_item in self.lw.selectedItems():
-            # check if behavioral category is in use
-            if (
-                dialog.MessageDialog(
-                    cfg.programName,
-                    ("Confirm deletion of the behavioral category"),
-                    ("Confirm", cfg.CANCEL),
-                )
-                == cfg.CANCEL
-            ):
-                continue
-
-            category_to_remove = self.lw.item(self.lw.row(selected_item), 0).text().strip()
-            behaviors_in_category: list = []
-            for idx in self.pj[cfg.ETHOGRAM]:
-                if (
-                    cfg.BEHAVIOR_CATEGORY in self.pj[cfg.ETHOGRAM][idx]
-                    and self.pj[cfg.ETHOGRAM][idx][cfg.BEHAVIOR_CATEGORY] == category_to_remove
-                ):
-                    behaviors_in_category.append(self.pj[cfg.ETHOGRAM][idx][cfg.BEHAVIOR_CODE])
-            flag_remove = False
-            if behaviors_in_category:
-                flag_remove = (
-                    dialog.MessageDialog(
-                        cfg.programName,
-                        (
-                            f"Some behavior belong to the <b>{category_to_remove}</b> to remove:<br>"
-                            f"{'<br>'.join(behaviors_in_category)}<br>"
-                            "<br>Some features may not be available anymore.<br>"
-                        ),
-                        ("Remove category", cfg.CANCEL),
-                    )
-                    == "Remove category"
-                )
-
-            else:
-                flag_remove = True
-
-            if flag_remove:
-                self.lw.removeRow(self.lw.row(selected_item))
-                self.removed = category_to_remove
-
-                self.accept()
-
-    def pb_rename_category_clicked(self, row: int):
-        """
-        rename the selected behavioral category
-        """
-        for selected_item in self.lw.selectedItems():
-            # check if behavioral category is in use
-            category_to_rename = self.lw.item(self.lw.row(selected_item), 0).text().strip()
-            behaviors_in_category = []
-            for idx in self.pj[cfg.ETHOGRAM]:
-                if (
-                    cfg.BEHAVIOR_CATEGORY in self.pj[cfg.ETHOGRAM][idx]
-                    and self.pj[cfg.ETHOGRAM][idx][cfg.BEHAVIOR_CATEGORY] == category_to_rename
-                ):
-                    behaviors_in_category.append(self.pj[cfg.ETHOGRAM][idx][cfg.BEHAVIOR_CODE])
-
-            flag_rename = False
-            if behaviors_in_category:
-                flag_rename = (
-                    dialog.MessageDialog(
-                        cfg.programName,
-                        (f"Some behavior belong to the <b>{category_to_rename}</b> to rename:<br>{'<br>'.join(behaviors_in_category)}<br>"),
-                        ["Rename category", cfg.CANCEL],
-                    )
-                    == "Rename category"
-                )
-            else:
-                flag_rename = True
-
-            if flag_rename:
-                new_category_name, ok = QInputDialog.getText(
-                    self, "Rename behavioral category", "New category name:", QLineEdit.Normal, category_to_rename
-                )
-                if ok:
-                    self.lw.item(self.lw.indexFromItem(selected_item).row(), 0).setText(new_category_name)
-                    # check behaviors belonging to the renamed category
-                    self.renamed = [category_to_rename, new_category_name]
-                    # self.accept()
-
-
-class projectDialog(QDialog, Ui_dlgProject):
-    def __init__(self, parent=None):
-        super().__init__()
-
-        self.setupUi(self)
-
-        self.lbObservationsState.setText("")
-        self.lbSubjectsState.setText("")
-
-        # ethogram tab
-        behavior_button_items = [
-            "new|Add new behavior",
-            "clone|Clone behavior",
-            "remove|Remove behavior",
-            "remove all|Remove all behaviors",
-            "lower|Convert keys to lower case",
-        ]
-        self.behavior_menu = QMenu()
-        self.behavior_menu.triggered.connect(lambda x: self.behavior(action=x.statusTip()))
-        self.add_button_menu(behavior_button_items, self.behavior_menu)
-        self.pb_behavior.setMenu(self.behavior_menu)
-
-        import_button_items = [
-            "boris|from a BORIS project",
-            "spreadsheet|from a spreadsheet file (XLSX/ODS)",
-            "jwatcher|from a JWatcher project",
-            "text|from a text file (CSV or TSV)",
-            "clipboard|from the clipboard",
-            "repository|from the BORIS repository",
-        ]
-        self.import_behaviors_menu = QMenu()
-        self.import_behaviors_menu.triggered.connect(lambda x: self.import_ethogram(action=x.statusTip()))
-        self.add_button_menu(import_button_items, self.import_behaviors_menu)
-        self.pb_import.setMenu(self.import_behaviors_menu)
-
-        self.pbBehaviorsCategories.clicked.connect(self.pbBehaviorsCategories_clicked)
-
-        self.pb_exclusion_matrix.clicked.connect(self.exclusion_matrix)
-
-        self.pbExportEthogram.clicked.connect(lambda: project_import_export.export_ethogram(self))
-
-        self.twBehaviors.cellChanged[int, int].connect(self.twBehaviors_cellChanged)
-        self.twBehaviors.cellDoubleClicked[int, int].connect(self.twBehaviors_cellDoubleClicked)
-        self.twBehaviors.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.twBehaviors.customContextMenuRequested.connect(self.twBehaviors_context_menu)
-
-        # left align table header
-        for i in range(self.twBehaviors.columnCount()):
-            self.twBehaviors.horizontalHeaderItem(i).setTextAlignment(Qt.AlignLeft)
-
-        # subjects
-        subjects_button_items = [
-            "new|Add a new subject",
-            # "clone|Clone subject",
-            "remove|Remove subject",
-            "remove all|Remove all subjects",
-            "lower|Convert keys to lower case",
-        ]
-
-        self.subject_menu = QMenu()
-        self.subject_menu.triggered.connect(lambda x: self.subjects(action=x.statusTip()))
-        self.add_button_menu(subjects_button_items, self.subject_menu)
-        self.pb_subjects.setMenu(self.subject_menu)
-
-        subjects_import_button_items = [
-            "boris|from a BORIS project",
-            "spreadsheet|from a spreadsheet file (XLSX/ODS)",
-            "text|from a text file (CSV or TSV)",
-            "clipboard|from the clipboard",
-        ]
-        self.import_subjects_menu = QMenu()
-        self.import_subjects_menu.triggered.connect(lambda x: self.import_subjects(action=x.statusTip()))
-        self.add_button_menu(subjects_import_button_items, self.import_subjects_menu)
-        self.pbImportSubjectsFromProject.setMenu(self.import_subjects_menu)
-
-        self.pb_export_subjects.clicked.connect(lambda: project_import_export.export_subjects(self))
-
-        self.twSubjects.cellChanged[int, int].connect(self.twSubjects_cellChanged)
-        self.twSubjects.cellDoubleClicked[int, int].connect(self.twSubjects_cellDoubleClicked)
-        self.twSubjects.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.twSubjects.customContextMenuRequested.connect(self.twSubjects_context_menu)
-
-        # independent variables tab
-        self.pbAddVariable.clicked.connect(self.pbAddVariable_clicked)
-        self.pbRemoveVariable.clicked.connect(self.pbRemoveVariable_clicked)
-
-        self.leLabel.textChanged.connect(self.leLabel_changed)
-        self.leDescription.textChanged.connect(self.leDescription_changed)
-        self.lePredefined.textChanged.connect(self.lePredefined_changed)
-        self.leSetValues.textChanged.connect(self.leSetValues_changed)
-        self.dte_default_date.dateTimeChanged.connect(self.dte_default_date_changed)
-
-        self.twVariables.cellClicked[int, int].connect(self.twVariables_cellClicked)
-
-        self.cbType.currentIndexChanged.connect(self.cbtype_changed)
-        self.cbType.activated.connect(self.cbtype_activated)
-
-        self.pbImportVarFromProject.clicked.connect(self.pbImportVarFromProject_clicked)
-
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        self.pbCancel = QPushButton("Cancel", self)
+        self.pbCancel.clicked.connect(self.reject)
+        self.pbOK = QPushButton("OK", self)
+        self.pbOK.setDefault(True)
         self.pbOK.clicked.connect(self.pbOK_clicked)
-        self.pbCancel.clicked.connect(self.pbCancel_clicked)
+        footer.addWidget(self.pbCancel)
+        footer.addWidget(self.pbOK)
+        root.addLayout(footer)
 
-        self.selected_twvariables_row = -1
+    # ---- Tab 1: Ethogram (Master-Detail) ----
+    def _build_ethogram_tab(self) -> None:
+        tab = QWidget(self)
+        tlay = QVBoxLayout(tab)
+        tlay.setContentsMargins(6, 6, 6, 6)
 
-        self.pbAddBehaviorsCodingMap.clicked.connect(self.add_behaviors_coding_map)
-        self.pbRemoveBehaviorsCodingMap.clicked.connect(self.remove_behaviors_coding_map)
+        splitter = QSplitter(Qt.Orientation.Horizontal, tab)
+        tlay.addWidget(splitter, 1)
 
-        # converters tab
-        self.pb_add_converter.clicked.connect(lambda: converters.add_converter(self))
-        self.pb_modify_converter.clicked.connect(lambda: converters.modify_converter(self))
-        self.pb_save_converter.clicked.connect(lambda: converters.save_converter(self))
-        self.pb_cancel_converter.clicked.connect(lambda: converters.cancel_converter(self))
-        self.pb_delete_converter.clicked.connect(lambda: converters.delete_converter(self))
+        # Left Master Pane
+        left = QWidget(splitter)
+        llay = QVBoxLayout(left)
+        llay.setContentsMargins(0, 0, 4, 0)
+        llay.setSpacing(6)
 
-        self.pb_load_from_file.clicked.connect(lambda: converters.load_converters_from_file_repo(self, mode="file"))
-        self.pb_load_from_repo.clicked.connect(lambda: converters.load_converters_from_file_repo(self, mode="repo"))
+        bar = QHBoxLayout()
+        self.pbAddBehavior = QPushButton("+ Add Behavior", left)
+        self.pbAddBehavior.clicked.connect(self.add_behavior)
+        self.pbCloneBehavior = QPushButton("Clone", left)
+        self.pbCloneBehavior.clicked.connect(self.clone_behavior)
+        self.pbRemoveBehavior = QPushButton("Delete", left)
+        self.pbRemoveBehavior.clicked.connect(self.remove_behavior)
+        self.pbMoveBehaviorUp = QPushButton("▲", left)
+        self.pbMoveBehaviorUp.setToolTip("Move behavior up")
+        self.pbMoveBehaviorUp.setMaximumWidth(32)
+        self.pbMoveBehaviorUp.clicked.connect(lambda: self._move_behavior(-1))
+        self.pbMoveBehaviorDown = QPushButton("▼", left)
+        self.pbMoveBehaviorDown.setToolTip("Move behavior down")
+        self.pbMoveBehaviorDown.setMaximumWidth(32)
+        self.pbMoveBehaviorDown.clicked.connect(lambda: self._move_behavior(1))
 
-        self.pb_code_help.clicked.connect(lambda: converters.pb_code_help_clicked(self))
-
-        self.row_in_modification = -1
-        self.flag_modified = False
+        self.pbImportExportEthogram = QPushButton("Import / Export", left)
+        ie_menu = QMenu(self.pbImportExportEthogram)
+        ie_menu.addAction("Import from BORIS project…", lambda: self._run_ethogram_import(project_import_export.import_behaviors_from_project))
+        ie_menu.addAction("Import from text file…", lambda: self._run_ethogram_import(project_import_export.import_behaviors_from_text_file))
+        ie_menu.addAction("Import from spreadsheet…", lambda: self._run_ethogram_import(project_import_export.import_behaviors_from_spreadsheet))
+        ie_menu.addAction("Import from clipboard", lambda: self._run_ethogram_import(project_import_export.import_behaviors_from_clipboard))
+        ie_menu.addAction("Import from JWatcher…", lambda: self._run_ethogram_import(project_import_export.import_behaviors_from_JWatcher))
+        ie_menu.addSeparator()
+        ie_menu.addAction("Export ethogram…", lambda: project_import_export.export_ethogram(self))
+        self.pbImportExportEthogram.setMenu(ie_menu)
 
         for w in (
-            self.le_converter_name,
-            self.le_converter_description,
-            self.pteCode,
-            self.pb_save_converter,
-            self.pb_cancel_converter,
+            self.pbAddBehavior,
+            self.pbCloneBehavior,
+            self.pbRemoveBehavior,
+            self.pbMoveBehaviorUp,
+            self.pbMoveBehaviorDown,
         ):
-            w.setEnabled(False)
+            bar.addWidget(w)
+        bar.addStretch(1)
+        bar.addWidget(self.pbImportExportEthogram)
+        llay.addLayout(bar)
 
-        # disable widget for indep var setting
-        for widget in (
-            self.leLabel,
-            self.le_converter_description,
-            self.cbType,
-            self.lePredefined,
-            self.dte_default_date,
-            self.leSetValues,
-        ):
-            widget.setEnabled(False)
-
-        self.twBehaviors.horizontalHeader().sortIndicatorChanged.connect(self.sort_twBehaviors)
-        self.twSubjects.horizontalHeader().sortIndicatorChanged.connect(self.sort_twSubjects)
-        self.twVariables.horizontalHeader().sortIndicatorChanged.connect(self.sort_twVariables)
-
-    def not_editable_column_color(self):
-        """
-        return a color for the not editable column
-        """
-        window_color = QApplication.instance().palette().window().color()
-        return QColor(
-            window_color.red() - cfg.DARKER_DIFFERENCE,
-            window_color.green() - cfg.DARKER_DIFFERENCE,
-            window_color.blue() - cfg.DARKER_DIFFERENCE,
+        self.twBehaviors = QTableWidget(0, len(cfg.behavioursFields), left)
+        self.twBehaviors.setHorizontalHeaderLabels(
+            ["Type", "Key", "Behavior", "Description", "Color", "Category", "Modifiers", "Excluded", "Coding map"]
         )
+        self.twBehaviors.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.twBehaviors.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.twBehaviors.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.twBehaviors.verticalHeader().setVisible(False)
+        self.twBehaviors.setItemDelegateForColumn(cfg.behavioursFields[cfg.MODIFIERS], _ModifiersSummaryDelegate(self.twBehaviors))
+        self.twBehaviors.setItemDelegateForColumn(cfg.behavioursFields["excluded"], _ExcludedCountDelegate(self.twBehaviors))
+        # Visual order: Key, Behavior, Type, Category, Color, Modifiers, Excluded (hide Description & Coding map in master)
+        hdr = self.twBehaviors.horizontalHeader()
+        hdr.moveSection(hdr.visualIndex(cfg.behavioursFields["key"]), 0)
+        hdr.moveSection(hdr.visualIndex(cfg.behavioursFields["code"]), 1)
+        hdr.moveSection(hdr.visualIndex(cfg.behavioursFields[cfg.TYPE]), 2)
+        hdr.moveSection(hdr.visualIndex(cfg.behavioursFields["category"]), 3)
+        hdr.moveSection(hdr.visualIndex(cfg.behavioursFields[cfg.COLOR]), 4)
+        self.twBehaviors.setColumnHidden(cfg.behavioursFields["description"], True)
+        self.twBehaviors.setColumnHidden(cfg.behavioursFields["coding map"], True)
+        self.twBehaviors.currentCellChanged.connect(lambda row, _c, _pr, _pc: self._load_behavior_detail(row))
+        llay.addWidget(self.twBehaviors, 1)
 
-    def add_button_menu(self, data, menu_obj):
-        """
-        add menu option from dictionary
-        """
-        if isinstance(data, dict):
-            for k, v in data.items():
-                sub_menu = QMenu(k, menu_obj)
-                menu_obj.addMenu(sub_menu)
-                self.add_button_menu(v, sub_menu)
-        elif isinstance(data, list):
-            for element in data:
-                self.add_button_menu(element, menu_obj)
+        # Right Detail Pane (ScrollArea)
+        scroll = QScrollArea(splitter)
+        scroll.setWidgetResizable(True)
+        detail = QWidget(scroll)
+        self.detail_pane = detail
+        dlay = QVBoxLayout(detail)
+        dlay.setContentsMargins(8, 4, 8, 8)
+        dlay.setSpacing(10)
+
+        form = QFormLayout()
+        self.ed_behav_code = QLineEdit(detail)
+        self.ed_behav_code.setPlaceholderText("Unique behavior code")
+        self.ed_behav_code.textEdited.connect(self._on_detail_edited)
+
+        self.ed_behav_key = QLineEdit(detail)
+        self.ed_behav_key.setPlaceholderText("Single key or shortcut (e.g. a, Shift+A)")
+        self.ed_behav_key.textEdited.connect(self._on_detail_edited)
+
+        self.cb_behav_type = QComboBox(detail)
+        self.cb_behav_type.addItems(cfg.BEHAVIOR_TYPES)
+        self.cb_behav_type.currentIndexChanged.connect(self._on_detail_edited)
+
+        cat_row = QHBoxLayout()
+        self.cb_behav_category = QComboBox(detail)
+        self.cb_behav_category.currentIndexChanged.connect(self._on_detail_edited)
+        self.btn_new_category = QPushButton("+ New", detail)
+        self.btn_new_category.clicked.connect(self._quick_add_category)
+        cat_row.addWidget(self.cb_behav_category, 1)
+        cat_row.addWidget(self.btn_new_category)
+
+        color_row = QHBoxLayout()
+        self.btn_behav_color = QPushButton("Choose color…", detail)
+        self.btn_behav_color.clicked.connect(self._pick_behavior_color)
+        self.btn_behav_color_clear = QPushButton("Clear", detail)
+        self.btn_behav_color_clear.clicked.connect(self._clear_behavior_color)
+        color_row.addWidget(self.btn_behav_color, 1)
+        color_row.addWidget(self.btn_behav_color_clear)
+
+        self.te_behav_desc = QPlainTextEdit(detail)
+        self.te_behav_desc.setMaximumHeight(68)
+        self.te_behav_desc.setPlaceholderText("Operational definition shown while coding…")
+        self.te_behav_desc.textChanged.connect(self._on_detail_edited)
+
+        form.addRow("Behavior code:", self.ed_behav_code)
+        form.addRow("Key:", self.ed_behav_key)
+        form.addRow("Type:", self.cb_behav_type)
+        form.addRow("Category:", cat_row)
+        form.addRow("Color:", color_row)
+        form.addRow("Description:", self.te_behav_desc)
+        dlay.addLayout(form)
+
+        # Exclusions chips
+        self.grp_exclusions = QGroupBox("Mutually Exclusive Behaviors", detail)
+        ex_lay = QVBoxLayout(self.grp_exclusions)
+        ex_hdr = QHBoxLayout()
+        self.btn_excl_category = QPushButton("Exclusive within category", self.grp_exclusions)
+        self.btn_excl_category.clicked.connect(self.exclude_within_category)
+        self.btn_excl_clear = QPushButton("Clear exclusions", self.grp_exclusions)
+        self.btn_excl_clear.clicked.connect(self.clear_current_exclusions)
+        ex_hdr.addWidget(self.btn_excl_category)
+        ex_hdr.addWidget(self.btn_excl_clear)
+        ex_hdr.addStretch(1)
+        ex_lay.addLayout(ex_hdr)
+        self._excl_grid_host = QWidget(self.grp_exclusions)
+        self._excl_grid = QGridLayout(self._excl_grid_host)
+        self._excl_grid.setContentsMargins(0, 2, 0, 2)
+        self._excl_grid.setSpacing(4)
+        ex_lay.addWidget(self._excl_grid_host)
+        dlay.addWidget(self.grp_exclusions)
+
+        # Inline Modifier Sets
+        self.grp_modifiers = QGroupBox("Modifier Sets", detail)
+        mlay = QVBoxLayout(self.grp_modifiers)
+        mbar = QHBoxLayout()
+        self.btn_mod_add = QPushButton("+ Add Set", self.grp_modifiers)
+        self.btn_mod_add.clicked.connect(self.add_modifier_set)
+        self.btn_mod_del = QPushButton("Delete Set", self.grp_modifiers)
+        self.btn_mod_del.clicked.connect(self.delete_modifier_set)
+        self.btn_mod_copy = QPushButton("Copy sets from…", self.grp_modifiers)
+        self._mod_copy_menu = QMenu(self.btn_mod_copy)
+        self._mod_copy_menu.aboutToShow.connect(self._populate_copy_modifiers_menu)
+        self.btn_mod_copy.setMenu(self._mod_copy_menu)
+        mbar.addWidget(self.btn_mod_add)
+        mbar.addWidget(self.btn_mod_del)
+        mbar.addWidget(self.btn_mod_copy)
+        mbar.addStretch(1)
+        mlay.addLayout(mbar)
+
+        msplit = QHBoxLayout()
+        self.lw_mod_sets = QListWidget(self.grp_modifiers)
+        self.lw_mod_sets.setMaximumWidth(185)
+        self.lw_mod_sets.setMaximumHeight(140)
+        self.lw_mod_sets.currentRowChanged.connect(self._load_modifier_set_detail)
+        msplit.addWidget(self.lw_mod_sets)
+
+        mform = QFormLayout()
+        self.ed_mod_name = QLineEdit(self.grp_modifiers)
+        self.ed_mod_name.setPlaceholderText("e.g. Owner, Toy, Intensity")
+        self.ed_mod_name.textEdited.connect(self._on_mod_detail_edited)
+        self.cb_mod_type = QComboBox(self.grp_modifiers)
+        for mkey, mlabel in cfg.MODIFIERS_STR.items():
+            self.cb_mod_type.addItem(mlabel, mkey)
+        self.cb_mod_type.currentIndexChanged.connect(self._on_mod_detail_edited)
+        self.cb_mod_ask_at_stop = QCheckBox("Ask at stop (state behaviors)", self.grp_modifiers)
+        self.cb_mod_ask_at_stop.toggled.connect(self._on_mod_detail_edited)
+        self.te_mod_values = QPlainTextEdit(self.grp_modifiers)
+        self.te_mod_values.setMaximumHeight(74)
+        self.te_mod_values.setPlaceholderText("One modifier value per line (optional key in parens, e.g. Fast (f))")
+        self.te_mod_values.textChanged.connect(self._on_mod_detail_edited)
+        mform.addRow("Set name:", self.ed_mod_name)
+        mform.addRow("Type:", self.cb_mod_type)
+        mform.addRow("", self.cb_mod_ask_at_stop)
+        mform.addRow("Values:", self.te_mod_values)
+        msplit.addLayout(mform, 1)
+        mlay.addLayout(msplit)
+        dlay.addWidget(self.grp_modifiers)
+        dlay.addStretch(1)
+
+        scroll.setWidget(detail)
+        splitter.addWidget(left)
+        splitter.addWidget(scroll)
+        splitter.setSizes([540, 520])
+        self.tabProject.addTab(tab, "Ethogram")
+
+    # ---- Tab 2: Subjects ----
+    def _build_subjects_tab(self) -> None:
+        tab = QWidget(self)
+        lay = QVBoxLayout(tab)
+        bar = QHBoxLayout()
+        self.pbAddSubject = QPushButton("+ Add Subject", tab)
+        self.pbAddSubject.clicked.connect(self.add_subject)
+        self.pbRemoveSubject = QPushButton("Delete", tab)
+        self.pbRemoveSubject.clicked.connect(self.remove_subject)
+        self.pbMoveSubjectUp = QPushButton("▲", tab)
+        self.pbMoveSubjectUp.setMaximumWidth(32)
+        self.pbMoveSubjectUp.clicked.connect(lambda: self._move_subject(-1))
+        self.pbMoveSubjectDown = QPushButton("▼", tab)
+        self.pbMoveSubjectDown.setMaximumWidth(32)
+        self.pbMoveSubjectDown.clicked.connect(lambda: self._move_subject(1))
+        self.pbImportExportSubjects = QPushButton("Import / Export", tab)
+        smenu = QMenu(self.pbImportExportSubjects)
+        smenu.addAction("Import from BORIS project…", lambda: project_import_export.import_subjects_from_project(self))
+        smenu.addAction("Import from text file…", lambda: project_import_export.import_subjects_from_text_file(self))
+        smenu.addAction("Import from spreadsheet…", lambda: project_import_export.import_subjects_from_spreadsheet(self))
+        smenu.addAction("Import from clipboard", lambda: project_import_export.import_subjects_from_clipboard(self))
+        smenu.addSeparator()
+        smenu.addAction("Export subjects…", lambda: project_import_export.export_subjects(self))
+        self.pbImportExportSubjects.setMenu(smenu)
+        for w in (self.pbAddSubject, self.pbRemoveSubject, self.pbMoveSubjectUp, self.pbMoveSubjectDown):
+            bar.addWidget(w)
+        bar.addStretch(1)
+        bar.addWidget(self.pbImportExportSubjects)
+        lay.addLayout(bar)
+
+        self.twSubjects = QTableWidget(0, 3, tab)
+        self.twSubjects.setHorizontalHeaderLabels(["Key", "Subject name", "Description"])
+        self.twSubjects.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.twSubjects.horizontalHeader().setStretchLastSection(True)
+        lay.addWidget(self.twSubjects, 1)
+        self.tabProject.addTab(tab, "Subjects")
+
+    # ---- Tab 3: Variables & Categories ----
+    def _build_vars_categories_tab(self) -> None:
+        tab = QWidget(self)
+        lay = QVBoxLayout(tab)
+        splitter = QSplitter(Qt.Orientation.Horizontal, tab)
+        lay.addWidget(splitter, 1)
+
+        # Independent Variables
+        vw = QWidget(splitter)
+        vlay = QVBoxLayout(vw)
+        vbar = QHBoxLayout()
+        vbar.addWidget(QLabel("<b>Independent Variables</b>", vw))
+        vbar.addStretch(1)
+        self.pbAddVariable = QPushButton("+ Add Variable", vw)
+        self.pbAddVariable.clicked.connect(self.add_variable)
+        self.pbRemoveVariable = QPushButton("Delete", vw)
+        self.pbRemoveVariable.clicked.connect(self.remove_variable)
+        self.pbImportVariables = QPushButton("Import…", vw)
+        self.pbImportVariables.clicked.connect(lambda: project_import_export.import_indep_variables_from_project(self))
+        for w in (self.pbAddVariable, self.pbRemoveVariable, self.pbImportVariables):
+            vbar.addWidget(w)
+        vlay.addLayout(vbar)
+
+        self.twVariables = QTableWidget(0, len(cfg.tw_indVarFields), vw)
+        self.twVariables.setHorizontalHeaderLabels(["Label", "Description", "Type", "Default value", "Possible values (comma-sep)"])
+        self.twVariables.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.twVariables.horizontalHeader().setStretchLastSection(True)
+        vlay.addWidget(self.twVariables, 1)
+
+        # Behavioral Categories
+        cw = QWidget(splitter)
+        clay = QVBoxLayout(cw)
+        cbar = QHBoxLayout()
+        cbar.addWidget(QLabel("<b>Behavioral Categories</b>", cw))
+        cbar.addStretch(1)
+        self.pbAddCategory = QPushButton("+ Add", cw)
+        self.pbAddCategory.clicked.connect(self._quick_add_category)
+        self.pbRenameCategory = QPushButton("Rename", cw)
+        self.pbRenameCategory.clicked.connect(self.rename_category)
+        self.pbRemoveCategory = QPushButton("Delete", cw)
+        self.pbRemoveCategory.clicked.connect(self.remove_category)
+        for w in (self.pbAddCategory, self.pbRenameCategory, self.pbRemoveCategory):
+            cbar.addWidget(w)
+        clay.addLayout(cbar)
+        self.lw_categories = QListWidget(cw)
+        clay.addWidget(self.lw_categories, 1)
+
+        splitter.addWidget(vw)
+        splitter.addWidget(cw)
+        splitter.setSizes([720, 320])
+        self.tabProject.addTab(tab, "Variables & Categories")
+
+    # ---- Tab 4: Project Info ----
+    def _build_project_info_tab(self) -> None:
+        tab = QWidget(self)
+        form = QFormLayout(tab)
+        self.leProjectName = QLineEdit(tab)
+        self.dteDate = QDateTimeEdit(QDateTime.currentDateTime(), tab)
+        self.dteDate.setDisplayFormat("yyyy-MM-dd hh:mm:ss")
+        self.teDescription = QPlainTextEdit(tab)
+        self.teDescription.setMaximumHeight(120)
+        tf_row = QHBoxLayout()
+        self.rbHMS = QRadioButton("HH:MM:SS.mmm", tab)
+        self.rbSeconds = QRadioButton("Seconds", tab)
+        tf_row.addWidget(self.rbHMS)
+        tf_row.addWidget(self.rbSeconds)
+        tf_row.addStretch(1)
+        self.lbProjectFilePath = QLabel("", tab)
+        self.lb_project_format_version = QLabel(f"Project format version: {cfg.project_format_version}", tab)
+        form.addRow("Project name:", self.leProjectName)
+        form.addRow("Date:", self.dteDate)
+        form.addRow("Description:", self.teDescription)
+        form.addRow("Time format:", tf_row)
+        form.addRow("File:", self.lbProjectFilePath)
+        form.addRow("Format:", self.lb_project_format_version)
+        self.tabProject.addTab(tab, "Project Info")
+
+    # ---- Compatibility helpers for project_import_export ----
+    def not_editable_column_color(self) -> QColor:
+        c = QApplication.instance().palette().window().color()
+        return QColor(max(0, c.red() - 5), max(0, c.green() - 5), max(0, c.blue() - 5))
+
+    def twBehaviors_cellChanged(self, _row: int, _col: int) -> None:
+        if not self._syncing_detail and self.twBehaviors.currentRow() >= 0:
+            self._load_behavior_detail(self.twBehaviors.currentRow())
+
+    def _run_ethogram_import(self, fn) -> None:
+        fn(self)
+        self._refresh_category_widgets()
+        if self.twBehaviors.rowCount() > 0:
+            self.twBehaviors.selectRow(max(0, self.twBehaviors.currentRow()))
+            self._load_behavior_detail(self.twBehaviors.currentRow())
+
+    # ---- Loading project data ----
+    def load_from_project(self, pj: dict[str, Any], *, project_file_name: str = "") -> None:
+        self.pj = copy.deepcopy(pj)
+        self.leProjectName.setText(self.pj.get(cfg.PROJECT_NAME, ""))
+        self.teDescription.setPlainText(self.pj.get(cfg.PROJECT_DESCRIPTION, ""))
+        dt_str = self.pj.get(cfg.PROJECT_DATE, "")
+        qdt = QDateTime.fromString(dt_str, "yyyy-MM-ddThh:mm:ss") if dt_str else QDateTime.currentDateTime()
+        self.dteDate.setDateTime(qdt if qdt.isValid() else QDateTime.currentDateTime())
+        self.rbSeconds.setChecked(self.pj.get(cfg.TIME_FORMAT, cfg.HHMMSS) == cfg.S)
+        self.rbHMS.setChecked(self.pj.get(cfg.TIME_FORMAT, cfg.HHMMSS) != cfg.S)
+        self.lbProjectFilePath.setText(project_file_name or "(Unsaved project)")
+        self.lb_project_format_version.setText(f"Project format version: {self.pj.get(cfg.PROJECT_VERSION, cfg.project_format_version)}")
+
+        # Categories
+        cats = list(self.pj.get(cfg.BEHAVIORAL_CATEGORIES) or [])
+        for b in (self.pj.get(cfg.ETHOGRAM) or {}).values():
+            if (cat := b.get("category", "")) and cat not in cats:
+                cats.append(cat)
+        self.pj[cfg.BEHAVIORAL_CATEGORIES] = cats
+        self._refresh_category_widgets()
+
+        # Behaviors
+        self.twBehaviors.setRowCount(0)
+        for idx in util.sorted_keys(self.pj.get(cfg.ETHOGRAM) or {}):
+            beh = self.pj[cfg.ETHOGRAM][idx]
+            self._append_behavior_row(beh, original_identity=(beh.get(cfg.BEHAVIOR_CODE, ""), _is_state_type(beh.get(cfg.TYPE, ""))))
+        self.twBehaviors.resizeColumnsToContents()
+        if self.twBehaviors.rowCount() > 0:
+            self.twBehaviors.selectRow(0)
+            self._load_behavior_detail(0)
         else:
-            action = menu_obj.addAction(data.split("|")[1])
-            # tips are used to discriminate the menu option
-            action.setStatusTip(data.split("|")[0])
-            action.setIconVisibleInMenu(False)
+            self._load_behavior_detail(-1)
 
-    def behavior(self, action: str):
-        """
-        behavior menu
-        """
-        if action == "new":
-            self.add_behavior()
-        if action == "clone":
-            self.clone_behavior()
-        if action == "remove":
-            self.remove_behavior()
-        if action == "remove all":
-            self.remove_all_behaviors()
-        if action == "lower":
-            self.convert_behaviors_keys_to_lower_case()
+        # Subjects
+        self.twSubjects.setRowCount(0)
+        for idx in util.sorted_keys(self.pj.get(cfg.SUBJECTS) or {}):
+            sub = self.pj[cfg.SUBJECTS][idx]
+            r = self.twSubjects.rowCount()
+            self.twSubjects.insertRow(r)
+            for c, field in enumerate(cfg.subjectsFields):
+                item = QTableWidgetItem(str(sub.get(field, "")))
+                if field == cfg.SUBJECT_NAME:
+                    item.setData(Qt.ItemDataRole.UserRole, str(sub.get(field, "")))
+                self.twSubjects.setItem(r, c, item)
+        self.twSubjects.resizeColumnsToContents()
 
-    def import_ethogram(self, action: str):
-        """
-        import behaviors
-        """
-        if action == "boris":
-            project_import_export.import_behaviors_from_project(self)
-        if action == "jwatcher":
-            project_import_export.import_behaviors_from_JWatcher(self)
-        if action == "text":
-            project_import_export.import_behaviors_from_text_file(self)
-        if action == "spreadsheet":
-            project_import_export.import_behaviors_from_spreadsheet(self)
-        if action == "clipboard":
-            project_import_export.import_behaviors_from_clipboard(self)
-        if action == "repository":
-            project_import_export.import_behaviors_from_repository(self)
+        # Independent Variables
+        self.twVariables.setRowCount(0)
+        for idx in util.sorted_keys(self.pj.get(cfg.INDEPENDENT_VARIABLES) or {}):
+            var = self.pj[cfg.INDEPENDENT_VARIABLES][idx]
+            self._append_variable_row(var)
+        self.twVariables.resizeColumnsToContents()
 
-    def import_subjects(self, action: str):
-        """
-        import subjects
-        """
-        if action == "boris":
-            project_import_export.import_subjects_from_project(self)
-        if action == "text":
-            project_import_export.import_subjects_from_text_file(self)
-        if action == "spreadsheet":
-            project_import_export.import_subjects_from_spreadsheet(self)
-        if action == "clipboard":
-            project_import_export.import_subjects_from_clipboard(self)
+    def _cell_text(self, table: QTableWidget, row: int, col: int) -> str:
+        item = table.item(row, col)
+        return item.text() if item is not None else ""
 
-    def subjects(self, action: str):
-        """
-        subjects menu
-        """
-        if action == "new":
-            self.add_subject()
-        # if action == "clone":
-        #    self.clone_behavior()
-        if action == "remove":
-            self.remove_subject()
-        if action == "remove all":
-            self.remove_all_subjects()
-        if action == "lower":
-            self.convert_subjects_keys_to_lower_case()
+    def _set_cell_text(self, table: QTableWidget, row: int, col: int, text: str) -> QTableWidgetItem:
+        item = table.item(row, col)
+        if item is None:
+            item = QTableWidgetItem()
+            table.setItem(row, col, item)
+        item.setText(text)
+        return item
 
-    def sort_twBehaviors(self, index, order):
-        """
-        order ethogram table
-        """
-        self.twBehaviors.sortItems(index, order)
+    def _append_behavior_row(self, beh: dict[str, Any], *, original_identity: tuple[str, bool] | None = None) -> int:
+        r = self.twBehaviors.rowCount()
+        self.twBehaviors.insertRow(r)
+        for field, col in cfg.behavioursFields.items():
+            val = beh.get(field, cfg.DEFAULT_BEHAVIOR_TYPE if field == cfg.TYPE else "")
+            txt = json.dumps(val) if (field == cfg.MODIFIERS and isinstance(val, dict) and val) else ("" if field == cfg.MODIFIERS else str(val or ""))
+            item = QTableWidgetItem(txt)
+            if field == cfg.BEHAVIOR_CODE:
+                item.setData(Qt.ItemDataRole.UserRole, original_identity)
+            if field == cfg.COLOR and txt and QColor(txt).isValid():
+                item.setBackground(QColor(txt))
+            self.twBehaviors.setItem(r, col, item)
+        return r
 
-    def twBehaviors_context_menu(self, position) -> None:
-        """
-        Show row actions for the ethogram table.
-        """
-        row = self.twBehaviors.rowAt(position.y())
-        if row < 0:
-            return
+    def _append_variable_row(self, var: dict[str, Any]) -> int:
+        r = self.twVariables.rowCount()
+        self.twVariables.insertRow(r)
+        for c, field in enumerate(cfg.tw_indVarFields):
+            val = str(var.get(field, cfg.TEXT if field == "type" else ""))
+            self.twVariables.setItem(r, c, QTableWidgetItem(val))
+        cb = QComboBox(self.twVariables)
+        cb.addItems(list(_INDVAR_TYPES))
+        cur_type = str(var.get("type", cfg.TEXT))
+        if cur_type in _INDVAR_TYPES:
+            cb.setCurrentText(cur_type)
+        cb.currentTextChanged.connect(lambda t, row_ref=cb: self._sync_var_type(row_ref, t))
+        self.twVariables.setCellWidget(r, 2, cb)
+        return r
 
+    def _sync_var_type(self, combo: QComboBox, text: str) -> None:
+        for r in range(self.twVariables.rowCount()):
+            if self.twVariables.cellWidget(r, 2) is combo:
+                self._set_cell_text(self.twVariables, r, 2, text)
+                break
+
+    # ---- Behavior Master CRUD ----
+    def add_behavior(self) -> int:
+        existing = {self._cell_text(self.twBehaviors, r, cfg.behavioursFields["code"]) for r in range(self.twBehaviors.rowCount())}
+        n = self.twBehaviors.rowCount() + 1
+        code = f"Behavior_{n}"
+        while code in existing:
+            n += 1
+            code = f"Behavior_{n}"
+        row = self._append_behavior_row(
+            {
+                cfg.TYPE: cfg.DEFAULT_BEHAVIOR_TYPE,
+                "key": "",
+                "code": code,
+                "description": "",
+                cfg.COLOR: "",
+                "category": "",
+                cfg.MODIFIERS: {},
+                "excluded": "",
+                "coding map": "",
+            },
+            original_identity=None,
+        )
         self.twBehaviors.selectRow(row)
+        self._load_behavior_detail(row)
+        self.ed_behav_code.setFocus()
+        self.ed_behav_code.selectAll()
+        return row
 
-        menu = QMenu(self)
-        move_up_action = menu.addAction("Move up")
-        move_down_action = menu.addAction("Move down")
-        move_up_action.setEnabled(row > 0)
-        move_down_action.setEnabled(row < self.twBehaviors.rowCount() - 1)
+    def clone_behavior(self) -> int | None:
+        r = self.twBehaviors.currentRow()
+        if r < 0:
+            return None
+        beh = self._row_to_behavior_dict(r)
+        existing = {self._cell_text(self.twBehaviors, i, cfg.behavioursFields["code"]) for i in range(self.twBehaviors.rowCount())}
+        base = beh["code"] or "Behavior"
+        cand = f"{base}_copy"
+        k = 2
+        while cand in existing:
+            cand = f"{base}_copy_{k}"
+            k += 1
+        beh["code"] = cand
+        beh["key"] = ""
+        row = self._append_behavior_row(beh, original_identity=None)
+        self.twBehaviors.selectRow(row)
+        self._load_behavior_detail(row)
+        return row
 
-        selected_action = menu.exec(self.twBehaviors.viewport().mapToGlobal(position))
-        if selected_action == move_up_action:
-            self.move_behavior_row(row, row - 1)
-        if selected_action == move_down_action:
-            self.move_behavior_row(row, row + 1)
-
-    def move_behavior_row(self, source_row: int, target_row: int) -> None:
-        """
-        Move one ethogram row while preserving item flags and formatting.
-        """
-        if source_row == target_row:
+    def remove_behavior(self) -> None:
+        r = self.twBehaviors.currentRow()
+        if r < 0:
             return
-        if source_row < 0 or source_row >= self.twBehaviors.rowCount():
-            return
-        if target_row < 0 or target_row >= self.twBehaviors.rowCount():
-            return
+        removed_code = self._cell_text(self.twBehaviors, r, cfg.behavioursFields["code"])
+        self.twBehaviors.removeRow(r)
+        # Clean symmetric exclusions referencing removed code
+        if removed_code:
+            ex_col = cfg.behavioursFields["excluded"]
+            for i in range(self.twBehaviors.rowCount()):
+                ex = [c for c in _parse_excluded(self._cell_text(self.twBehaviors, i, ex_col)) if c != removed_code]
+                self._set_cell_text(self.twBehaviors, i, ex_col, _format_excluded(ex))
+        nxt = min(r, self.twBehaviors.rowCount() - 1)
+        if nxt >= 0:
+            self.twBehaviors.selectRow(nxt)
+        self._load_behavior_detail(nxt)
 
-        signals_blocked = self.twBehaviors.blockSignals(True)
+    def _swap_rows(self, table: QTableWidget, r1: int, r2: int) -> None:
+        for c in range(table.columnCount()):
+            i1 = table.takeItem(r1, c)
+            i2 = table.takeItem(r2, c)
+            table.setItem(r1, c, i2)
+            table.setItem(r2, c, i1)
+
+    def _move_behavior(self, delta: int) -> None:
+        r = self.twBehaviors.currentRow()
+        target = r + delta
+        if r < 0 or not (0 <= target < self.twBehaviors.rowCount()):
+            return
+        self._swap_rows(self.twBehaviors, r, target)
+        self.twBehaviors.selectRow(target)
+        self._load_behavior_detail(target)
+
+    # ---- Behavior Detail Live-Sync ----
+    def _load_behavior_detail(self, row: int) -> None:
+        self._syncing_detail = True
         try:
-            row_height = self.twBehaviors.rowHeight(source_row)
-            vertical_header_item = self.twBehaviors.takeVerticalHeaderItem(source_row)
-            row_items = [self.twBehaviors.takeItem(source_row, column) for column in range(self.twBehaviors.columnCount())]
-
-            self.twBehaviors.removeRow(source_row)
-            self.twBehaviors.insertRow(target_row)
-
-            if vertical_header_item:
-                self.twBehaviors.setVerticalHeaderItem(target_row, vertical_header_item)
-            self.twBehaviors.setRowHeight(target_row, row_height)
-
-            for column, item in enumerate(row_items):
-                if item:
-                    self.twBehaviors.setItem(target_row, column, item)
-        finally:
-            self.twBehaviors.blockSignals(signals_blocked)
-
-        self.twBehaviors.selectRow(target_row)
-        self.twBehaviors.setCurrentCell(target_row, cfg.behavioursFields[cfg.BEHAVIOR_CODE])
-        self.twBehaviors_cellChanged(0, 0)
-
-    def sort_twSubjects(self, index, order):
-        """
-        order subjects table
-        """
-        self.twSubjects.sortItems(index, order)
-
-    def twSubjects_context_menu(self, position) -> None:
-        """
-        Show row actions for the subjects table.
-        """
-        row = self.twSubjects.rowAt(position.y())
-        if row < 0:
-            return
-
-        self.twSubjects.selectRow(row)
-
-        menu = QMenu(self)
-        move_up_action = menu.addAction("Move up")
-        move_down_action = menu.addAction("Move down")
-        move_up_action.setEnabled(row > 0)
-        move_down_action.setEnabled(row < self.twSubjects.rowCount() - 1)
-
-        selected_action = menu.exec(self.twSubjects.viewport().mapToGlobal(position))
-        if selected_action == move_up_action:
-            self.move_subject_row(row, row - 1)
-        if selected_action == move_down_action:
-            self.move_subject_row(row, row + 1)
-
-    def move_subject_row(self, source_row: int, target_row: int) -> None:
-        """
-        Move one subjects row while preserving item flags and formatting.
-        """
-        if source_row == target_row:
-            return
-        if source_row < 0 or source_row >= self.twSubjects.rowCount():
-            return
-        if target_row < 0 or target_row >= self.twSubjects.rowCount():
-            return
-
-        signals_blocked = self.twSubjects.blockSignals(True)
-        try:
-            row_height = self.twSubjects.rowHeight(source_row)
-            vertical_header_item = self.twSubjects.takeVerticalHeaderItem(source_row)
-            row_items = [self.twSubjects.takeItem(source_row, column) for column in range(self.twSubjects.columnCount())]
-
-            self.twSubjects.removeRow(source_row)
-            self.twSubjects.insertRow(target_row)
-
-            if vertical_header_item:
-                self.twSubjects.setVerticalHeaderItem(target_row, vertical_header_item)
-            self.twSubjects.setRowHeight(target_row, row_height)
-
-            for column, item in enumerate(row_items):
-                if item:
-                    self.twSubjects.setItem(target_row, column, item)
-        finally:
-            self.twSubjects.blockSignals(signals_blocked)
-
-        self.twSubjects.selectRow(target_row)
-        self.twSubjects.setCurrentCell(target_row, cfg.subjectsFields.index(cfg.SUBJECT_NAME))
-        self.twSubjects_cellChanged(0, 0)
-
-    def sort_twVariables(self, index, order):
-        """
-        order variables table
-        """
-        self.twVariables.sortItems(index, order)
-
-    def convert_behaviors_keys_to_lower_case(self):
-        """
-        convert behaviors key to lower case to help to migrate to v. 7
-        """
-
-        if not self.twBehaviors.rowCount():
-            QMessageBox.critical(
-                None,
-                cfg.programName,
-                "The ethogram is empty",
-                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
-                QMessageBox.StandardButton.NoButton,
-            )
-            return
-
-        # check if some keys will be duplicated after conversion
-        try:
-            all_keys = [self.twBehaviors.item(row, cfg.behavioursFields["key"]).text() for row in range(self.twBehaviors.rowCount())]
-        except Exception:
-            pass
-        if all_keys == [x.lower() for x in all_keys]:
-            QMessageBox.information(self, cfg.programName, "All keys are already lower case")
-            return
-
-        if dialog.MessageDialog(cfg.programName, "Confirm the conversion of key to lower case.", [cfg.YES, cfg.CANCEL]) == cfg.CANCEL:
-            return
-
-        if len([x.lower() for x in all_keys]) != len(set([x.lower() for x in all_keys])) and (
-            dialog.MessageDialog(
-                cfg.programName,
-                "Some keys will be duplicated after conversion. Proceed?",
-                (cfg.YES, cfg.CANCEL),
-            )
-            == cfg.CANCEL
-        ):
-            return
-
-        for row in range(self.twBehaviors.rowCount()):
-            if self.twBehaviors.item(row, cfg.behavioursFields["key"]).text():
-                self.twBehaviors.item(row, cfg.behavioursFields["key"]).setText(
-                    self.twBehaviors.item(row, cfg.behavioursFields["key"]).text().lower()
-                )
-
-            # convert modifier shortcuts
-            if self.twBehaviors.item(row, cfg.behavioursFields[cfg.MODIFIERS]).text():
-                modifiers_dict = (
-                    json.loads(self.twBehaviors.item(row, cfg.behavioursFields[cfg.MODIFIERS]).text())
-                    if self.twBehaviors.item(row, cfg.behavioursFields[cfg.MODIFIERS]).text()
-                    else {}
-                )
-
-                for modifier_set in modifiers_dict:
-                    try:
-                        for idx2, value in enumerate(modifiers_dict[modifier_set]["values"]):
-                            if re.findall(r"\((\w+)\)", value):
-                                modifiers_dict[modifier_set]["values"][idx2] = (
-                                    value.split("(")[0] + "(" + re.findall(r"\((\w+)\)", value)[0].lower() + ")" + value.split(")")[-1]
-                                )
-                    except Exception:  # noqa: BLE001
-                        logging.warning("error during conversion of modifier short cut to lower case")
-
-                self.twBehaviors.item(row, cfg.behavioursFields[cfg.MODIFIERS]).setText(json.dumps(modifiers_dict))
-
-    def convert_subjects_keys_to_lower_case(self):
-        """
-        convert subjects key to lower case to help to migrate to v. 7
-        """
-        # check if some keys will be duplicated after conversion
-        try:
-            all_keys = [self.twSubjects.item(row, cfg.subjectsFields.index("key")).text() for row in range(self.twSubjects.rowCount())]
-        except Exception:  # noqa: BLE001
-            pass
-        if all_keys == [x.lower() for x in all_keys]:
-            QMessageBox.information(self, cfg.programName, "All keys are already lower case")
-            return
-
-        if dialog.MessageDialog(cfg.programName, "Confirm the conversion of key to lower case.", [cfg.YES, cfg.CANCEL]) == cfg.CANCEL:
-            return
-
-        if len([x.lower() for x in all_keys]) != len(set([x.lower() for x in all_keys])):
-            if (
-                dialog.MessageDialog(
-                    cfg.programName,
-                    "Some keys will be duplicated after conversion. Proceed?",
-                    [cfg.YES, cfg.CANCEL],
-                )
-                == cfg.CANCEL
-            ):
+            enabled = 0 <= row < self.twBehaviors.rowCount()
+            self.detail_pane.setEnabled(enabled)
+            if not enabled:
+                self.ed_behav_code.clear()
+                self.ed_behav_key.clear()
+                self.te_behav_desc.clear()
+                self.lw_mod_sets.clear()
+                self._rebuild_exclusion_chips(-1)
                 return
 
-        for row in range(self.twSubjects.rowCount()):
-            if self.twSubjects.item(row, cfg.subjectsFields.index("key")).text():
-                self.twSubjects.item(row, cfg.subjectsFields.index("key")).setText(
-                    self.twSubjects.item(row, cfg.subjectsFields.index("key")).text().lower()
-                )
+            f = cfg.behavioursFields
+            self.ed_behav_code.setText(self._cell_text(self.twBehaviors, row, f["code"]))
+            self.ed_behav_key.setText(self._cell_text(self.twBehaviors, row, f["key"]))
+            btype = self._cell_text(self.twBehaviors, row, f[cfg.TYPE]) or cfg.DEFAULT_BEHAVIOR_TYPE
+            idx_t = self.cb_behav_type.findText(btype)
+            self.cb_behav_type.setCurrentIndex(max(0, idx_t))
+            cat = self._cell_text(self.twBehaviors, row, f["category"])
+            idx_c = self.cb_behav_category.findData(cat)
+            self.cb_behav_category.setCurrentIndex(max(0, idx_c))
+            self._update_color_button(self._cell_text(self.twBehaviors, row, f[cfg.COLOR]))
+            self.te_behav_desc.setPlainText(self._cell_text(self.twBehaviors, row, f["description"]))
+            self._rebuild_exclusion_chips(row)
+            self._reload_modifiers_list(row)
+        finally:
+            self._syncing_detail = False
 
-    def add_behaviors_coding_map(self):
-        """
-        Add a behaviors coding map from file
-        """
-
-        file_name, _ = QFileDialog().getOpenFileName(
-            self, "Open a behaviors coding map", "", "Behaviors coding map (*.behav_coding_map);;All files (*)"
-        )
-        if not file_name:
+    def _on_detail_edited(self) -> None:
+        if self._syncing_detail:
             return
+        row = self.twBehaviors.currentRow()
+        if row < 0:
+            return
+        f = cfg.behavioursFields
+        old_code = self._cell_text(self.twBehaviors, row, f["code"])
+        new_code = self.ed_behav_code.text().strip()
+        self._set_cell_text(self.twBehaviors, row, f["code"], new_code)
+        self._set_cell_text(self.twBehaviors, row, f["key"], self.ed_behav_key.text())
+        self._set_cell_text(self.twBehaviors, row, f[cfg.TYPE], self.cb_behav_type.currentText())
+        self._set_cell_text(self.twBehaviors, row, f["category"], self.cb_behav_category.currentData() or "")
+        self._set_cell_text(self.twBehaviors, row, f["description"], self.te_behav_desc.toPlainText())
+        if old_code and new_code and old_code != new_code:
+            # Keep live exclusion lists pointing to new code while editing
+            ex_col = f["excluded"]
+            for i in range(self.twBehaviors.rowCount()):
+                ex = _parse_excluded(self._cell_text(self.twBehaviors, i, ex_col))
+                if old_code in ex:
+                    self._set_cell_text(self.twBehaviors, i, ex_col, _format_excluded([new_code if c == old_code else c for c in ex]))
+        self._rebuild_exclusion_chips(row)
+
+    def _update_color_button(self, color_str: str) -> None:
+        if color_str and QColor(color_str).isValid():
+            self.btn_behav_color.setText(color_str)
+            self.btn_behav_color.setStyleSheet(f"background-color: {color_str}; color: #111;")
+        else:
+            self.btn_behav_color.setText("Choose color…")
+            self.btn_behav_color.setStyleSheet("")
+
+    def _pick_behavior_color(self) -> None:
+        row = self.twBehaviors.currentRow()
+        if row < 0:
+            return
+        cur = self._cell_text(self.twBehaviors, row, cfg.behavioursFields[cfg.COLOR])
+        chosen = QColorDialog.getColor(QColor(cur) if cur else QColor("#3b82f6"), self, "Select behavior color")
+        if chosen.isValid():
+            self.set_behavior_color(row, chosen.name())
+
+    def set_behavior_color(self, row: int, color_hex: str) -> None:
+        col = cfg.behavioursFields[cfg.COLOR]
+        item = self._set_cell_text(self.twBehaviors, row, col, color_hex)
+        item.setBackground(QColor(color_hex) if color_hex and QColor(color_hex).isValid() else QColor(0, 0, 0, 0))
+        if row == self.twBehaviors.currentRow():
+            self._update_color_button(color_hex)
+
+    def _clear_behavior_color(self) -> None:
+        if (row := self.twBehaviors.currentRow()) >= 0:
+            self.set_behavior_color(row, "")
+
+    # ---- Exclusions Chips (Symmetric) ----
+    def _rebuild_exclusion_chips(self, row: int) -> None:
+        while self._excl_grid.count():
+            child = self._excl_grid.takeAt(0)
+            if child.widget() is not None:
+                child.widget().deleteLater()
+        self.exclusion_chips.clear()
+        if row < 0:
+            return
+        f = cfg.behavioursFields
+        cur_code = self._cell_text(self.twBehaviors, row, f["code"])
+        cur_excl = set(_parse_excluded(self._cell_text(self.twBehaviors, row, f["excluded"])))
+        others = [
+            self._cell_text(self.twBehaviors, i, f["code"])
+            for i in range(self.twBehaviors.rowCount())
+            if i != row and self._cell_text(self.twBehaviors, i, f["code"])
+        ]
+        cols = 3
+        for idx, code in enumerate(others):
+            chip = QPushButton(code, self._excl_grid_host)
+            chip.setCheckable(True)
+            chip.setChecked(code in cur_excl)
+            chip.toggled.connect(lambda checked, other=code: self._toggle_exclusion_symmetric(other, checked))
+            self._excl_grid.addWidget(chip, idx // cols, idx % cols)
+            self.exclusion_chips[code] = chip
+        self.btn_excl_category.setEnabled(bool(self._cell_text(self.twBehaviors, row, f["category"])))
+        self.grp_exclusions.setTitle(f"Mutually Exclusive Behaviors ({len(cur_excl)} selected)" if cur_code else "Mutually Exclusive Behaviors")
+
+    def _find_behavior_row(self, code: str) -> int:
+        col = cfg.behavioursFields["code"]
+        for i in range(self.twBehaviors.rowCount()):
+            if self._cell_text(self.twBehaviors, i, col) == code:
+                return i
+        return -1
+
+    def _set_pair_exclusion(self, row_a: int, code_b: str, active: bool) -> None:
+        f = cfg.behavioursFields
+        code_a = self._cell_text(self.twBehaviors, row_a, f["code"])
+        if not code_a or not code_b or code_a == code_b:
+            return
+        for r, peer in ((row_a, code_b), (self._find_behavior_row(code_b), code_a)):
+            if r < 0:
+                continue
+            items = _parse_excluded(self._cell_text(self.twBehaviors, r, f["excluded"]))
+            if active and peer not in items:
+                items.append(peer)
+            elif not active and peer in items:
+                items = [x for x in items if x != peer]
+            self._set_cell_text(self.twBehaviors, r, f["excluded"], _format_excluded(items))
+
+    def _toggle_exclusion_symmetric(self, other_code: str, checked: bool) -> None:
+        row = self.twBehaviors.currentRow()
+        if row < 0:
+            return
+        self._set_pair_exclusion(row, other_code, checked)
+        ex = _parse_excluded(self._cell_text(self.twBehaviors, row, cfg.behavioursFields["excluded"]))
+        self.grp_exclusions.setTitle(f"Mutually Exclusive Behaviors ({len(ex)} selected)")
+
+    def exclude_within_category(self) -> None:
+        row = self.twBehaviors.currentRow()
+        if row < 0:
+            return
+        f = cfg.behavioursFields
+        cat = self._cell_text(self.twBehaviors, row, f["category"])
+        if not cat:
+            return
+        for i in range(self.twBehaviors.rowCount()):
+            if i != row and self._cell_text(self.twBehaviors, i, f["category"]) == cat:
+                self._set_pair_exclusion(row, self._cell_text(self.twBehaviors, i, f["code"]), True)
+        self._rebuild_exclusion_chips(row)
+
+    def clear_current_exclusions(self) -> None:
+        row = self.twBehaviors.currentRow()
+        if row < 0:
+            return
+        for other in _parse_excluded(self._cell_text(self.twBehaviors, row, cfg.behavioursFields["excluded"])):
+            self._set_pair_exclusion(row, other, False)
+        self._rebuild_exclusion_chips(row)
+
+    # ---- Inline Modifier Sets ----
+    def _row_modifiers_dict(self, row: int) -> dict[str, dict[str, Any]]:
+        raw = self._cell_text(self.twBehaviors, row, cfg.behavioursFields[cfg.MODIFIERS]).strip()
+        if not raw:
+            return {}
         try:
-            bcm = json.loads(open(file_name, "r").read())
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
         except Exception:  # noqa: BLE001
-            QMessageBox.critical(self, cfg.programName, f"The file {file_name} is not a behaviors coding map.")
+            return {}
+
+    def _write_row_modifiers_dict(self, row: int, mods: dict[str, dict[str, Any]]) -> None:
+        normalized = {str(i): mods[k] for i, k in enumerate(util.sorted_keys(mods))}
+        self._set_cell_text(self.twBehaviors, row, cfg.behavioursFields[cfg.MODIFIERS], json.dumps(normalized) if normalized else "")
+
+    def _reload_modifiers_list(self, row: int, select_idx: int = 0) -> None:
+        self._syncing_mod = True
+        try:
+            self.lw_mod_sets.clear()
+            mods = self._row_modifiers_dict(row) if row >= 0 else {}
+            for k in util.sorted_keys(mods):
+                m = mods[k]
+                name = m.get("name") or f"Set #{int(k) + 1}"
+                mtype = cfg.MODIFIERS_STR.get(m.get("type", cfg.SINGLE_SELECTION), "Single")
+                suffix = " [stop]" if m.get("ask at stop") else ""
+                self.lw_mod_sets.addItem(f"{name} ({mtype.split()[0]}){suffix}")
+            if self.lw_mod_sets.count() > 0:
+                self.lw_mod_sets.setCurrentRow(min(select_idx, self.lw_mod_sets.count() - 1))
+            self._load_modifier_set_detail(self.lw_mod_sets.currentRow())
+        finally:
+            self._syncing_mod = False
+
+    def _load_modifier_set_detail(self, mod_row: int) -> None:
+        self._syncing_mod = True
+        try:
+            brow = self.twBehaviors.currentRow()
+            mods = self._row_modifiers_dict(brow) if brow >= 0 else {}
+            keys = util.sorted_keys(mods)
+            valid = 0 <= mod_row < len(keys)
+            for w in (self.ed_mod_name, self.cb_mod_type, self.cb_mod_ask_at_stop, self.te_mod_values, self.btn_mod_del):
+                w.setEnabled(valid)
+            if not valid:
+                self.ed_mod_name.clear()
+                self.te_mod_values.clear()
+                self.cb_mod_ask_at_stop.setChecked(False)
+                return
+            m = mods[keys[mod_row]]
+            self.ed_mod_name.setText(str(m.get("name", "")))
+            t_idx = self.cb_mod_type.findData(m.get("type", cfg.SINGLE_SELECTION))
+            self.cb_mod_type.setCurrentIndex(max(0, t_idx))
+            self.cb_mod_ask_at_stop.setChecked(bool(m.get("ask at stop", False)))
+            self.te_mod_values.setPlainText("\n".join(str(v) for v in (m.get("values") or ())))
+            self.te_mod_values.setEnabled(m.get("type", cfg.SINGLE_SELECTION) != cfg.NUMERIC_MODIFIER)
+        finally:
+            self._syncing_mod = False
+
+    def _on_mod_detail_edited(self) -> None:
+        if self._syncing_mod:
             return
+        brow, mrow = self.twBehaviors.currentRow(), self.lw_mod_sets.currentRow()
+        if brow < 0 or mrow < 0:
+            return
+        mods = self._row_modifiers_dict(brow)
+        keys = util.sorted_keys(mods)
+        if not (0 <= mrow < len(keys)):
+            return
+        mtype = self.cb_mod_type.currentData()
+        vals = [] if mtype == cfg.NUMERIC_MODIFIER else [ln.strip() for ln in self.te_mod_values.toPlainText().splitlines() if ln.strip()]
+        mods[keys[mrow]] = {
+            "name": self.ed_mod_name.text().strip(),
+            "type": mtype,
+            "values": vals,
+            "ask at stop": self.cb_mod_ask_at_stop.isChecked(),
+        }
+        self._write_row_modifiers_dict(brow, mods)
+        self.te_mod_values.setEnabled(mtype != cfg.NUMERIC_MODIFIER)
+        if (item := self.lw_mod_sets.item(mrow)) is not None:
+            name = mods[keys[mrow]]["name"] or f"Set #{mrow + 1}"
+            short_t = cfg.MODIFIERS_STR.get(mtype, "Single").split()[0]
+            item.setText(f"{name} ({short_t}){' [stop]' if mods[keys[mrow]]['ask at stop'] else ''}")
 
-        if "coding_map_type" not in bcm or bcm["coding_map_type"] != "BORIS behaviors coding map":
-            QMessageBox.critical(self, cfg.programName, f"The file {file_name} is not a BORIS behaviors coding map.")
+    def add_modifier_set(self) -> int | None:
+        brow = self.twBehaviors.currentRow()
+        if brow < 0:
+            return None
+        mods = self._row_modifiers_dict(brow)
+        nxt = str(len(mods))
+        mods[nxt] = {"name": f"Modifier {len(mods) + 1}", "type": cfg.SINGLE_SELECTION, "values": [], "ask at stop": False}
+        self._write_row_modifiers_dict(brow, mods)
+        self._reload_modifiers_list(brow, select_idx=len(mods) - 1)
+        return len(mods) - 1
 
-        if cfg.BEHAVIORS_CODING_MAP not in self.pj:
-            self.pj[cfg.BEHAVIORS_CODING_MAP] = []
+    def delete_modifier_set(self) -> None:
+        brow, mrow = self.twBehaviors.currentRow(), self.lw_mod_sets.currentRow()
+        if brow < 0 or mrow < 0:
+            return
+        mods = self._row_modifiers_dict(brow)
+        keys = util.sorted_keys(mods)
+        if 0 <= mrow < len(keys):
+            del mods[keys[mrow]]
+            self._write_row_modifiers_dict(brow, mods)
+            self._reload_modifiers_list(brow, select_idx=max(0, mrow - 1))
 
-        bcm_code_not_found = []
-        existing_codes = [self.pj[cfg.ETHOGRAM][key][cfg.BEHAVIOR_CODE] for key in self.pj[cfg.ETHOGRAM]]
-        for code in [bcm["areas"][key][cfg.BEHAVIOR_CODE] for key in bcm["areas"]]:
-            if code not in existing_codes:
-                bcm_code_not_found.append(code)
-
-        if bcm_code_not_found:
-            QMessageBox.warning(
-                self,
-                cfg.programName,
-                ("The following behavior{} are not defined in the ethogram:<br>{}").format(
-                    "s" if len(bcm_code_not_found) > 1 else "", ",".join(bcm_code_not_found)
-                ),
-            )
-
-        self.pj[cfg.BEHAVIORS_CODING_MAP].append(dict(bcm))
-
-        self.twBehavCodingMap.setRowCount(self.twBehavCodingMap.rowCount() + 1)
-
-        self.twBehavCodingMap.setItem(self.twBehavCodingMap.rowCount() - 1, 0, QTableWidgetItem(bcm["name"]))
-        codes = ", ".join([bcm["areas"][idx][cfg.BEHAVIOR_CODE] for idx in bcm["areas"]])
-        self.twBehavCodingMap.setItem(self.twBehavCodingMap.rowCount() - 1, 1, QTableWidgetItem(codes))
-
-    def remove_behaviors_coding_map(self):
-        """
-        remove the first selected behaviors coding map
-        """
-        if not self.twBehavCodingMap.selectedIndexes():
-            QMessageBox.warning(self, cfg.programName, "Select a behaviors coding map")
-        else:
-            if dialog.MessageDialog(cfg.programName, "Remove the selected behaviors coding map?", [cfg.YES, cfg.CANCEL]) == cfg.YES:
-                del self.pj[cfg.BEHAVIORS_CODING_MAP][self.twBehavCodingMap.selectedIndexes()[0].row()]
-                self.twBehavCodingMap.removeRow(self.twBehavCodingMap.selectedIndexes()[0].row())
-
-    def leLabel_changed(self):
-        """
-        independent variable label changed
-        """
-        if self.selected_twvariables_row != -1:
-            self.twVariables.item(self.selected_twvariables_row, 0).setText(self.leLabel.text())
-
-    def leDescription_changed(self):
-        """
-        independent variable description changed
-        """
-        if self.selected_twvariables_row != -1:
-            self.twVariables.item(self.selected_twvariables_row, 1).setText(self.leDescription.text())
-
-    def lePredefined_changed(self):
-        """
-        independent variable predefined value changed
-        """
-        if self.selected_twvariables_row != -1:
-            self.twVariables.item(self.selected_twvariables_row, 3).setText(self.lePredefined.text())
-            if not self.lePredefined.hasFocus():
-                r, msg = self.check_indep_var_config()
-                if not r:
-                    QMessageBox.warning(self, f"{cfg.programName} - Independent variables error", msg)
-
-    def leSetValues_changed(self):
-        """
-        independent variable available values changed
-        """
-        if self.selected_twvariables_row != -1:
-            self.twVariables.item(self.selected_twvariables_row, 4).setText(self.leSetValues.text())
-
-    def dte_default_date_changed(self):
-        """
-        independent variable default timestamp changed
-        """
-        if self.selected_twvariables_row != -1:
-            self.twVariables.item(self.selected_twvariables_row, 3).setText(
-                self.dte_default_date.dateTime().toString("yyyy-MM-ddTHH:mm:ss.zzz")
-            )
-
-    def pbBehaviorsCategories_clicked(self):
-        """
-        behavioral categories manager
-        """
-
-        bc = BehavioralCategories(self.pj)
-
-        if bc.exec_():
-            self.pj[cfg.BEHAVIORAL_CATEGORIES] = []
-            self.pj[cfg.BEHAVIORAL_CATEGORIES_CONF] = {}
-            for index in range(bc.lw.rowCount()):
-                self.pj[cfg.BEHAVIORAL_CATEGORIES].append(bc.lw.item(index, 0).text().strip())
-                self.pj[cfg.BEHAVIORAL_CATEGORIES_CONF][str(index)] = {
-                    "name": bc.lw.item(index, 0).text().strip(),
-                    cfg.COLOR: bc.lw.item(index, 1).text(),
-                }
-
-            # sort
-            self.pj[cfg.BEHAVIORAL_CATEGORIES] = sorted(self.pj[cfg.BEHAVIORAL_CATEGORIES])
-
-            # check if behavior belong to removed category
-            if bc.removed:
-                for row in range(self.twBehaviors.rowCount()):
-                    if (
-                        self.twBehaviors.item(row, cfg.behavioursFields[cfg.BEHAVIOR_CATEGORY])
-                        and self.twBehaviors.item(row, cfg.behavioursFields[cfg.BEHAVIOR_CATEGORY]).text() == bc.removed
-                        and (
-                            dialog.MessageDialog(
-                                cfg.programName,
-                                (
-                                    f"The <b>{self.twBehaviors.item(row, cfg.behavioursFields['code']).text()}</b> behavior belongs "
-                                    "to a behavioral category "
-                                    f"<b>{self.twBehaviors.item(row, cfg.behavioursFields['category']).text()}</b> "
-                                    "that is no more in the behavioral categories list.<br><br>"
-                                    "Remove the behavior from category?"
-                                ),
-                                (cfg.YES, cfg.CANCEL),
-                            )
-                            == cfg.YES
-                        )
-                    ):
-                        self.twBehaviors.item(row, cfg.behavioursFields[cfg.BEHAVIOR_CATEGORY]).setText("")
-            if bc.renamed:
-                for row in range(self.twBehaviors.rowCount()):
-                    if (
-                        self.twBehaviors.item(row, cfg.behavioursFields[cfg.BEHAVIOR_CATEGORY])
-                        and self.twBehaviors.item(row, cfg.behavioursFields[cfg.BEHAVIOR_CATEGORY]).text() == bc.renamed[0]
-                    ):
-                        self.twBehaviors.item(row, cfg.behavioursFields[cfg.BEHAVIOR_CATEGORY]).setText(bc.renamed[1])
-
-    def twSubjects_cellDoubleClicked(self, row: int, column: int) -> None:
-        """
-        manage double-click on subjects table:
-        * key for subject shortcuts
-        """
-        if column == cfg.subjectsFields.index(cfg.SUBJECT_KEY):
-            initial_sequence = ""
-            if self.twSubjects.item(row, cfg.subjectsFields.index(cfg.SUBJECT_KEY)):
-                initial_sequence = self.twSubjects.item(row, cfg.subjectsFields.index(cfg.SUBJECT_KEY)).text()
-
-            shortcut, accepted = behavior_shortcut.ShortcutDialog.getShortcut(
-                parent=self, title="Configure subject shortcut", initial_sequence=initial_sequence
-            )
-
-            if accepted:
-                shortcut_text = shortcut.toString(QKeySequence.SequenceFormat.PortableText)
-                item = QTableWidgetItem(shortcut_text)
-                self.twSubjects.setItem(row, cfg.subjectsFields.index(cfg.SUBJECT_KEY), item)
-
-    def twBehaviors_cellDoubleClicked(self, row: int, column: int) -> None:
-        """
-        manage double-click on ethogram table:
-        * key for behavior shortcuts
-        * color
-        * behavioral category
-        * modifiers
-        * exclusion
-        * modifiers coding map
-
-        Args:
-            row (int): row double-clicked
-            column (int): column double-clicked
-        """
-        # key
-        if column == cfg.behavioursFields[cfg.BEHAVIOR_KEY]:
-            initial_sequence = ""
-            if self.twBehaviors.item(row, cfg.behavioursFields[cfg.BEHAVIOR_KEY]):
-                initial_sequence = self.twBehaviors.item(row, cfg.behavioursFields[cfg.BEHAVIOR_KEY]).text()
-
-            shortcut, accepted = behavior_shortcut.ShortcutDialog.getShortcut(
-                parent=self, title="Configure behavior shortcut", initial_sequence=initial_sequence
-            )
-
-            if accepted:
-                shortcut_text = shortcut.toString(QKeySequence.SequenceFormat.PortableText)
-                item = QTableWidgetItem(shortcut_text)
-                # item.setFlags(Qt.ItemIsEnabled)
-                # item.setBackground(self.not_editable_column_color())
-                self.twBehaviors.setItem(row, cfg.behavioursFields[cfg.BEHAVIOR_KEY], item)
-
-        # excluded column
-        if column == cfg.behavioursFields[cfg.EXCLUDED]:
-            self.exclusion_matrix()
-
-        # coding map
-        if column == cfg.behavioursFields[cfg.CODING_MAP_sp]:
-            if "with coding map" in self.twBehaviors.item(row, cfg.behavioursFields[cfg.TYPE]).text():
-                self.behavior_type_changed(row)
-            else:
-                QMessageBox.information(self, cfg.programName, "Change the behavior type on first column to select a coding map")
-
-        # behavior type
-        if column == cfg.behavioursFields["type"]:
-            self.behavior_type_doubleclicked(row)
-
-        # color
-        if column == cfg.behavioursFields[cfg.COLOR]:
-            self.color_doubleclicked(row)
-
-        # behavioral category
-        if column == cfg.behavioursFields[cfg.BEHAVIOR_CATEGORY]:
-            self.category_doubleclicked(row)
-
-        # modifiers
-        if column == cfg.behavioursFields[cfg.MODIFIERS]:
-            # check if behavior has coding map
-            if (
-                self.twBehaviors.item(row, cfg.behavioursFields[cfg.CODING_MAP_sp]) is not None
-                and self.twBehaviors.item(row, cfg.behavioursFields[cfg.CODING_MAP_sp]).text()
-            ):
-                QMessageBox.warning(self, cfg.programName, "Use the coding map to set/modify the areas")
-            else:
-                subjects_list = []
-                for subject_row in range(self.twSubjects.rowCount()):
-                    key = self.twSubjects.item(subject_row, 0).text() if self.twSubjects.item(subject_row, 0) else ""
-                    subjectName = self.twSubjects.item(subject_row, 1).text().strip() if self.twSubjects.item(subject_row, 1) else ""
-                    subjects_list.append((subjectName, key))
-
-                addModifierWindow = add_modifier.addModifierDialog(
-                    self.twBehaviors.item(row, column).text(),
-                    subjects=subjects_list,
-                    ask_at_stop_enabled=self.twBehaviors.item(row, cfg.behavioursFields["type"]).text() == cfg.STATE_EVENT,
+    def _populate_copy_modifiers_menu(self) -> None:
+        self._mod_copy_menu.clear()
+        brow = self.twBehaviors.currentRow()
+        added = 0
+        for i in range(self.twBehaviors.rowCount()):
+            if i == brow:
+                continue
+            mods = self._row_modifiers_dict(i)
+            if mods:
+                code = self._cell_text(self.twBehaviors, i, cfg.behavioursFields["code"])
+                self._mod_copy_menu.addAction(
+                    f"{code} ({len(mods)} set{'s' * (len(mods) != 1)})",
+                    lambda src_row=i: self.copy_modifier_sets_from_row(src_row),
                 )
-                addModifierWindow.setWindowTitle(f'Set modifiers for "{self.twBehaviors.item(row, 2).text()}" behavior')
+                added += 1
+        if not added:
+            act = self._mod_copy_menu.addAction("(No other behavior has modifier sets)")
+            act.setEnabled(False)
 
-                if addModifierWindow.exec_():
-                    self.twBehaviors.item(row, column).setText(addModifierWindow.get_modifiers())
-
-    def behavior_type_doubleclicked(self, row):
-        """
-        select type for behavior
-        """
-
-        if self.twBehaviors.item(row, cfg.behavioursFields[cfg.TYPE]).text() in cfg.BEHAVIOR_TYPES:
-            selected = cfg.BEHAVIOR_TYPES.index(self.twBehaviors.item(row, cfg.behavioursFields[cfg.TYPE]).text())
-        else:
-            selected = 0
-
-        new_type, ok = QInputDialog.getItem(self, "Select a behavior type", "Types of behavior", cfg.BEHAVIOR_TYPES, selected, False)
-
-        if ok and new_type:
-            self.twBehaviors.item(row, cfg.behavioursFields["type"]).setText(new_type)
-
-            self.behavior_type_changed(row)
-
-    def color_doubleclicked(self, row: int) -> None:
-        """
-        select a color for behavior
-        Selecting black delete the color
-        """
-
-        col_diag = QColorDialog()
-        col_diag.setOptions(QColorDialog.ShowAlphaChannel | QColorDialog.DontUseNativeDialog)
-
-        if self.twBehaviors.item(row, cfg.behavioursFields[cfg.COLOR]).text():
-            current_color = QColor(self.twBehaviors.item(row, cfg.behavioursFields[cfg.COLOR]).text())
-            if current_color.isValid():
-                col_diag.setCurrentColor(current_color)
-
-        if col_diag.exec():
-            color = col_diag.currentColor()
-            if color.name() == "#000000":  # black -> delete color
-                self.twBehaviors.item(row, cfg.behavioursFields[cfg.COLOR]).setText("")
-                self.twBehaviors.item(row, cfg.behavioursFields[cfg.COLOR]).setBackground(self.not_editable_column_color())
-            elif color.isValid():
-                self.twBehaviors.item(row, cfg.behavioursFields[cfg.COLOR]).setBackground(QColor(color.name()))
-                self.twBehaviors.item(row, cfg.behavioursFields[cfg.COLOR]).setText(color.name())
-
-    def category_doubleclicked(self, row):
-        """
-        select category for behavior
-        """
-
-        categories = ["None"] + self.pj[cfg.BEHAVIORAL_CATEGORIES] if cfg.BEHAVIORAL_CATEGORIES in self.pj else ["None"]
-
-        if self.twBehaviors.item(row, cfg.behavioursFields[cfg.BEHAVIOR_CATEGORY]).text() in categories:
-            selected = categories.index(self.twBehaviors.item(row, cfg.behavioursFields[cfg.BEHAVIOR_CATEGORY]).text())
-        else:
-            selected = 0
-
-        category, ok = QInputDialog.getItem(self, "Select a behavioral category", "Behavioral categories", categories, selected, False)
-
-        if ok and category:
-            if category == "None":
-                category = ""
-            self.twBehaviors.item(row, cfg.behavioursFields[cfg.BEHAVIOR_CATEGORY]).setText(category)
-
-    def check_variable_default_value(self, txt, varType):
-        """
-        check if variable default value is compatible with variable type
-        """
-        # check for numeric type
-        if varType == cfg.NUMERIC:
-            try:
-                if txt:
-                    float(txt)
-                return True
-            except Exception:  # noqa: BLE001
-                return False
-
+    def copy_modifier_sets_from_row(self, src_row: int) -> bool:
+        dst_row = self.twBehaviors.currentRow()
+        if dst_row < 0 or src_row < 0 or src_row == dst_row:
+            return False
+        src_mods = self._row_modifiers_dict(src_row)
+        if not src_mods:
+            return False
+        dst_mods = self._row_modifiers_dict(dst_row)
+        base = len(dst_mods)
+        for offset, k in enumerate(util.sorted_keys(src_mods)):
+            dst_mods[str(base + offset)] = copy.deepcopy(src_mods[k])
+        self._write_row_modifiers_dict(dst_row, dst_mods)
+        self._reload_modifiers_list(dst_row, select_idx=base)
         return True
 
-    def variableTypeChanged(self, row):
-        """
-        variable type combobox changed
-        """
+    # ---- Subjects CRUD ----
+    def add_subject(self) -> int:
+        r = self.twSubjects.rowCount()
+        self.twSubjects.insertRow(r)
+        name = f"Subject_{r + 1}"
+        for c, txt in enumerate(("", name, "")):
+            item = QTableWidgetItem(txt)
+            if c == 1:
+                item.setData(Qt.ItemDataRole.UserRole, None)
+            self.twSubjects.setItem(r, c, item)
+        self.twSubjects.selectRow(r)
+        return r
 
-        if self.twVariables.cellWidget(row, cfg.tw_indVarFields.index("type")).currentText() == cfg.SET_OF_VALUES:
-            if self.twVariables.item(row, cfg.tw_indVarFields.index("possible values")).text() == "NA":
-                self.twVariables.item(row, cfg.tw_indVarFields.index("possible values")).setText("Double-click to add values")
-        else:
-            # check if set of values defined
-            if self.twVariables.item(row, cfg.tw_indVarFields.index("possible values")).text() not in [
-                "NA",
-                "Double-click to add values",
-            ]:
-                if dialog.MessageDialog(cfg.programName, "Erase the set of values?", [cfg.YES, cfg.CANCEL]) == cfg.CANCEL:
-                    self.twVariables.cellWidget(row, cfg.tw_indVarFields.index("type")).setCurrentIndex(cfg.SET_OF_VALUES_idx)
-                    return
-                else:
-                    self.twVariables.item(row, cfg.tw_indVarFields.index("possible values")).setText("NA")
-            else:
-                self.twVariables.item(row, cfg.tw_indVarFields.index("possible values")).setText("NA")
+    def remove_subject(self) -> None:
+        if (r := self.twSubjects.currentRow()) >= 0:
+            self.twSubjects.removeRow(r)
 
-        # check compatibility between variable type and default value
-        if not self.check_variable_default_value(
-            self.twVariables.item(row, cfg.tw_indVarFields.index("default value")).text(),
-            self.twVariables.cellWidget(row, cfg.tw_indVarFields.index("type")).currentIndex(),
-        ):
-            QMessageBox.warning(
-                self,
-                cfg.programName + " - Independent variables error",
-                (
-                    f"The default value ({self.twVariables.item(row, cfg.tw_indVarFields.index('default value')).text()}) "
-                    f"of variable <b>{self.twVariables.item(row, cfg.tw_indVarFields.index('label')).text()}</b> "
-                    "is not compatible with variable type"
-                ),
-            )
-
-    def check_indep_var_config(self) -> tuple:
-        """
-        check if default type is compatible with var type
-        """
-
-        existing_var = []
-        for r in range(self.twVariables.rowCount()):
-            if self.twVariables.item(r, 0).text().strip().upper() in existing_var:
-                return (
-                    False,
-                    f"Row: {r + 1} - The variable label <b>{self.twVariables.item(r, 0).text()}</b> is already in use.",
-                )
-
-            # check if same lables
-            existing_var.append(self.twVariables.item(r, 0).text().strip().upper())
-
-            # check default value
-            if self.twVariables.item(r, 2).text() != cfg.TIMESTAMP and not self.check_variable_default_value(
-                self.twVariables.item(r, 3).text(), self.twVariables.item(r, 2).text()
-            ):
-                return False, (
-                    f"Row: {r + 1} - "
-                    f"The default value ({self.twVariables.item(r, 3).text()}) is not compatible "
-                    f"with the variable type ({self.twVariables.item(r, 2).text()})"
-                )
-
-            # check if default value in set of values
-            if self.twVariables.item(r, 2).text() == cfg.SET_OF_VALUES and self.twVariables.item(r, 4).text() == "":
-                return False, "No values were defined in set"
-
-            if (
-                self.twVariables.item(r, 2).text() == cfg.SET_OF_VALUES
-                and self.twVariables.item(r, 4).text()
-                and self.twVariables.item(r, 3).text()
-                and self.twVariables.item(r, 3).text() not in self.twVariables.item(r, 4).text().split(",")
-            ):
-                return (
-                    False,
-                    f"The default value ({self.twVariables.item(r, 3).text()}) is not contained in set of values",
-                )
-
-        return True, "OK"
-
-    def cbtype_changed(self):
-        self.leSetValues.setVisible(self.cbType.currentText() == cfg.SET_OF_VALUES)
-        self.label_5.setVisible(self.cbType.currentText() == cfg.SET_OF_VALUES)
-
-        self.dte_default_date.setVisible(self.cbType.currentText() == cfg.TIMESTAMP)
-        self.label_9.setVisible(self.cbType.currentText() == cfg.TIMESTAMP)
-        self.lePredefined.setVisible(self.cbType.currentText() != cfg.TIMESTAMP)
-        self.label_4.setVisible(self.cbType.currentText() != cfg.TIMESTAMP)
-
-    def cbtype_activated(self):
-        if self.cbType.currentText() == cfg.TIMESTAMP:
-            self.twVariables.item(self.selected_twvariables_row, 3).setText(
-                self.dte_default_date.dateTime().toString("yyyy-MM-ddTHH:mm:ss.zzz")
-            )
-            self.twVariables.item(self.selected_twvariables_row, 4).setText("")
-        else:
-            self.twVariables.item(self.selected_twvariables_row, 3).setText(self.lePredefined.text())
-            self.twVariables.item(self.selected_twvariables_row, 4).setText("")
-
-        # remove spaces after and before comma
-        if self.cbType.currentText() == cfg.SET_OF_VALUES:
-            self.twVariables.item(self.selected_twvariables_row, 4).setText(
-                ",".join([x.strip() for x in self.leSetValues.text().split(",")])
-            )
-
-        self.twVariables.item(self.selected_twvariables_row, 2).setText(self.cbType.currentText())
-
-        r, msg = self.check_indep_var_config()
-
-        if not r:
-            QMessageBox.warning(self, f"{cfg.programName} - Independent variables error", msg)
-
-    def pbAddVariable_clicked(self):
-        """
-        add an independent variable
-        """
-
-        logging.debug("add an independent variable")
-        self.twVariables.setRowCount(self.twVariables.rowCount() + 1)
-        self.selected_twvariables_row = self.twVariables.rowCount() - 1
-
-        for idx, field in enumerate(cfg.tw_indVarFields):
-            if field == "type":
-                item = QTableWidgetItem("numeric")
-            else:
-                item = QTableWidgetItem("")
-            self.twVariables.setItem(self.twVariables.rowCount() - 1, idx, item)
-
-        self.twVariables.setCurrentCell(self.twVariables.rowCount() - 1, 0)
-
-        self.twVariables_cellClicked(self.twVariables.rowCount() - 1, 0)
-
-    def pbRemoveVariable_clicked(self):
-        """
-        remove the selected independent variable
-        """
-        logging.debug("remove selected independent variable")
-
-        if not self.twVariables.selectedIndexes():
-            QMessageBox.warning(self, cfg.programName, "Select a variable to remove")
-        else:
-            if dialog.MessageDialog(cfg.programName, "Remove the selected variable?", [cfg.YES, cfg.CANCEL]) == cfg.YES:
-                self.twVariables.removeRow(self.twVariables.selectedIndexes()[0].row())
-
-        if self.twVariables.selectedIndexes():
-            self.twVariables_cellClicked(self.twVariables.selectedIndexes()[0].row(), 0)
-        else:
-            self.twVariables_cellClicked(-1, 0)
-
-    def pbImportVarFromProject_clicked(self):
-        """
-        import independent variables from another project
-        """
-
-        project_import_export.import_indep_variables_from_project(self)
-
-    def exclusion_matrix(self):
-        """
-        activate exclusion matrix window
-        """
-
-        if not self.twBehaviors.rowCount():
-            QMessageBox.critical(
-                None,
-                cfg.programName,
-                "The ethogram is empty",
-                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
-                QMessageBox.StandardButton.NoButton,
-            )
+    def _move_subject(self, delta: int) -> None:
+        r = self.twSubjects.currentRow()
+        target = r + delta
+        if r < 0 or not (0 <= target < self.twSubjects.rowCount()):
             return
+        self._swap_rows(self.twSubjects, r, target)
+        self.twSubjects.selectRow(target)
 
-        for row in range(self.twBehaviors.rowCount()):
-            if not self.twBehaviors.item(row, cfg.behavioursFields[cfg.BEHAVIOR_CODE]).text():
-                QMessageBox.critical(
-                    None,
-                    cfg.programName,
-                    f"A behavior code is empty at row {row + 1}",
-                    QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
-                    QMessageBox.StandardButton.NoButton,
-                )
-                return
+    # ---- Variables & Categories CRUD ----
+    def add_variable(self) -> int:
+        return self._append_variable_row({"label": f"var_{self.twVariables.rowCount() + 1}", "description": "", "type": cfg.TEXT, "default value": "", "possible values": ""})
 
-        ex = exclusion_matrix.ExclusionMatrix()
+    def remove_variable(self) -> None:
+        if (r := self.twVariables.currentRow()) >= 0:
+            self.twVariables.removeRow(r)
 
-        state_behaviors, point_behaviors, allBehaviors, excl, new_excl = [], [], [], {}, {}
+    def _refresh_category_widgets(self) -> None:
+        cats = list(self.pj.get(cfg.BEHAVIORAL_CATEGORIES) or [])
+        cur_cat = self.cb_behav_category.currentData() if hasattr(self, "cb_behav_category") else ""
+        self.cb_behav_category.blockSignals(True)
+        self.cb_behav_category.clear()
+        self.cb_behav_category.addItem("(None)", "")
+        for c in cats:
+            self.cb_behav_category.addItem(c, c)
+        idx = self.cb_behav_category.findData(cur_cat or "")
+        self.cb_behav_category.setCurrentIndex(max(0, idx))
+        self.cb_behav_category.blockSignals(False)
+        self.lw_categories.clear()
+        self.lw_categories.addItems(cats)
 
-        # list of point events
+    def _quick_add_category(self) -> None:
+        name, ok = QInputDialog.getText(self, "New Behavioral Category", "Category name:")
+        name = name.strip()
+        if ok and name:
+            cats = self.pj.setdefault(cfg.BEHAVIORAL_CATEGORIES, [])
+            if name not in cats:
+                cats.append(name)
+            self._refresh_category_widgets()
+            if (idx := self.cb_behav_category.findData(name)) >= 0:
+                self.cb_behav_category.setCurrentIndex(idx)
+
+    def rename_category(self) -> None:
+        if (item := self.lw_categories.currentItem()) is None:
+            return
+        old = item.text()
+        new, ok = QInputDialog.getText(self, "Rename Category", "New category name:", text=old)
+        new = new.strip()
+        if not ok or not new or new == old:
+            return
+        cats = self.pj.setdefault(cfg.BEHAVIORAL_CATEGORIES, [])
+        self.pj[cfg.BEHAVIORAL_CATEGORIES] = [new if c == old else c for c in cats]
+        col = cfg.behavioursFields["category"]
         for r in range(self.twBehaviors.rowCount()):
-            if (
-                self.twBehaviors.item(r, cfg.behavioursFields[cfg.BEHAVIOR_CODE])
-                and "Point" in self.twBehaviors.item(r, cfg.behavioursFields[cfg.TYPE]).text()
-            ):
-                point_behaviors.append(self.twBehaviors.item(r, cfg.behavioursFields[cfg.BEHAVIOR_CODE]).text())
+            if self._cell_text(self.twBehaviors, r, col) == old:
+                self._set_cell_text(self.twBehaviors, r, col, new)
+        self._refresh_category_widgets()
+        if self.twBehaviors.currentRow() >= 0:
+            self._load_behavior_detail(self.twBehaviors.currentRow())
 
-        # check if point are present and if user want to include them in exclusion matrix
-        include_point_events = cfg.NO
-        if point_behaviors:
-            include_point_events = dialog.MessageDialog(
-                cfg.programName,
-                "Do you want to include the point events in the exclusion matrix?",
-                (cfg.YES, cfg.NO),
-            )
-
+    def remove_category(self) -> None:
+        if (item := self.lw_categories.currentItem()) is None:
+            return
+        old = item.text()
+        self.pj[cfg.BEHAVIORAL_CATEGORIES] = [c for c in self.pj.get(cfg.BEHAVIORAL_CATEGORIES, []) if c != old]
+        col = cfg.behavioursFields["category"]
         for r in range(self.twBehaviors.rowCount()):
-            if self.twBehaviors.item(r, cfg.behavioursFields[cfg.BEHAVIOR_CODE]):
-                if include_point_events == cfg.YES or (
-                    include_point_events == cfg.NO and "State" in self.twBehaviors.item(r, cfg.behavioursFields[cfg.TYPE]).text()
-                ):
-                    allBehaviors.append(self.twBehaviors.item(r, cfg.behavioursFields[cfg.BEHAVIOR_CODE]).text())
+            if self._cell_text(self.twBehaviors, r, col) == old:
+                self._set_cell_text(self.twBehaviors, r, col, "")
+        self._refresh_category_widgets()
 
-                excl[self.twBehaviors.item(r, cfg.behavioursFields[cfg.BEHAVIOR_CODE]).text()] = (
-                    self.twBehaviors.item(r, cfg.behavioursFields["excluded"]).text().split(",")
-                )
-                new_excl[self.twBehaviors.item(r, cfg.behavioursFields[cfg.BEHAVIOR_CODE]).text()] = []
+    # ---- Validation & Save ----
+    def _row_to_behavior_dict(self, row: int) -> dict[str, Any]:
+        f = cfg.behavioursFields
+        return {
+            cfg.TYPE: self._cell_text(self.twBehaviors, row, f[cfg.TYPE]) or cfg.DEFAULT_BEHAVIOR_TYPE,
+            "key": self._cell_text(self.twBehaviors, row, f["key"]),
+            "code": self._cell_text(self.twBehaviors, row, f["code"]).strip(),
+            "description": self._cell_text(self.twBehaviors, row, f["description"]),
+            cfg.COLOR: self._cell_text(self.twBehaviors, row, f[cfg.COLOR]),
+            "category": self._cell_text(self.twBehaviors, row, f["category"]),
+            cfg.MODIFIERS: self._row_modifiers_dict(row),
+            "excluded": self._cell_text(self.twBehaviors, row, f["excluded"]),
+            "coding map": self._cell_text(self.twBehaviors, row, f["coding map"]),
+        }
 
-                if "State" in self.twBehaviors.item(r, cfg.behavioursFields[cfg.TYPE]).text():
-                    state_behaviors.append(self.twBehaviors.item(r, cfg.behavioursFields[cfg.BEHAVIOR_CODE]).text())
-
-        logging.debug(f"point behaviors: {point_behaviors}")
-        logging.debug(f"state behaviors: {state_behaviors}")
-
-        if not state_behaviors:
-            QMessageBox.critical(
-                None,
-                cfg.programName,
-                "No state events were defined in ethogram",
-                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
-                QMessageBox.StandardButton.NoButton,
-            )
-            return
-
-        logging.debug(f"exclusion matrix {excl}")
-
-        # first row contain state events
-        ex.twExclusions.setColumnCount(len(state_behaviors))
-        ex.twExclusions.setHorizontalHeaderLabels(state_behaviors)
-        ex.twExclusions.horizontalHeader().setSectionResizeMode(QHeaderView.Fixed)
-
-        # first column contains all events: point + state
-        ex.twExclusions.setRowCount(len(point_behaviors + state_behaviors))
-        for idx, header in enumerate(point_behaviors + state_behaviors):
-            item = QTableWidgetItem(header)
-            if header in point_behaviors:
-                item.setBackground(QColor(0, 200, 200))
-            ex.twExclusions.setVerticalHeaderItem(idx, item)
-        ex.twExclusions.verticalHeader().setSectionResizeMode(QHeaderView.Fixed)
-
-        ex.allBehaviors = allBehaviors
-        ex.stateBehaviors = state_behaviors
-        ex.point_behaviors = point_behaviors
-
-        ex.checkboxes = {}
-
-        for c, c_name in enumerate(state_behaviors):
-            flag_left_bottom = False
-            for r, r_name in enumerate(point_behaviors + state_behaviors):
-                if c_name == r_name:
-                    flag_left_bottom = True
-
-                if c_name != r_name:
-                    ex.checkboxes[f"{r_name}|{c_name}"] = QCheckBox()
-                    ex.checkboxes[f"{r_name}|{c_name}"].setStyleSheet("text-align: center; margin-left:50%; margin-right:50%;")
-
-                    if flag_left_bottom:
-                        # hide if cell in left-bottom part of table
-                        ex.checkboxes[f"{r_name}|{c_name}"].setEnabled(False)
-
-                    # connect function when a CB is clicked
-                    ex.checkboxes[f"{r_name}|{c_name}"].clicked.connect(ex.cb_clicked)
-                    if c_name in excl[r_name]:
-                        ex.checkboxes[f"{r_name}|{c_name}"].setChecked(True)
-                    ex.twExclusions.setCellWidget(r, c, ex.checkboxes[f"{r_name}|{c_name}"])
-
-        ex.twExclusions.resizeColumnsToContents()
-        # check corresponding checkbox
-        ex.cb_clicked()
-
-        if ex.exec_():
-            for c, c_name in enumerate(state_behaviors):
-                for r, r_name in enumerate(point_behaviors + state_behaviors):
-                    if c_name != r_name and ex.twExclusions.cellWidget(r, c).isChecked() and c_name not in new_excl[r_name]:
-                        new_excl[r_name].append(c_name)
-
-            logging.debug(f"new exclusion matrix {new_excl}")
-
-            # update excluded field
-            for r in range(self.twBehaviors.rowCount()):
-                if include_point_events == cfg.YES or (include_point_events == cfg.NO and "State" in self.twBehaviors.item(r, 0).text()):
-                    for e in excl:
-                        if e == self.twBehaviors.item(r, cfg.behavioursFields[cfg.BEHAVIOR_CODE]).text():
-                            item = QTableWidgetItem(",".join(new_excl[e]))
-                            item.setFlags(Qt.ItemIsEnabled)
-                            item.setBackground(self.not_editable_column_color())
-                            self.twBehaviors.setItem(r, cfg.behavioursFields["excluded"], item)
-
-    def remove_all_behaviors(self):
-        if not self.twBehaviors.rowCount():
-            QMessageBox.critical(
-                None,
-                cfg.programName,
-                "The ethogram is empty",
-                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
-                QMessageBox.StandardButton.NoButton,
-            )
-            return
-
-        if dialog.MessageDialog(cfg.programName, "Remove all behaviors?", [cfg.YES, cfg.CANCEL]) != cfg.YES:
-            return
-
-        # delete ethogram rows without behavior code
-        for r in range(self.twBehaviors.rowCount() - 1, -1, -1):
-            if not self.twBehaviors.item(r, cfg.PROJECT_BEHAVIORS_CODE_FIELD_IDX).text():
-                self.twBehaviors.removeRow(r)
-
-        # extract all codes to delete
-        codesToDelete = []
-        row_mem = {}
-        for r in range(self.twBehaviors.rowCount() - 1, -1, -1):
-            if self.twBehaviors.item(r, cfg.PROJECT_BEHAVIORS_CODE_FIELD_IDX).text():
-                codesToDelete.append(self.twBehaviors.item(r, cfg.PROJECT_BEHAVIORS_CODE_FIELD_IDX).text())
-                row_mem[self.twBehaviors.item(r, cfg.PROJECT_BEHAVIORS_CODE_FIELD_IDX).text()] = r
-
-        # extract all codes used in observations
-        codesInObs = []
-        for obs in self.pj[cfg.OBSERVATIONS]:
-            events = self.pj[cfg.OBSERVATIONS][obs][cfg.EVENTS]
-            for event in events:
-                codesInObs.append(event[cfg.EVENT_BEHAVIOR_FIELD_IDX])
-
-        for codeToDelete in codesToDelete:
-            # if code to delete used in obs ask confirmation
-            if codeToDelete in codesInObs:
-                response = dialog.MessageDialog(
-                    cfg.programName,
-                    f"The code <b>{codeToDelete}</b> is used in observations!",
-                    ("Remove", cfg.CANCEL),
-                )
-                if response == "Remove":
-                    self.twBehaviors.removeRow(row_mem[codeToDelete])
-            else:  # remove without asking
-                self.twBehaviors.removeRow(row_mem[codeToDelete])
-
-    def is_valid_shortcut(self, text: str) -> bool:
-        if not text:
-            return True
-        seq = QKeySequence.fromString(text, QKeySequence.SequenceFormat.PortableText)
-        if seq[0] == Qt.Key.Key_unknown:
-            return False
-        return not seq.isEmpty()
-
-    def twBehaviors_cellChanged(self, row, column):
-        """
-        check ethogram
-        """
-
-        keys: list = []
-        codes: list = []
-        self.lbObservationsState.setText("")
-
+    def check_ethogram(self) -> dict[str, Any]:
+        etho: dict[str, Any] = {}
+        seen: set[str] = set()
         for r in range(self.twBehaviors.rowCount()):
-            # check key
-            if self.twBehaviors.item(r, cfg.PROJECT_BEHAVIORS_KEY_FIELD_IDX):
-                key = self.twBehaviors.item(r, cfg.PROJECT_BEHAVIORS_KEY_FIELD_IDX).text()
-                # check if key has valid shortcut
-                if not self.is_valid_shortcut(key):
-                    self.lbObservationsState.setText(f'<font color="red">Invalid shortcut at row {r + 1}</font>')
-                    return
-
-                keys.append(key)
-
-            # check code
-            if self.twBehaviors.item(r, cfg.PROJECT_BEHAVIORS_CODE_FIELD_IDX):
-                if self.twBehaviors.item(r, cfg.PROJECT_BEHAVIORS_CODE_FIELD_IDX).text() in codes:
-                    self.lbObservationsState.setText(f'<font color="red">Code duplicated at line {r + 1} </font>')
-                else:
-                    if self.twBehaviors.item(r, cfg.PROJECT_BEHAVIORS_CODE_FIELD_IDX).text():
-                        codes.append(self.twBehaviors.item(r, cfg.PROJECT_BEHAVIORS_CODE_FIELD_IDX).text())
-
-    def clone_behavior(self):
-        """
-        clone the selected behavior
-        """
-
-        if not self.twBehaviors.rowCount():
-            QMessageBox.critical(
-                None,
-                cfg.programName,
-                "The ethogram is empty",
-                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
-                QMessageBox.StandardButton.NoButton,
-            )
-            return
-
-        if not self.twBehaviors.selectedIndexes():
-            QMessageBox.about(self, cfg.programName, "First select a behavior")
-        else:
-            self.twBehaviors.setRowCount(self.twBehaviors.rowCount() + 1)
-
-            row = self.twBehaviors.selectedIndexes()[0].row()
-            for field in cfg.behavioursFields:
-                item = QTableWidgetItem(self.twBehaviors.item(row, cfg.behavioursFields[field]))
-                self.twBehaviors.setItem(self.twBehaviors.rowCount() - 1, cfg.behavioursFields[field], item)
-                if field in (cfg.TYPE, "category", "excluded", "coding map", "modifiers"):
-                    item.setFlags(Qt.ItemIsEnabled)
-                    item.setBackground(self.not_editable_column_color())
-                if field == cfg.COLOR:
-                    item.setFlags(Qt.ItemIsEnabled)
-                    if QColor(self.twBehaviors.item(row, cfg.behavioursFields[field]).text()).isValid():
-                        item.setBackground(QColor(self.twBehaviors.item(row, cfg.behavioursFields[field]).text()))
-                    else:
-                        item.setBackground(self.not_editable_column_color())
-
-        self.twBehaviors.scrollToBottom()
-
-    def remove_behavior(self):
-        """
-        remove behavior
-        """
-
-        if not self.twBehaviors.rowCount():
-            QMessageBox.critical(
-                None,
-                cfg.programName,
-                "The ethogram is empty",
-                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
-                QMessageBox.StandardButton.NoButton,
-            )
-            return
-
-        if not self.twBehaviors.selectedIndexes():
-            QMessageBox.warning(self, cfg.programName, "Select a behaviour to be removed")
-            return
-
-        if dialog.MessageDialog(cfg.programName, "Remove the selected behavior?", [cfg.YES, cfg.CANCEL]) == cfg.YES:
-            # check if behavior already used in observations
-            codeToDelete = self.twBehaviors.item(self.twBehaviors.selectedIndexes()[0].row(), 2).text()
-            for obs_id in self.pj[cfg.OBSERVATIONS]:
-                if codeToDelete in [event[cfg.EVENT_BEHAVIOR_FIELD_IDX] for event in self.pj[cfg.OBSERVATIONS][obs_id][cfg.EVENTS]]:
-                    if (
-                        dialog.MessageDialog(cfg.programName, "The code to remove is used in observations!", [cfg.REMOVE, cfg.CANCEL])
-                        == cfg.CANCEL
-                    ):
-                        return
-                    break
-
-            self.twBehaviors.removeRow(self.twBehaviors.selectedIndexes()[0].row())
-            self.twBehaviors_cellChanged(0, 0)
-
-    def add_behavior(self):
-        """
-        add new behavior to ethogram
-        """
-
-        # Add behavior to table
-        self.twBehaviors.setRowCount(self.twBehaviors.rowCount() + 1)
-        for field_type in cfg.behavioursFields:
-            item = QTableWidgetItem()
-            if field_type == cfg.TYPE:
-                item.setText("Point event")
-            # no manual editing, gray back ground
-            if field_type in (cfg.TYPE, cfg.COLOR, "category", cfg.MODIFIERS, "modifiers", "excluded", "coding map"):
-                item.setFlags(Qt.ItemIsEnabled)
-                # item.setBackground(QColor(230, 230, 230))
-                item.setBackground(self.not_editable_column_color())
-            self.twBehaviors.setItem(self.twBehaviors.rowCount() - 1, cfg.behavioursFields[field_type], item)
-        self.twBehaviors.scrollToBottom()
-
-    def behavior_type_changed(self, row: int) -> None:
-        """
-        event type combobox changed
-        """
-
-        if cfg.CODING_MAP_sp in self.twBehaviors.item(row, cfg.behavioursFields[cfg.TYPE]).text():
-            # let user select a coding maop
-            file_name, _ = QFileDialog().getOpenFileName(
-                self,
-                f"Select a modifier coding map for {self.twBehaviors.item(row, cfg.behavioursFields['code']).text()} behavior",
-                "",
-                "BORIS map files (*.boris_map);;All files (*)",
-            )
-            if file_name:
-                try:
-                    new_map = json.loads(open(file_name, "r").read())
-                except Exception:
-                    QMessageBox.critical(self, cfg.programName, "Error reding the coding map")
-                    return
-                self.pj[cfg.CODING_MAP][new_map["name"]] = new_map
-
-                # add modifiers from coding map areas
-                modifstr = json.dumps(
-                    {
-                        "0": {
-                            "name": new_map["name"],
-                            "type": cfg.MULTI_SELECTION,
-                            "values": list(sorted(new_map["areas"].keys())),
-                        }
-                    }
-                )
-
-                self.twBehaviors.item(row, cfg.behavioursFields["modifiers"]).setText(modifstr)
-                self.twBehaviors.item(row, cfg.behavioursFields["coding map"]).setText(new_map["name"])
-
-            else:
-                # if coding map already exists do not reset the behavior type if no filename selected
-                if not self.twBehaviors.item(row, cfg.behavioursFields["coding map"]).text():
-                    QMessageBox.critical(self, cfg.programName, 'No coding map was selected.\nEvent type will be reset to "Point event" ')
-                    self.twBehaviors.item(row, cfg.behavioursFields["type"]).setText("Point event")
-        else:
-            self.twBehaviors.item(row, cfg.behavioursFields["coding map"]).setText("")
-
-    def add_subject(self):
-        """
-        add a subject
-        """
-
-        self.twSubjects.setRowCount(self.twSubjects.rowCount() + 1)
-        for col in range(len(cfg.subjectsFields)):
-            item = QTableWidgetItem("")
-            self.twSubjects.setItem(self.twSubjects.rowCount() - 1, col, item)
-        self.twSubjects.scrollToBottom()
-
-    def remove_subject(self):
-        """
-        remove selected subject from subjects list
-        control before if subject used in observations
-        """
-
-        if not self.twSubjects.selectedIndexes():
-            QMessageBox.warning(self, cfg.programName, "Select a subject to remove")
-        else:
-            if dialog.MessageDialog(cfg.programName, "Remove the selected subject?", [cfg.YES, cfg.CANCEL]) == cfg.YES:
-                flagDel = False
-                if self.twSubjects.item(self.twSubjects.selectedIndexes()[0].row(), 1):
-                    subjectToDelete = self.twSubjects.item(self.twSubjects.selectedIndexes()[0].row(), 1).text()  # 1: subject name
-
-                    subjectsInObs = []
-                    for obs in self.pj[cfg.OBSERVATIONS]:
-                        events = self.pj[cfg.OBSERVATIONS][obs][cfg.EVENTS]
-                        for event in events:
-                            subjectsInObs.append(event[cfg.EVENT_SUBJECT_FIELD_IDX])
-                    if subjectToDelete in subjectsInObs:
-                        if (
-                            dialog.MessageDialog(
-                                cfg.programName,
-                                "The subject to remove is used in observations!",
-                                [cfg.REMOVE, cfg.CANCEL],
-                            )
-                            == cfg.REMOVE
-                        ):
-                            flagDel = True
-                    else:
-                        # code not used
-                        flagDel = True
-                else:
-                    flagDel = True
-
-                if flagDel:
-                    self.twSubjects.removeRow(self.twSubjects.selectedIndexes()[0].row())
-
-                self.twSubjects_cellChanged(0, 0)
-
-    def remove_all_subjects(self):
-        """
-        remove all subjects.
-        Verify if they are used in observations
-        """
-
-        if not self.twSubjects.rowCount():
-            return
-
-        if dialog.MessageDialog(cfg.programName, "Remove all subjects?", [cfg.YES, cfg.CANCEL]) != cfg.YES:
-            return
-
-        # delete ethogram rows without behavior code
-        for r in range(self.twSubjects.rowCount() - 1, -1, -1):
-            if not self.twSubjects.item(r, 1).text():  # no name
-                self.twSubjects.removeRow(r)
-
-        # extract all subjects names to delete
-        namesToDelete: list = []
-        row_mem: dict = {}
-        for r in range(self.twSubjects.rowCount() - 1, -1, -1):
-            if self.twSubjects.item(r, 1).text():
-                namesToDelete.append(self.twSubjects.item(r, 1).text())
-                row_mem[self.twSubjects.item(r, 1).text()] = r
-
-        # extract all subjects name used in observations
-        namesInObs: list = []
-        for obs in self.pj[cfg.OBSERVATIONS]:
-            events = self.pj[cfg.OBSERVATIONS][obs][cfg.EVENTS]
-            for event in events:
-                namesInObs.append(event[cfg.EVENT_SUBJECT_FIELD_IDX])
-
-        flag_force: bool = False
-        for nameToDelete in namesToDelete:
-            # if name to delete used in obs ask confirmation
-            if nameToDelete in namesInObs and not flag_force:
-                response = dialog.MessageDialog(
-                    cfg.programName,
-                    f"The subject <b>{nameToDelete}</b> is used in observations!",
-                    ("Force removing of all subjects", cfg.REMOVE, cfg.CANCEL),
-                )
-                if response == "Force removing of all subjects":
-                    flag_force = True
-                    self.twSubjects.removeRow(row_mem[nameToDelete])
-
-                if response == cfg.REMOVE:
-                    self.twSubjects.removeRow(row_mem[nameToDelete])
-            else:  # remove without asking
-                self.twSubjects.removeRow(row_mem[nameToDelete])
-
-        self.twSubjects_cellChanged(0, 0)
-
-    def twSubjects_cellChanged(self, row: int, column: int) -> None:
-        """
-        check if subject not unique
-        """
-
-        subjects: list = []
-        self.lbSubjectsState.setText("")
-
-        for r in range(self.twSubjects.rowCount()):
-            # check if key has valid shortcut
-            if self.twSubjects.item(r, cfg.subjectsFields.index(cfg.SUBJECT_KEY)):
-                key = self.twSubjects.item(r, cfg.subjectsFields.index(cfg.SUBJECT_KEY)).text()
-                if not self.is_valid_shortcut(key):
-                    self.lbSubjectsState.setText(f'<font color="red">Invalid shortcut at row # {r + 1}</font>')
-                    return
-
-            # check subject
-            if self.twSubjects.item(r, cfg.subjectsFields.index(cfg.SUBJECT_NAME)):
-                if self.twSubjects.item(r, cfg.subjectsFields.index(cfg.SUBJECT_NAME)).text() in subjects:
-                    self.lbSubjectsState.setText(f'<font color="red">Subject duplicated at row # {r + 1}</font>')
-                else:
-                    if self.twSubjects.item(r, 1).text():
-                        subjects.append(self.twSubjects.item(r, cfg.subjectsFields.index(cfg.SUBJECT_NAME)).text())
-
-    def twVariables_cellClicked(self, row, column):
-        """
-        check if variable default values are compatible with variable type
-        """
-
-        self.selected_twvariables_row = row
-        logging.debug(f"selected row: {self.selected_twvariables_row}")
-
-        if self.selected_twvariables_row == -1:
-            for widget in (
-                self.leLabel,
-                self.leDescription,
-                self.cbType,
-                self.lePredefined,
-                self.dte_default_date,
-                self.leSetValues,
-            ):
-                widget.setEnabled(False)
-                self.leLabel.setText("")
-                self.leDescription.setText("")
-                self.lePredefined.setText("")
-                self.leSetValues.setText("")
-
-                self.cbType.clear()
-            return
-
-        # enable widget for indep var setting
-        for widget in (
-            self.leLabel,
-            self.leDescription,
-            self.cbType,
-            self.lePredefined,
-            self.dte_default_date,
-            self.leSetValues,
-        ):
-            widget.setEnabled(True)
-
-        self.leLabel.setText(self.twVariables.item(row, 0).text())
-        self.leDescription.setText(self.twVariables.item(row, 1).text())
-        self.lePredefined.setText(self.twVariables.item(row, 3).text())
-        self.leSetValues.setText(self.twVariables.item(row, 4).text())
-        if self.twVariables.item(row, 2).text() == cfg.TIMESTAMP:
-            if len(self.twVariables.item(row, 3).text()) == len("yyyy-MM-ddTHH:mm:ss.zzz"):
-                datetime_format = "yyyy-MM-ddThh:mm:ss.zzz"
-            if len(self.twVariables.item(row, 3).text()) == len("yyyy-MM-ddTHH:mm:ss"):
-                datetime_format = "yyyy-MM-ddThh:mm:ss"
-
-            self.dte_default_date.setDateTime(QDateTime.fromString(self.twVariables.item(row, 3).text(), datetime_format))
-
-        self.cbType.clear()
-        self.cbType.addItems(cfg.AVAILABLE_INDEP_VAR_TYPES)
-        self.cbType.setCurrentIndex(cfg.NUMERIC_idx)
-
-        self.cbType.setCurrentIndex(cfg.AVAILABLE_INDEP_VAR_TYPES.index(self.twVariables.item(row, 2).text()))
-
-    def pbCancel_clicked(self):
-        if self.flag_modified:
-            if dialog.MessageDialog("BORIS", "The converters were modified. Are you sure to cancel?", [cfg.CANCEL, cfg.OK]) == cfg.OK:
-                self.reject()
-        else:
-            self.reject()
-
-    def check_ethogram(self) -> dict:
-        """
-        check ethogram for various parameter
-        returns ethogram dict or {cfg.CANCEL: True} in case of error
-
-        """
-        # store behaviors
-        missing_data: list = []
-        checked_ethogram: dict = {}
-
-        # Ethogram
-        # coding maps in ethogram
-
-        # check for leading/trailing space in behaviors and modifiers
-        code_with_leading_trailing_spaces, modifiers_with_leading_trailing_spaces = [], []
-        for r in range(self.twBehaviors.rowCount()):
-            if (
-                self.twBehaviors.item(r, cfg.behavioursFields[cfg.BEHAVIOR_CODE]).text()
-                != self.twBehaviors.item(r, cfg.behavioursFields[cfg.BEHAVIOR_CODE]).text().strip()
-            ):
-                code_with_leading_trailing_spaces.append(self.twBehaviors.item(r, cfg.behavioursFields[cfg.BEHAVIOR_CODE]).text())
-
-            if self.twBehaviors.item(r, cfg.behavioursFields["modifiers"]).text():
-                try:
-                    modifiers_dict = (
-                        json.loads(self.twBehaviors.item(r, cfg.behavioursFields["modifiers"]).text())
-                        if self.twBehaviors.item(r, cfg.behavioursFields["modifiers"]).text()
-                        else {}
-                    )
-                    for k in modifiers_dict:
-                        for value in modifiers_dict[k]["values"]:
-                            modif_code = value.split(" (")[0]
-                            if modif_code.strip() != modif_code:
-                                modifiers_with_leading_trailing_spaces.append(modif_code)
-                except Exception:  # noqa: BLE001
-                    logging.critical("error checking leading/trailing spaces in modifiers")
-
-        remove_leading_trailing_spaces = cfg.NO
-        if code_with_leading_trailing_spaces:
-            remove_leading_trailing_spaces = dialog.MessageDialog(
-                cfg.programName,
-                (
-                    "<b>Warning!</b> Some leading and/or trailing spaces are present"
-                    " in the following behaviors code(s):<br>"
-                    "<b>"
-                    f"{'<br>'.join([util.replace_leading_trailing_chars(x, ' ', '&#9608;') for x in code_with_leading_trailing_spaces])}"
-                    "</b><br><br>"
-                    "Do you want to remove the leading and trailing spaces (visualized as black boxes) from behaviors?<br><br>"
-                    """<font color="red"><b>Be careful with this option"""
-                    """ if you have already done observations!</b></font>"""
-                ),
-                (cfg.YES, cfg.NO, cfg.CANCEL),
-            )
-        if remove_leading_trailing_spaces == cfg.CANCEL:
-            return {cfg.CANCEL: True}
-
-        remove_leading_trailing_spaces_in_modifiers = cfg.NO
-        if modifiers_with_leading_trailing_spaces:
-            remove_leading_trailing_spaces_in_modifiers = dialog.MessageDialog(
-                cfg.programName,
-                (
-                    "<b>Warning!</b> Some leading and/or trailing spaces are present"
-                    " in the following modifier(s):<br><b>"
-                    f"{'<br>'.join([util.replace_leading_trailing_chars(x, ' ', '&#9608;') for x in set(modifiers_with_leading_trailing_spaces)])}"
-                    "</b><br><br>Do you want to remove the leading and trailing spaces (visualized as black boxes) from modifiers?<br><br>"
-                    """<font color="red"><b>Be careful with this option"""
-                    """ if you have already done observations!</b></font>"""
-                ),
-                (cfg.YES, cfg.NO, cfg.CANCEL),
-            )
-        if remove_leading_trailing_spaces_in_modifiers == cfg.CANCEL:
-            return {cfg.CANCEL: True}
-
-        codingMapsList = []
-        for r in range(self.twBehaviors.rowCount()):
-            row = {}
-            for field in cfg.behavioursFields:
-                if self.twBehaviors.item(r, cfg.behavioursFields[field]):
-                    # check for | char in code
-                    if field == cfg.BEHAVIOR_CODE and "|" in self.twBehaviors.item(r, cfg.behavioursFields[field]).text():
-                        QMessageBox.warning(
-                            self,
-                            cfg.programName,
-                            (
-                                "The pipe (|) character is not allowed in code "
-                                f"<b>{self.twBehaviors.item(r, cfg.behavioursFields[field]).text()}</b> !"
-                            ),
-                        )
-                        return {cfg.CANCEL: True}
-
-                    if remove_leading_trailing_spaces == cfg.YES:
-                        row[field] = self.twBehaviors.item(r, cfg.behavioursFields[field]).text().strip()
-                    else:
-                        row[field] = self.twBehaviors.item(r, cfg.behavioursFields[field]).text()
-
-                    if field == "modifiers" and row["modifiers"]:
-                        if remove_leading_trailing_spaces_in_modifiers == cfg.YES:
-                            try:
-                                modifiers_dict = json.loads(row["modifiers"]) if row["modifiers"] else {}
-                                for k in modifiers_dict:
-                                    for idx, value in enumerate(modifiers_dict[k]["values"]):
-                                        modif_code = value.split(" (")[0]
-
-                                        modifiers_dict[k]["values"][idx] = modifiers_dict[k]["values"][idx].replace(
-                                            modif_code, modif_code.strip()
-                                        )
-
-                                row["modifiers"] = dict(modifiers_dict)
-                            except Exception:
-                                logging.critical("Error removing leading/trailing spaces in modifiers")
-
-                                QMessageBox.critical(self, cfg.programName, "Error removing leading/trailing spaces in modifiers")
-
-                        else:
-                            row["modifiers"] = json.loads(row["modifiers"]) if row["modifiers"] else {}
-                else:
-                    row[field] = ""
-
-            if (row["type"]) and (row[cfg.BEHAVIOR_CODE]):
-                checked_ethogram[str(len(checked_ethogram))] = row
-            else:
-                missing_data.append(str(r + 1))
-
-            if self.twBehaviors.item(r, cfg.behavioursFields["coding map"]).text():
-                codingMapsList.append(self.twBehaviors.item(r, cfg.behavioursFields["coding map"]).text())
-
-        # remove coding map from project if not in ethogram
-        cmToDelete = []
-        for cm in self.pj[cfg.CODING_MAP]:
-            if cm not in codingMapsList:
-                cmToDelete.append(cm)
-
-        for cm in cmToDelete:
-            del self.pj[cfg.CODING_MAP][cm]
-
-        if missing_data:
-            QMessageBox.warning(self, cfg.programName, f"Missing data in ethogram at row {','.join(missing_data)} !")
-            return {cfg.CANCEL: True}
-
-        # check if behavior belong to category that is not in categories list
-        missing_behavior_category: list = []
-        for idx in checked_ethogram:
-            if cfg.BEHAVIOR_CATEGORY in checked_ethogram[idx]:
-                if checked_ethogram[idx][cfg.BEHAVIOR_CATEGORY]:
-                    if checked_ethogram[idx][cfg.BEHAVIOR_CATEGORY] not in self.pj[cfg.BEHAVIORAL_CATEGORIES]:
-                        missing_behavior_category.append(
-                            (checked_ethogram[idx][cfg.BEHAVIOR_CODE], checked_ethogram[idx][cfg.BEHAVIOR_CATEGORY])
-                        )
-        if missing_behavior_category:
-            response = dialog.MessageDialog(
-                f"{cfg.programName} - Behavioral categories",
-                (
-                    "The behavioral category/ies<br> "
-                    f"{', '.join(set(['<b>' + x[1] + '</b>' + ' (used with <b>' + x[0] + '</b>)<br>' for x in missing_behavior_category]))} "
-                    "are not defined in behavioral categories list.<br>"
-                ),
-                ["Add behavioral category/ies", cfg.IGNORE, cfg.CANCEL],
-            )
-            if response == "Add behavioral category/ies":
-                if cfg.BEHAVIORAL_CATEGORIES_CONF not in self.pj:
-                    self.pj[cfg.BEHAVIORAL_CATEGORIES_CONF] = {}
-                for x1 in set(x[1] for x in missing_behavior_category):
-                    self.pj[cfg.BEHAVIORAL_CATEGORIES].append(x1)
-
-                    if self.pj[cfg.BEHAVIORAL_CATEGORIES_CONF]:
-                        index = str(max([int(k) for k in self.pj[cfg.BEHAVIORAL_CATEGORIES_CONF]]) + 1)
-                    else:
-                        index = "0"
-
-                    self.pj[cfg.BEHAVIORAL_CATEGORIES_CONF][index] = {
-                        "name": x1,
-                        cfg.COLOR: "",
-                    }
-
-            if response == cfg.CANCEL:
+            beh = self._row_to_behavior_dict(r)
+            code = beh["code"]
+            if not code:
+                QMessageBox.warning(self, cfg.programName, f"Behavior at row #{r + 1} has an empty code.")
                 return {cfg.CANCEL: True}
+            if "|" in code:
+                QMessageBox.warning(self, cfg.programName, f"The '|' character is not allowed in behavior code '{code}'.")
+                return {cfg.CANCEL: True}
+            if code in seen:
+                QMessageBox.warning(self, cfg.programName, f"Duplicate behavior code '{code}' at row #{r + 1}.")
+                return {cfg.CANCEL: True}
+            seen.add(code)
+            etho[str(r)] = beh
+        return etho
 
-        # delete coding maps loaded in pj and not cited in ethogram
-        return checked_ethogram
+    def _confirm_destructive_changes(self, messages: list[str]) -> bool:
+        ans = QMessageBox.warning(
+            self,
+            cfg.programName,
+            "Some changes affect behaviors or subjects already used in coded observations:\n\n• "
+            + "\n• ".join(messages)
+            + "\n\nApply these changes anyway?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        return ans == QMessageBox.StandardButton.Yes
 
-    def pbOK_clicked(self):
-        """
-        verify project configuration
-        """
-
-        if self.lbObservationsState.text():
-            QMessageBox.warning(self, cfg.programName, self.lbObservationsState.text())
+    def pbOK_clicked(self) -> None:
+        new_etho = self.check_ethogram()
+        if cfg.CANCEL in new_etho:
             return
 
-        if self.lbSubjectsState.text():
-            QMessageBox.warning(self, cfg.programName, self.lbSubjectsState.text())
+        # Subjects validation
+        new_subjects: dict[str, dict[str, str]] = {}
+        seen_subjs: set[str] = set()
+        subject_renames: dict[str, str] = {}
+        surviving_orig_subjs: set[str] = set()
+        for r in range(self.twSubjects.rowCount()):
+            name = self._cell_text(self.twSubjects, r, 1).strip()
+            if not name:
+                QMessageBox.warning(self, cfg.programName, f"Subject at row #{r + 1} has an empty name.")
+                return
+            if name in seen_subjs:
+                QMessageBox.warning(self, cfg.programName, f"Duplicate subject name '{name}' at row #{r + 1}.")
+                return
+            seen_subjs.add(name)
+            orig_name = self.twSubjects.item(r, 1).data(Qt.ItemDataRole.UserRole) if self.twSubjects.item(r, 1) else None
+            if orig_name:
+                surviving_orig_subjs.add(orig_name)
+                if orig_name != name:
+                    subject_renames[orig_name] = name
+            new_subjects[str(r)] = {
+                cfg.SUBJECT_KEY: self._cell_text(self.twSubjects, r, 0),
+                cfg.SUBJECT_NAME: name,
+                cfg.DESCRIPTION: self._cell_text(self.twSubjects, r, 2),
+            }
+
+        # Track behavior renames & destructive changes against coded events
+        behavior_renames: dict[str, str] = {}
+        surviving_orig_codes: set[str] = set()
+        type_changed_codes: list[str] = []
+        used_behaviors, used_subjects = used_codes_and_subjects(self.pj)
+
+        for r in range(self.twBehaviors.rowCount()):
+            code_item = self.twBehaviors.item(r, cfg.behavioursFields["code"])
+            orig = code_item.data(Qt.ItemDataRole.UserRole) if code_item is not None else None
+            new_code = new_etho[str(r)]["code"]
+            new_is_state = _is_state_type(new_etho[str(r)][cfg.TYPE])
+            if orig:
+                orig_code, orig_is_state = orig
+                surviving_orig_codes.add(orig_code)
+                if orig_code != new_code:
+                    behavior_renames[orig_code] = new_code
+                if orig_code in used_behaviors and orig_is_state != new_is_state:
+                    type_changed_codes.append(orig_code)
+
+        orig_etho_codes = {b.get(cfg.BEHAVIOR_CODE, "") for b in (self.pj.get(cfg.ETHOGRAM) or {}).values()}
+        orig_subj_names = {s.get(cfg.SUBJECT_NAME, "") for s in (self.pj.get(cfg.SUBJECTS) or {}).values()}
+        deleted_used_behaviors = sorted((orig_etho_codes - surviving_orig_codes) & used_behaviors)
+        deleted_used_subjects = sorted((orig_subj_names - surviving_orig_subjs) & used_subjects)
+
+        warnings: list[str] = []
+        if deleted_used_behaviors:
+            warnings.append(f"Deleted behavior(s) used in events: {', '.join(deleted_used_behaviors)}")
+        if type_changed_codes:
+            warnings.append(f"Point/State type changed for coded behavior(s): {', '.join(type_changed_codes)}")
+        if deleted_used_subjects:
+            warnings.append(f"Deleted subject(s) used in events: {', '.join(deleted_used_subjects)}")
+        if warnings and not self._confirm_destructive_changes(warnings):
             return
+
+        # Independent variables
+        new_vars: dict[str, dict[str, str]] = {}
+        for r in range(self.twVariables.rowCount()):
+            lbl = self._cell_text(self.twVariables, r, 0).strip()
+            if not lbl:
+                continue
+            cb = self.twVariables.cellWidget(r, 2)
+            vtype = cb.currentText() if isinstance(cb, QComboBox) else (self._cell_text(self.twVariables, r, 2) or cfg.TEXT)
+            new_vars[str(len(new_vars))] = {
+                "label": lbl,
+                "description": self._cell_text(self.twVariables, r, 1),
+                "type": vtype,
+                "default value": self._cell_text(self.twVariables, r, 3),
+                "possible values": self._cell_text(self.twVariables, r, 4),
+            }
 
         self.pj[cfg.PROJECT_NAME] = self.leProjectName.text().strip()
-        self.pj[cfg.PROJECT_DATE] = self.dteDate.dateTime().toString(Qt.ISODate)
+        self.pj[cfg.PROJECT_DATE] = self.dteDate.dateTime().toString("yyyy-MM-ddThh:mm:ss")
         self.pj[cfg.PROJECT_DESCRIPTION] = self.teDescription.toPlainText()
+        self.pj[cfg.TIME_FORMAT] = cfg.S if self.rbSeconds.isChecked() else cfg.HHMMSS
+        self.pj[cfg.ETHOGRAM] = new_etho
+        self.pj[cfg.SUBJECTS] = new_subjects
+        self.pj[cfg.INDEPENDENT_VARIABLES] = new_vars
 
-        # time format
-        if self.rbSeconds.isChecked():
-            self.pj[cfg.TIME_FORMAT] = cfg.S
-        if self.rbHMS.isChecked():
-            self.pj[cfg.TIME_FORMAT] = cfg.HHMMSS
-
-        # store subjects
-        self.subjects_conf: dict = {}
-
-        # check for leading/trailing spaces in subjects names
-        subjects_name_with_leading_trailing_spaces = ""
-        for row in range(self.twSubjects.rowCount()):
-            if self.twSubjects.item(row, 1):
-                if self.twSubjects.item(row, 1).text() != self.twSubjects.item(row, 1).text().strip():
-                    subjects_name_with_leading_trailing_spaces += f'"{self.twSubjects.item(row, 1).text()}" '
-
-        remove_leading_trailing_spaces = cfg.NO
-        if subjects_name_with_leading_trailing_spaces:
-            remove_leading_trailing_spaces = dialog.MessageDialog(
-                cfg.programName,
-                (
-                    "Attention! Some leading and/or trailing spaces are present in the following <b>subject name(s)</b>:<br>"
-                    f"<b>{subjects_name_with_leading_trailing_spaces}</b><br><br>"
-                    "Do you want to remove the leading and trailing spaces?<br><br>"
-                    '<font color="red"><b>Be careful with this option'
-                    " if you have already done observations!</b></font>"
-                ),
-                (cfg.YES, cfg.NO),
-            )
-
-        # check subjects
-        for row in range(self.twSubjects.rowCount()):
-            # check key
-            key: str = ""
-            if self.twSubjects.item(row, 0):
-                key = self.twSubjects.item(row, 0).text()
-
-            # check subject name
-            if self.twSubjects.item(row, 1):
-                if remove_leading_trailing_spaces == cfg.YES:
-                    subjectName = self.twSubjects.item(row, 1).text().strip()
-                else:
-                    subjectName = self.twSubjects.item(row, 1).text()
-
-                # check if subject name is empty
-                if subjectName == "":
-                    QMessageBox.warning(self, cfg.programName, f"The subject name can not be empty (check row #{row + 1}).")
-                    return
-
-                if "|" in subjectName:
-                    QMessageBox.warning(
-                        self,
-                        cfg.programName,
-                        f"The pipe (|) character is not allowed in subject name <b>{subjectName}</b>",
-                    )
-                    return
-            else:
-                QMessageBox.warning(self, cfg.programName, f"Missing subject name in subjects configuration at row #{row + 1}")
-                return
-
-            # description
-            subjectDescription: str = ""
-            if self.twSubjects.item(row, 2):
-                subjectDescription = self.twSubjects.item(row, 2).text().strip()
-
-            self.subjects_conf[str(len(self.subjects_conf))] = {
-                "key": key,
-                "name": subjectName,
-                "description": subjectDescription,
-            }
-
-        # check if coded subjects are defined in the subjects list
-        subjects_list: list = [self.subjects_conf[x]["name"] for x in self.subjects_conf]
-        coded_subjects = set(
-            util.flatten_list([[y[1] for y in self.pj[cfg.OBSERVATIONS][x].get(cfg.EVENTS, [])] for x in self.pj[cfg.OBSERVATIONS]])
-        )
-
-        not_defined_subjects: list = []
-        for subject in coded_subjects:
-            if subject and subject not in subjects_list:
-                not_defined_subjects.append(subject)
-
-        if not_defined_subjects:
-            QMessageBox.warning(
-                self,
-                cfg.programName,
-                f"The coded subject(s) <b>{', '.join(not_defined_subjects)}</b> is/are not defined in the subjects list.<br>You can use the <b>Explore project</b> to fix it.",
-            )
-            return
-
-        self.pj[cfg.SUBJECTS] = dict(self.subjects_conf)
-
-        # check ethogram
-        r = dict(self.check_ethogram())
-        if cfg.CANCEL in r:
-            return
-        self.pj[cfg.ETHOGRAM] = dict(r)
-
-        # independent variables
-        r, msg = self.check_indep_var_config()
-        if not r:
-            QMessageBox.warning(self, cfg.programName + " - Independent variables error", msg)
-            return
-
-        self.indVar = {}
-        for r in range(self.twVariables.rowCount()):
-            row = {}
-            for idx, field in enumerate(cfg.tw_indVarFields):
-                if self.twVariables.item(r, idx):
-                    # check if label is empty
-                    if field == "label" and self.twVariables.item(r, idx).text() == "":
-                        QMessageBox.warning(
-                            self,
-                            cfg.programName,
-                            f"The label of an indipendent variable can not be empty (check row #{r + 1}).",
-                        )
-                        return
-
-                    row[field] = self.twVariables.item(r, idx).text().strip()
-                else:
-                    row[field] = ""
-
-            self.indVar[str(len(self.indVar))] = row
-
-        self.pj[cfg.INDEPENDENT_VARIABLES] = dict(self.indVar)
-
-        # converters
-        converters: dict = {}
-        for row in range(self.tw_converters.rowCount()):
-            converters[self.tw_converters.item(row, 0).text()] = {
-                "name": self.tw_converters.item(row, 0).text(),
-                "description": self.tw_converters.item(row, 1).text(),
-                "code": self.tw_converters.item(row, 2).text().replace("@", "\n"),
-            }
-        self.pj[cfg.CONVERTERS] = dict(converters)
-
+        self.behavior_renames = behavior_renames
+        self.subject_renames = subject_renames
+        propagate_renames(self.pj, behavior_renames, subject_renames)
         self.accept()
 
-    def load_converters_in_table(self):
-        """
-        load converters in table
-        """
-        self.tw_converters.setRowCount(0)
 
-        for converter in sorted(self.converters.keys()):
-            self.tw_converters.setRowCount(self.tw_converters.rowCount() + 1)
-            self.tw_converters.setItem(self.tw_converters.rowCount() - 1, 0, QTableWidgetItem(converter))  # id / name
-            self.tw_converters.setItem(self.tw_converters.rowCount() - 1, 1, QTableWidgetItem(self.converters[converter]["description"]))
-            self.tw_converters.setItem(
-                self.tw_converters.rowCount() - 1,
-                2,
-                QTableWidgetItem(self.converters[converter]["code"].replace("\n", "@")),
-            )
-
-        [self.tw_converters.resizeColumnToContents(idx) for idx in [0, 1]]
+ProjectEditorDialog = projectDialog

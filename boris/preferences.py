@@ -77,6 +77,12 @@ class Preferences(QDialog, Ui_prefDialog):
             self.cb_ui_theme.addItem(pref_label, pref_key)
         self.formLayout.addRow(self.lb_ui_theme, self.cb_ui_theme)
 
+        self.lb_keymap, self.cb_keymap = QLabel("Keymap", self.tab_interface), QComboBox(self.tab_interface)
+        self.cb_keymap.setObjectName("cb_keymap")
+        self.cb_keymap.addItem("Standard OS (Recommended)", cfg.KEYMAP_STANDARD)
+        self.cb_keymap.addItem("Classic BORIS", cfg.KEYMAP_CLASSIC)
+        self.formLayout.addRow(self.lb_keymap, self.cb_keymap)
+
     def reset_official_plugins_release_combo(self):
         """
         reset the official plugins release selector to the default branch
@@ -600,6 +606,8 @@ def preferences(self):
     preferencesWindow.sb_toolbar_icon_size.setValue(self.config_param.get(cfg.TOOLBAR_ICON_SIZE, cfg.DEFAULT_TOOLBAR_ICON_SIZE_VALUE))
     theme_idx = preferencesWindow.cb_ui_theme.findData(theme.normalize_preference(self.config_param.get(cfg.UI_THEME, cfg.UI_THEME_DEFAULT)))
     preferencesWindow.cb_ui_theme.setCurrentIndex(max(0, theme_idx))
+    keymap_idx = preferencesWindow.cb_keymap.findData(self.config_param.get(cfg.KEYMAP_PRESET, cfg.KEYMAP_STANDARD))
+    preferencesWindow.cb_keymap.setCurrentIndex(max(0, keymap_idx))
 
     gui_utilities.restore_geometry(preferencesWindow, "preferences", (700, 500))
 
@@ -737,6 +745,9 @@ def preferences(self):
             self.config_param[cfg.TOOLBAR_ICON_SIZE] = preferencesWindow.sb_toolbar_icon_size.value()
             self.config_param[cfg.UI_THEME] = preferencesWindow.cb_ui_theme.currentData() or cfg.UI_THEME_DEFAULT
             theme.apply_theme(self, self.config_param[cfg.UI_THEME])
+            self.config_param[cfg.KEYMAP_PRESET] = preferencesWindow.cb_keymap.currentData() or cfg.KEYMAP_STANDARD
+            if hasattr(self, "apply_keymap_preset"):
+                self.apply_keymap_preset(self.config_param[cfg.KEYMAP_PRESET])
 
             menu_options.update_menu(self)
 

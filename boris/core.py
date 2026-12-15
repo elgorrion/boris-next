@@ -39,7 +39,7 @@ from decimal import ROUND_DOWN
 from decimal import Decimal as dec
 from pathlib import Path
 
-from PySide6.QtCore import QDateTime, QElapsedTimer, QEvent, QRectF, QSettings, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QElapsedTimer, QEvent, QRectF, QSettings, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QCursor, QDesktopServices, QFont, QIcon, QKeyEvent, QKeySequence, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -428,6 +428,12 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
     def handle_dropped_paths(self, paths: list[str], *, auto_load: bool = True) -> dict:
         return workspace_ux.handle_dropped_paths(self, paths, auto_load=auto_load)
+
+    def apply_keymap_preset(self, preset: str) -> str:
+        return workspace_ux.apply_keymap_preset(self, preset)
+
+    def show_shortcuts_cheatsheet(self):
+        return workspace_ux.show_shortcuts_cheatsheet(self)
 
     def _ensure_plugins_loaded(self):
         if self._plugins_loaded:
@@ -2934,191 +2940,34 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
     def edit_project(self, mode: str):
         """
-        project management
+        project management (non-destructive Master-Detail editor)
 
         Args:
             mode (str): new/edit
         """
-
-        # ask if current observation should be closed to edit the project
-        if self.observationId:
-            # hide data plot
-            self.hide_data_files()
-            response = dialog.MessageDialog(
-                cfg.programName,
-                "The current observation will be closed. Do you want to continue?",
-                (cfg.YES, cfg.NO),
-            )
-            if response == cfg.NO:
-                self.show_data_files()
-                return
-            else:
-                observation_operations.close_observation(self)
-
         if mode == cfg.NEW:
+            if self.observationId:
+                observation_operations.close_observation(self)
+                if self.observationId:
+                    return
             if not self._flush_or_confirm_unsaved("What to do with the current unsaved project?"):
                 return
-
-            # empty main window tables
             for w in (self.twEthogram, self.twSubjects):
                 w.setRowCount(0)
 
-        newProjectWindow = project.projectDialog()
+        source_pj = copy.deepcopy(cfg.EMPTY_PROJECT) if mode == cfg.NEW else copy.deepcopy(self.pj)
+        newProjectWindow = project.projectDialog(
+            source_pj,
+            dict(self.config_param),
+            mode=mode,
+            project_file_name="" if mode == cfg.NEW else self.projectFileName,
+            parent=self,
+        )
+        gui_utilities.restore_geometry(newProjectWindow, "project window", (1100, 680))
+        newProjectWindow.tabProject.setCurrentIndex(0)
 
-        # pass deep copy of self.pj so Cancel never mutates live state and diffs are exact
-        newProjectWindow.pj = copy.deepcopy(self.pj)
-
-        # pass config_param
-        newProjectWindow.config_param = dict(self.config_param)
-
-        gui_utilities.restore_geometry(newProjectWindow, "project window", (800, 400))
-
-        newProjectWindow.setWindowTitle(f"{mode.capitalize()} project")
-        newProjectWindow.tabProject.setCurrentIndex(0)  # project information
-
-        newProjectWindow.obs = newProjectWindow.pj[cfg.ETHOGRAM]
-        newProjectWindow.subjects_conf = newProjectWindow.pj[cfg.SUBJECTS]
-
-        newProjectWindow.rbSeconds.setChecked(newProjectWindow.pj[cfg.TIME_FORMAT] == cfg.S)
-        newProjectWindow.rbHMS.setChecked(newProjectWindow.pj[cfg.TIME_FORMAT] == cfg.HHMMSS)
-
-        if mode == cfg.NEW:
-            newProjectWindow.dteDate.setDateTime(QDateTime.currentDateTime())
-            newProjectWindow.lbProjectFilePath.setText("")
-            newProjectWindow.lb_project_format_version.setText(f"Project format version: {cfg.project_format_version}")
-
-        if mode == cfg.EDIT:
-            if newProjectWindow.pj[cfg.PROJECT_NAME]:
-                newProjectWindow.leProjectName.setText(newProjectWindow.pj[cfg.PROJECT_NAME])
-
-            newProjectWindow.lbProjectFilePath.setText(f"Project file path: {self.projectFileName}")
-
-            newProjectWindow.lb_project_format_version.setText(f"Project format version: {newProjectWindow.pj[cfg.PROJECT_VERSION]}")
-
-            if newProjectWindow.pj[cfg.PROJECT_DESCRIPTION]:
-                newProjectWindow.teDescription.setPlainText(newProjectWindow.pj[cfg.PROJECT_DESCRIPTION])
-
-            if newProjectWindow.pj[cfg.PROJECT_DATE]:
-                newProjectWindow.dteDate.setDateTime(QDateTime.fromString(newProjectWindow.pj[cfg.PROJECT_DATE], "yyyy-MM-ddThh:mm:ss"))
-            else:
-                newProjectWindow.dteDate.setDateTime(QDateTime.currentDateTime())
-
-            # load subjects in editor
-            if newProjectWindow.pj[cfg.SUBJECTS]:
-                for idx in util.sorted_keys(newProjectWindow.pj[cfg.SUBJECTS]):
-                    newProjectWindow.twSubjects.setRowCount(newProjectWindow.twSubjects.rowCount() + 1)
-                    for i, field in enumerate(cfg.subjectsFields):
-                        item = QTableWidgetItem(newProjectWindow.pj[cfg.SUBJECTS][idx][field])
-                        newProjectWindow.twSubjects.setItem(newProjectWindow.twSubjects.rowCount() - 1, i, item)
-
-                newProjectWindow.twSubjects.resizeColumnsToContents()
-
-            # ethogram
-            if newProjectWindow.pj[cfg.ETHOGRAM]:
-                for i in util.sorted_keys(newProjectWindow.pj[cfg.ETHOGRAM]):
-                    newProjectWindow.twBehaviors.setRowCount(newProjectWindow.twBehaviors.rowCount() + 1)
-                    for field in cfg.behavioursFields:
-                        item = QTableWidgetItem()
-                        if field == cfg.TYPE:
-                            item.setText(cfg.DEFAULT_BEHAVIOR_TYPE)
-                        if field in newProjectWindow.pj[cfg.ETHOGRAM][i]:
-                            if field == cfg.MODIFIERS:
-                                item.setText(
-                                    json.dumps(newProjectWindow.pj[cfg.ETHOGRAM][i][field])
-                                    if newProjectWindow.pj[cfg.ETHOGRAM][i][field]
-                                    else ""
-                                )
-                            else:
-                                item.setText(newProjectWindow.pj[cfg.ETHOGRAM][i][field])
-                        else:
-                            item.setText("")
-                        # cell with gray background (not editable but double-click needed to change value)
-                        if field in (
-                            cfg.TYPE,
-                            "category",
-                            "excluded",
-                            "coding map",
-                            cfg.MODIFIERS,
-                        ):
-                            item.setFlags(Qt.ItemIsEnabled)
-                            # item.setBackground(QColor(230, 230, 230))
-                            item.setBackground(self.not_editable_column_color())
-
-                        if field == cfg.COLOR:
-                            item.setFlags(Qt.ItemIsEnabled)
-                            if QColor(newProjectWindow.pj[cfg.ETHOGRAM][i].get(field, "")).isValid():
-                                item.setBackground(QColor(newProjectWindow.pj[cfg.ETHOGRAM][i][field]))
-                            else:
-                                # item.setBackground(QColor(230, 230, 230))
-                                item.setBackground(self.not_editable_column_color())
-
-                        newProjectWindow.twBehaviors.setItem(
-                            newProjectWindow.twBehaviors.rowCount() - 1,
-                            cfg.behavioursFields[field],
-                            item,
-                        )
-
-            # load independent variables
-            if cfg.INDEPENDENT_VARIABLES in newProjectWindow.pj:
-                for i in util.sorted_keys(newProjectWindow.pj[cfg.INDEPENDENT_VARIABLES]):
-                    newProjectWindow.twVariables.setRowCount(newProjectWindow.twVariables.rowCount() + 1)
-                    for idx, field in enumerate(cfg.tw_indVarFields):
-                        item = QTableWidgetItem("")
-                        if field in newProjectWindow.pj[cfg.INDEPENDENT_VARIABLES][i]:
-                            item.setText(newProjectWindow.pj[cfg.INDEPENDENT_VARIABLES][i][field])
-
-                        newProjectWindow.twVariables.setItem(newProjectWindow.twVariables.rowCount() - 1, idx, item)
-
-                newProjectWindow.twVariables.resizeColumnsToContents()
-
-            # behaviors coding map
-            if cfg.BEHAVIORS_CODING_MAP in newProjectWindow.pj:
-                for bcm in newProjectWindow.pj[cfg.BEHAVIORS_CODING_MAP]:
-                    newProjectWindow.twBehavCodingMap.setRowCount(newProjectWindow.twBehavCodingMap.rowCount() + 1)
-                    newProjectWindow.twBehavCodingMap.setItem(
-                        newProjectWindow.twBehavCodingMap.rowCount() - 1,
-                        0,
-                        QTableWidgetItem(bcm["name"]),
-                    )
-                    codes = ", ".join([bcm["areas"][idx]["code"] for idx in bcm["areas"]])
-                    newProjectWindow.twBehavCodingMap.setItem(
-                        newProjectWindow.twBehavCodingMap.rowCount() - 1,
-                        1,
-                        QTableWidgetItem(codes),
-                    )
-
-            # time converters
-            if cfg.CONVERTERS in newProjectWindow.pj:
-                newProjectWindow.converters = newProjectWindow.pj[cfg.CONVERTERS]
-                newProjectWindow.load_converters_in_table()
-
-        newProjectWindow.dteDate.setDisplayFormat("yyyy-MM-dd hh:mm:ss")
-
-        if mode == cfg.NEW:
-            newProjectWindow.pj = copy.deepcopy(cfg.EMPTY_PROJECT)
-
-        # warning
-        if (
-            mode == cfg.EDIT
-            and self.pj[cfg.OBSERVATIONS]
-            and dialog.MessageDialog(
-                cfg.programName,
-                (
-                    "Please note that editing the project may interfere with the coded events in your previous observations.<br>"
-                    "For example modifying a behavior code, renaming a subject or modifying the modifiers sets "
-                    "can invalidate your previous observations.<br>"
-                    "Remember to make a backup of your project."
-                ),
-                (cfg.CANCEL, "Edit"),
-            )
-            == cfg.CANCEL
-        ):
-            return
-
-        if newProjectWindow.exec_():  # button OK returns True
+        if newProjectWindow.exec():
             changed = mode == cfg.NEW or (self.pj != newProjectWindow.pj)
-
-            # retrieve project dict from window
             self.pj = copy.deepcopy(newProjectWindow.pj)
             self.project = True
 
@@ -3130,30 +2979,40 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             elif changed:
                 self.project_changed()
 
-            # time format
             if newProjectWindow.rbSeconds.isChecked():
                 self.config_param["time_format"] = cfg.S
-
-            if newProjectWindow.rbHMS.isChecked():
+            elif newProjectWindow.rbHMS.isChecked():
                 self.config_param["time_format"] = cfg.HHMMSS
 
-            # configuration
-            if newProjectWindow.lbObservationsState.text() != "":
-                QMessageBox.warning(self, cfg.programName, newProjectWindow.lbObservationsState.text())
-            else:
-                # ethogram
-                self.load_behaviors_in_twEthogram([self.pj[cfg.ETHOGRAM][x][cfg.BEHAVIOR_CODE] for x in self.pj[cfg.ETHOGRAM]])
-                # subjects
-                self.load_subjects_in_twSubjects([self.pj[cfg.SUBJECTS][x][cfg.SUBJECT_NAME] for x in self.pj[cfg.SUBJECTS]])
+            if newProjectWindow.subject_renames and self.currentSubject in newProjectWindow.subject_renames:
+                self.currentSubject = newProjectWindow.subject_renames[self.currentSubject]
 
-            self.clear_interface()
+            self.state_behaviors_codes = util.state_behavior_codes(self.pj[cfg.ETHOGRAM])
+            self.load_behaviors_in_twEthogram([self.pj[cfg.ETHOGRAM][x][cfg.BEHAVIOR_CODE] for x in self.pj[cfg.ETHOGRAM]])
+            self.load_subjects_in_twSubjects([self.pj[cfg.SUBJECTS][x][cfg.SUBJECT_NAME] for x in self.pj[cfg.SUBJECTS]])
+
+            if self.observationId and mode == cfg.EDIT:
+                # Preserve active observation in-place without closing media/live/images
+                if self.observationId in self.pj.get(cfg.OBSERVATIONS, {}):
+                    self.load_tw_events(self.observationId)
+                if self.currentSubject:
+                    self.lbFocalSubject.setText(self.currentSubject)
+                if (ci := getattr(self, "coding_inspector", None)) is not None:
+                    ci.refresh_subjects()
+                    ci.refresh_active_states()
+                    ci.refresh_inspector()
+                    ci.refresh_events_header()
+                if (plot_ev := getattr(self, "plot_events", None)) is not None and hasattr(plot_ev, "update_plot"):
+                    with contextlib.suppress(Exception):
+                        plot_ev.update_plot()
+            else:
+                self.clear_interface()
 
             menu_options.update_menu(self)
             if (stage := getattr(self, "studio_stage", None)) is not None:
                 stage.sync_state(self)
 
         gui_utilities.save_geometry(newProjectWindow, "project window")
-
         del newProjectWindow
 
     def save_project_json(self, project_file_name: str, *, is_autosave: bool = False, wait: bool = False) -> int | None:
@@ -4511,6 +4370,12 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
         manage keypress
         """
+        has_cmd_mod = bool(
+            event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier)
+        )
+        if event.text() == "?" and not has_cmd_mod and workspace_ux.should_open_shortcuts_sheet_on_question(self):
+            self.show_shortcuts_cheatsheet()
+            return
 
         if not self.observationId:
             return
@@ -4759,6 +4624,10 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                         else:
                             write_event.write_event(self, event, memLaps)
                         return
+
+        if not getattr(self, "coding_keys_enabled", True):
+            self.statusbar.showMessage("Coding keys locked", 2500)
+            return
 
         # add single key shortcuts for behaviors
         ethogram_text_shortcuts = {
@@ -5315,7 +5184,31 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.detach_event_store()
         self.close_tool_windows()
 
+    def _confirm_quit_with_open_observation(self) -> str:
+        box = QMessageBox(self)
+        box.setWindowTitle(cfg.programName)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText("An observation is currently open. What would you like to do?")
+        btn_close = box.addButton("Close Observation", QMessageBox.ButtonRole.AcceptRole)
+        btn_quit = box.addButton(f"Quit {cfg.programName}", QMessageBox.ButtonRole.DestructiveRole)
+        btn_cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(btn_cancel)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is btn_close:
+            return "close_obs"
+        if clicked is btn_quit:
+            return "quit"
+        return "cancel"
+
     def actionQuit_activated(self):
+        if self.observationId:
+            choice = self._confirm_quit_with_open_observation()
+            if choice == "cancel":
+                return
+            if choice == "close_obs":
+                observation_operations.close_observation(self)
+                return
         self.close()
 
     def play_video(self) -> bool | None:

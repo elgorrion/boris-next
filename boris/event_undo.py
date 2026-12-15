@@ -122,13 +122,14 @@ def init_undo_stack(window: Any) -> QUndoStack:
         action_redo.setEnabled(False)
         action_redo.setShortcuts([QKeySequence("Ctrl+Shift+Z"), QKeySequence("Ctrl+Y")])
         window.actionRedo = action_redo
-        if hasattr(window, "menuObservations"):
-            actions = window.menuObservations.actions()
+        target_menu = getattr(window, "menuEdit", None) or getattr(window, "menuObservations", None)
+        if target_menu is not None:
+            actions = target_menu.actions()
             try:
                 idx = actions.index(window.actionUndo)
-                window.menuObservations.insertAction(actions[idx + 1] if idx + 1 < len(actions) else None, action_redo)
+                target_menu.insertAction(actions[idx + 1] if idx + 1 < len(actions) else None, action_redo)
             except (AttributeError, ValueError):
-                window.menuObservations.addAction(action_redo)
+                target_menu.addAction(action_redo)
     win_ref = weakref.ref(window)
 
     def _sync_action(attr: str, label: str, *, enabled: bool | None = None, text: str | None = None) -> None:

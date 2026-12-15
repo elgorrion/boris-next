@@ -237,7 +237,10 @@ class StudioStage(qtw.QStackedWidget):
             tip="Create observations from all media files in a folder",
         )
         self.btn_hub_edit_ethogram = _hbtn("Edit Ethogram", lambda: self._win.actionEdit_project.trigger())
-        self.btn_hub_time_budget = _hbtn("Time Budget", lambda: self._win.actionTime_budget.trigger())
+        self.btn_hub_time_budget = _hbtn(
+            "Results",
+            lambda: (self._win.actionResults if hasattr(self._win, "actionResults") else self._win.actionTime_budget).trigger(),
+        )
         self.btn_blind_mode = _hbtn("Blind Mode", self.set_blind_mode, checkable=True, tip="Mask observation IDs, filenames, and variables while coding (view-only)")
         self.btn_hub_next_uncoded = _hbtn("Open Next Uncoded (Random)", lambda: self.open_next_uncoded_random())
         lay.addLayout(hdr)

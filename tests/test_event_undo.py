@@ -407,7 +407,7 @@ def test_clean_state_ui_actions_shortcuts_and_stack_clearing(qapp, tmp_path: Pat
     try:
         # UI actions & menu ordering & shortcuts
         assert hasattr(win, "actionRedo")
-        menu_actions = win.menuObservations.actions()
+        menu_actions = win.menuEdit.actions()
         assert menu_actions.index(win.actionRedo) == menu_actions.index(win.actionUndo) + 1
         assert win.actionUndo.shortcut() == QKeySequence("Ctrl+Z")
         redo_shortcuts = win.actionRedo.shortcuts()

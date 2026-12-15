@@ -406,10 +406,13 @@ def test_p1_6_cli_positional_project_argument(tmp_path: Path):
     opts_gz, _ = cmd_arguments.parse_arguments([str(gz_file)])
     assert opts_gz.project == str(gz_file)
 
-    # Valid project filenames containing sn_0_ must NOT be discarded (only macOS -psn_* flags)
+    # Valid project filenames containing sn_0_ must NOT be discarded, even alongside macOS -psn_* launch tokens
     sn_file = tmp_path / "sn_0_session.boris"
     opts_sn, _ = cmd_arguments.parse_arguments([str(sn_file)])
     assert opts_sn.project == str(sn_file)
+    assert cmd_arguments.parse_arguments(["-psn_0_123"])[0].project == ""
+    assert cmd_arguments.parse_arguments(["-psn_0_123", str(sn_file)])[0].project == str(sn_file)
+    assert cmd_arguments.parse_arguments(["-p", str(sn_file), "-psn_0_123"])[0].project == str(sn_file)
 
     # Explicit -p wins over positional arg
     opts_flag, _ = cmd_arguments.parse_arguments(["-p", "explicit.boris", str(proj_file)])

@@ -21,6 +21,7 @@ Copyright 2012-2026 Olivier Friard
 
 """
 
+import sys
 from optparse import OptionParser
 from pathlib import Path
 
@@ -47,10 +48,11 @@ def parse_arguments(argv=None):
         help="No first launch dialog (for new version automatic check)",
     )
 
-    options, args = parser.parse_args(None if argv is None else list(argv))
+    raw_argv = [a for a in (sys.argv[1:] if argv is None else list(argv)) if not a.startswith("-psn_")]
+    options, args = parser.parse_args(raw_argv)
     if not options.project and args:
         for arg in args:
-            if not arg or arg.startswith("-psn_"):
+            if not arg:
                 continue
             if arg.lower().endswith((".boris", ".boris.gz")) or Path(arg).is_file():
                 options.project = arg

@@ -523,6 +523,9 @@ def test_events_header_columns_single_click_seek_and_inspector_actions(qapp, tmp
             win.tv_events.initViewItemOption(opt)
             opt.rect = win.tv_events.visualRect(idx)
             opt.text = txt
+            if proxy.data(idx, Qt.ItemDataRole.DecorationRole) is not None:
+                opt.features |= QStyleOptionViewItem.ViewItemFeature.HasDecoration
+                opt.decorationSize = win.tv_events.iconSize()
             if (f := proxy.data(idx, Qt.ItemDataRole.FontRole)) is not None:
                 opt.font, opt.fontMetrics = f, QFontMetrics(f)
             tr = win.tv_events.style().subElementRect(QStyle.SubElement.SE_ItemViewItemText, opt, win.tv_events)

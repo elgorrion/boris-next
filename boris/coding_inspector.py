@@ -9,7 +9,7 @@ from decimal import Decimal as dec
 from typing import Any
 
 from PySide6 import QtWidgets as qtw
-from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtCore import QEvent, QObject, QSize, Qt
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics
 
 from . import column_visibility, event_operations, event_undo, theme, write_event
@@ -225,6 +225,7 @@ class CodingInspectorController(QObject):
         if (dlay := win.dockWidgetContents_2.layout()) is not None:
             dlay.setContentsMargins(4, 4, 4, 4)
         win.tv_events.verticalHeader().setVisible(False)
+        win.tv_events.setIconSize(QSize(10, 10))
         win.tv_events.viewport().installEventFilter(self)
         win.tv_events.clicked.connect(self._on_events_clicked)
         self.refresh_inspector()
@@ -452,8 +453,8 @@ class CodingInspectorController(QObject):
                     tv.setColumnHidden(col, True)
         if created_model or cols_changed:
             fm_t = QFontMetrics(theme.cached_tabular_font())
-            time_w = max(136, fm_t.horizontalAdvance("00:00.000–00:00.000") + 10)
-            widths = {"time": time_w, cfg.FRAME_INDEX: 46, cfg.SUBJECT: 58, cfg.BEHAVIOR_CODE: 148, "type": 44, cfg.MODIFIER: 84, cfg.COMMENT: 110}
+            time_w = max(136, fm_t.horizontalAdvance("00:00.000–00:00.000") + 7)
+            widths = {"time": time_w, cfg.FRAME_INDEX: 46, cfg.SUBJECT: 58, cfg.BEHAVIOR_CODE: 158, "type": 44, cfg.MODIFIER: 74, cfg.COMMENT: 110}
             for col, field in enumerate(fields):
                 if field in widths:
                     tv.setColumnWidth(col, widths[field])

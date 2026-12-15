@@ -5493,7 +5493,7 @@ def main(argv=None):
     if options.project:
         project_to_open = options.project
         # hook for Mac bundle created with pyinstaller
-        if sys.platform == "darwin" and "sn_0_" in project_to_open:
+        if sys.platform == "darwin" and project_to_open.startswith("sn_0_") and project_to_open[5:].isdigit() and not os.path.isfile(project_to_open):
             project_to_open = ""
 
     logger.debug(f"command line arguments: {args}")

@@ -50,7 +50,7 @@ def parse_arguments(argv=None):
     options, args = parser.parse_args(None if argv is None else list(argv))
     if not options.project and args:
         for arg in args:
-            if not arg or arg.startswith("-psn_") or "sn_0_" in arg:
+            if not arg or arg.startswith("-psn_"):
                 continue
             if arg.lower().endswith((".boris", ".boris.gz")) or Path(arg).is_file():
                 options.project = arg

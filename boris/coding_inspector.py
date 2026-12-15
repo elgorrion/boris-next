@@ -458,8 +458,8 @@ class CodingInspectorController(QObject):
         if created_model or cols_changed or subj_changed:
             fm_t = QFontMetrics(theme.cached_tabular_font())
             if has_subj:
-                time_w = min(130, max(124, fm_t.horizontalAdvance("00:00.000–00:00.000") + 4))
-                subj_w, mod_w = 54, 78
+                time_w = max(136, fm_t.horizontalAdvance("00:00.000–00:00.000") + 7)
+                subj_w, mod_w = 54, 76
                 code_w = max(108, 378 - time_w - subj_w - mod_w)
             else:
                 time_w = max(136, fm_t.horizontalAdvance("00:00.000–00:00.000") + 7)

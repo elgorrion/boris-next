@@ -324,12 +324,16 @@ def test_p1_3_and_p2_4_multisubj_events_columns_and_ethogram_type_header(qapp, t
         win.resizeDocks([win.dwEthogram, win.dwEvents], [360, 380], Qt.Orientation.Horizontal)
         qapp.processEvents()
 
-        # P1-3: Time, Subject, Code, Modifier all visible and sum <= 378 px (with stretch last section)
+        # P1-3: Time, Subject, Code, Modifier all visible, paired timestamp fits un-elided, and sum <= 385 px
         fields = cfg.TW_EVENTS_FIELDS[cfg.MEDIA]
         vis_cols = [c for c, f in enumerate(fields) if not win.tv_events.isColumnHidden(c)]
         vis_fields = [fields[c] for c in vis_cols]
         assert vis_fields == ["time", cfg.SUBJECT, cfg.BEHAVIOR_CODE, cfg.MODIFIER]
         assert win.tv_events.horizontalHeader().stretchLastSection() is True
+        from PySide6.QtGui import QFontMetrics
+
+        fm_t = QFontMetrics(theme.cached_tabular_font())
+        assert win.tv_events.columnWidth(0) >= fm_t.horizontalAdvance("00:00.000–00:00.000") + 7
         total_w = sum(win.tv_events.columnWidth(c) for c in vis_cols)
         assert total_w <= 385, f"Multi-subject Events columns overflow 380px dock: {total_w}"
 
@@ -401,6 +405,11 @@ def test_p1_6_cli_positional_project_argument(tmp_path: Path):
     gz_file = tmp_path / "study.boris.gz"
     opts_gz, _ = cmd_arguments.parse_arguments([str(gz_file)])
     assert opts_gz.project == str(gz_file)
+
+    # Valid project filenames containing sn_0_ must NOT be discarded (only macOS -psn_* flags)
+    sn_file = tmp_path / "sn_0_session.boris"
+    opts_sn, _ = cmd_arguments.parse_arguments([str(sn_file)])
+    assert opts_sn.project == str(sn_file)
 
     # Explicit -p wins over positional arg
     opts_flag, _ = cmd_arguments.parse_arguments(["-p", "explicit.boris", str(proj_file)])

@@ -22,11 +22,13 @@ _ELAPSED_ROLE = int(Qt.ItemDataRole.UserRole) + 42
 
 
 def behavior_colors(eth: dict[str, Any]) -> dict[str, str]:
-    """Return canonical behavior -> hex color mapping for eth."""
-    return {
-        b: (c if (c := util.behavior_user_color(eth, b)) is not None else cfg.BEHAVIORS_PLOT_COLORS[i % len(cfg.BEHAVIORS_PLOT_COLORS)])
-        for i, b in enumerate(util.all_behaviors(eth))
-    }
+    """Return canonical behavior -> Qt-valid hex color mapping for eth."""
+    out: dict[str, str] = {}
+    for i, b in enumerate(util.all_behaviors(eth)):
+        raw = c if (c := util.behavior_user_color(eth, b)) is not None else cfg.BEHAVIORS_PLOT_COLORS[i % len(cfg.BEHAVIORS_PLOT_COLORS)]
+        qc = theme.resolve_qt_color(raw)
+        out[b] = qc.name() if qc.isValid() else raw
+    return out
 
 
 def _fmt_t(sec: float | dec, *, ms: bool = False) -> str:
@@ -154,7 +156,7 @@ class CodingInspectorController(QObject):
     def __init__(self, window: Any) -> None:
         super().__init__(window)
         self._win, self._subject_buttons, self._last_opdef_code = window, {}, ""
-        self._active_row_idx = self._pair_start_idx = self._pair_end_idx = self._last_sel_model = self._last_events_click_pos = None
+        self._active_row_idx = self._pair_start_idx = self._pair_end_idx = self._last_sel_model = self._last_events_click_pos = self._last_events_has_subj = None
         self._build_left_dock()
         self._build_right_dock()
 
@@ -281,7 +283,7 @@ class CodingInspectorController(QObject):
         hdr.setStretchLastSection(False)
         if tw.columnCount() >= 3:
             fm = tw.fontMetrics()
-            k_w, t_w = max(34, fm.horizontalAdvance("[W]") + 10), max(30, fm.horizontalAdvance("St") + 10)
+            k_w, t_w = max(34, fm.horizontalAdvance("[W]") + 10), max(36, fm.horizontalAdvance("Type") + 14)
             for c, mode, w in ((0, qtw.QHeaderView.ResizeMode.Fixed, k_w), (1, qtw.QHeaderView.ResizeMode.Stretch, 0), (2, qtw.QHeaderView.ResizeMode.Fixed, t_w)):
                 hdr.setSectionResizeMode(c, mode)
                 if w:
@@ -444,20 +446,29 @@ class CodingInspectorController(QObject):
         if hasattr(src, "set_paired_time_display"):
             src.set_paired_time_display(True)
         fields = cfg.TW_EVENTS_FIELDS.get(getattr(win, "playerType", cfg.LIVE), ())
+        has_subj = bool((getattr(win, "pj", None) or {}).get(cfg.SUBJECTS))
         if not column_visibility.has_saved_columns(column_visibility.EVENTS):
-            has_subj = bool((getattr(win, "pj", None) or {}).get(cfg.SUBJECTS))
             for col, field in enumerate(fields):
                 if field == cfg.SUBJECT:
                     tv.setColumnHidden(col, not has_subj)
                 elif field in (cfg.FRAME_INDEX, "type", cfg.COMMENT):
                     tv.setColumnHidden(col, True)
-        if created_model or cols_changed:
+        subj_changed = self._last_events_has_subj is not None and self._last_events_has_subj != has_subj
+        self._last_events_has_subj = has_subj
+        if created_model or cols_changed or subj_changed:
             fm_t = QFontMetrics(theme.cached_tabular_font())
-            time_w = max(136, fm_t.horizontalAdvance("00:00.000–00:00.000") + 7)
-            widths = {"time": time_w, cfg.FRAME_INDEX: 46, cfg.SUBJECT: 58, cfg.BEHAVIOR_CODE: 162, "type": 44, cfg.MODIFIER: 76, cfg.COMMENT: 110}
+            if has_subj:
+                time_w = min(130, max(124, fm_t.horizontalAdvance("00:00.000–00:00.000") + 4))
+                subj_w, mod_w = 54, 78
+                code_w = max(108, 378 - time_w - subj_w - mod_w)
+            else:
+                time_w = max(136, fm_t.horizontalAdvance("00:00.000–00:00.000") + 7)
+                subj_w, code_w, mod_w = 58, 162, 76
+            widths = {"time": time_w, cfg.FRAME_INDEX: 46, cfg.SUBJECT: subj_w, cfg.BEHAVIOR_CODE: code_w, "type": 44, cfg.MODIFIER: mod_w, cfg.COMMENT: 110}
             for col, field in enumerate(fields):
                 if field in widths:
                     tv.setColumnWidth(col, widths[field])
+            tv.horizontalHeader().setStretchLastSection(True)
         if (sel := tv.selectionModel()) is not None and sel is not self._last_sel_model:
             self._last_sel_model = sel
             sel.selectionChanged.connect(lambda *_a: self.refresh_inspector())

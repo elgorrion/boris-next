@@ -14,7 +14,7 @@ from typing import Any
 
 from PySide6 import QtWidgets as qtw
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont, QIcon, QKeySequence, QPixmap
+from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QKeySequence, QPixmap
 
 from . import coding_inspector, gui_utilities, menu_options, project_functions, theme, timeline_widget
 from . import config as cfg
@@ -195,7 +195,7 @@ class StudioStage(qtw.QStackedWidget):
         self.recent_list.itemActivated.connect(self._open_recent_item)
         rlay.addWidget(self.recent_list)
         lay.addWidget(self.recent_container)
-        lay.addWidget(_label("Space: Play/Pause · ←/→: ±1 frame · Shift+←/→: ±1s · Ctrl+K: Commands", card, wrap=True))
+        lay.addWidget(_label("Space: Play/Pause · ←/→: ±1 frame · <span style='white-space:nowrap;'>Shift+←/→:&nbsp;±1s</span> · Ctrl+K: Commands", card, wrap=True))
         _centered_card(self.page_welcome, card)
         self.addWidget(self.page_welcome)
 
@@ -230,6 +230,8 @@ class StudioStage(qtw.QStackedWidget):
             hdr.addWidget(b)
             return b
 
+        self.btn_hub_open = _hbtn("Open", lambda: self._open_hub_row(self.hub_table.currentRow()), tip="Select an observation in the list to open it")
+        self.btn_hub_open.setEnabled(False)
         self.btn_hub_new_obs = _hbtn("+ New Observation", lambda: self._win.actionNew_observation.trigger())
         self.btn_hub_add_folder = _hbtn(
             "Add Folder",
@@ -267,13 +269,6 @@ class StudioStage(qtw.QStackedWidget):
         self.hub_table.itemSelectionChanged.connect(self._update_hub_buttons)
         self.hub_table.cellDoubleClicked.connect(lambda row, _col: self._open_hub_row(row))
         lay.addWidget(self.hub_table, 1)
-
-        footer = _box(qtw.QHBoxLayout)
-        footer.addStretch(1)
-        self.btn_hub_open = qtw.QPushButton("Open", self.page_hub, enabled=False, toolTip="Select an observation in the list to open it")
-        self.btn_hub_open.clicked.connect(lambda: self._open_hub_row(self.hub_table.currentRow()))
-        footer.addWidget(self.btn_hub_open)
-        lay.addLayout(footer)
         self.addWidget(self.page_hub)
 
     def _ensure_blind_aliases(self, *, seed: int | None = None) -> None:
@@ -392,10 +387,17 @@ class StudioStage(qtw.QStackedWidget):
                 self.blind_label_for(oid), _obs_status_label(oid, obs, ethogram, dur_s), str(obs.get(cfg.TYPE, "")),
                 format_mmss(dur_s), str(len(obs.get(cfg.EVENTS, ()))), "Masked" if blind else media_lbl, "Masked" if blind else iv_text,
             )
+            t_tokens = theme.THEME_TOKENS[theme.active_theme()]
             for col, text in enumerate(vals):
                 cell = qtw.QTableWidgetItem(text)
                 if col == 0:
                     cell.setData(Qt.ItemDataRole.UserRole, oid)
+                elif col == 1 and text == "Unpaired":
+                    cell.setBackground(QBrush(QColor(t_tokens["amber_bg"])))
+                    cell.setForeground(QBrush(QColor(t_tokens["amber_fg"])))
+                    f = QFont(cell.font())
+                    f.setBold(True)
+                    cell.setFont(f)
                 self.hub_table.setItem(row, col, cell)
         self.lb_hub_relink.setText(f"{missing_count} observation{'s' * (missing_count != 1)} have missing media files.")
         self.hub_relink_banner.setVisible(bool(missing_count and not blind))
@@ -667,6 +669,10 @@ class StudioStage(qtw.QStackedWidget):
         return dw in self._mounted_players
 
     def release_players(self) -> None:
+        for dw in self._mounted_players:
+            for ctrl_name in ("volume_slider", "mute_button"):
+                if (cw := getattr(dw, ctrl_name, None)) is not None:
+                    cw.setVisible(True)
         for grid in (self.media_grid, self.image_grid):
             while grid.count():
                 if (item := grid.takeAt(0)) and (w := item.widget()) is not None:
@@ -688,6 +694,9 @@ class StudioStage(qtw.QStackedWidget):
             dw.setSizePolicy(qtw.QSizePolicy.Policy.Expanding, qtw.QSizePolicy.Policy.Expanding)
             if hasattr(dw, "hlayout"):
                 dw.hlayout.setContentsMargins(0, 0, 0, 0)
+            for ctrl_name in ("volume_slider", "mute_button"):
+                if (cw := getattr(dw, ctrl_name, None)) is not None:
+                    cw.setVisible(False)
             self.media_grid.addWidget(dw, *divmod(idx, cols))
             dw.setVisible(True)
         self.btn_offset.setVisible(n > 1)

@@ -212,9 +212,9 @@ def diagnose_observations(
         if not events:
             advisories.append({"severity": "Advisory", "obs_id": oid, "issue": "Empty observation", "details": "No coded events recorded."})
         else:
-            ok, msg = project_functions.check_state_events_obs(oid, ethogram, obs, time_format=cfg.S)
+            ok, msg = project_functions.check_state_events_obs(oid, ethogram, obs, time_format=cfg.HHMMSS)
             if not ok:
-                clean_msg = msg.replace("<br>", "; ").replace("<b>", "").replace("</b>", "").strip()
+                clean_msg = msg.replace("<br>", "; ").replace("<b>", "").replace("</b>", "").strip("; ")
                 blocking.append({"severity": "Blocking", "obs_id": oid, "issue": "Unpaired state event(s)", "details": clean_msg})
             undef = sorted({ev[cfg.EVENT_BEHAVIOR_FIELD_IDX] for ev in events if ev[cfg.EVENT_BEHAVIOR_FIELD_IDX] not in defined_codes})
             if undef:
@@ -781,7 +781,10 @@ class ResultsSheetDialog(QDialog):
         self.btn_excl_behaviors = QPushButton("Subtract excluded (0)", tab)
         self._excl_menu = QMenu(self.btn_excl_behaviors)
         self.excluded_behavior_actions: dict[str, Any] = {}
+        state_codes = set(util.state_behavior_codes(self.pj.get(cfg.ETHOGRAM) or {}))
         for code in _all_project_behaviors(self.pj):
+            if code not in state_codes:
+                continue
             act = self._excl_menu.addAction(code)
             act.setCheckable(True)
             act.toggled.connect(lambda checked, c=code: self._on_excluded_toggled(c, checked))

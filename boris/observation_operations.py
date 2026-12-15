@@ -235,7 +235,7 @@ class OpenStatesCloseDialog(QDialog):
     def __init__(self, msg_html: str, *, can_stop_last: bool, can_stop_end: bool, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("openStatesGuardDialog")
-        self.setWindowTitle(f"{cfg.programName} - Open state behaviors")
+        self.setWindowTitle("Open state behaviors")
         self.choice, lay = "cancel", QVBoxLayout(self)
         lay.addWidget(QLabel("The current observation still has open (unpaired) state behavior(s):", self))
         txt = QPlainTextEdit(self, readOnly=True)

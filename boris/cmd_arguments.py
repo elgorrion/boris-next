@@ -22,11 +22,12 @@ Copyright 2012-2026 Olivier Friard
 """
 
 from optparse import OptionParser
+from pathlib import Path
 
 
 def parse_arguments(argv=None):
     # check if argument
-    usage = 'usage: %prog [options] [-p PROJECT_PATH] [-o "OBSERVATION ID"]'
+    usage = 'usage: %prog [options] [PROJECT_PATH] [-p PROJECT_PATH] [-o "OBSERVATION ID"]'
     parser = OptionParser(usage=usage)
 
     parser.add_option("-d", "--debug", action="store_true", default=False, dest="debug", help="Use debugging mode")
@@ -46,4 +47,12 @@ def parse_arguments(argv=None):
         help="No first launch dialog (for new version automatic check)",
     )
 
-    return parser.parse_args(None if argv is None else list(argv))
+    options, args = parser.parse_args(None if argv is None else list(argv))
+    if not options.project and args:
+        for arg in args:
+            if not arg or arg.startswith("-psn_") or "sn_0_" in arg:
+                continue
+            if arg.lower().endswith((".boris", ".boris.gz")) or Path(arg).is_file():
+                options.project = arg
+                break
+    return options, args

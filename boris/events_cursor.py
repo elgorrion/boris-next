@@ -44,7 +44,7 @@ class StyledItemDelegateTriangle(QStyledItemDelegate):
 
         if self.row == -1:
             return
-        if index.row() == self.row:
+        if index.row() == self.row and index.column() == 0:
             triangle = QPolygon(
                 [
                     QPoint(option.rect.x() + 15, option.rect.y()),

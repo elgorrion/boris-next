@@ -27,7 +27,7 @@ import json
 from typing import Any
 
 from PySide6.QtCore import QDateTime, Qt
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
     QDateTimeEdit,
     QDialog,
     QFormLayout,
+    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -60,7 +61,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import config as cfg
-from . import project_import_export
+from . import project_import_export, theme
 from . import utilities as util
 
 _STATE_TYPES = set(cfg.STATE_EVENT_TYPES)
@@ -69,6 +70,15 @@ _INDVAR_TYPES = (cfg.TEXT, cfg.NUMERIC, cfg.SET_OF_VALUES, cfg.TIMESTAMP)
 
 def _is_state_type(btype: str) -> bool:
     return btype in _STATE_TYPES or cfg.STATE in str(btype or "").upper()
+
+
+def _color_swatch_icon(color_str: str) -> QIcon:
+    col = theme.resolve_qt_color(color_str)
+    if not col.isValid():
+        return QIcon()
+    pm = QPixmap(14, 14)
+    pm.fill(col)
+    return QIcon(pm)
 
 
 def _parse_excluded(raw: str) -> list[str]:
@@ -291,8 +301,9 @@ class projectDialog(QDialog):
         llay.addWidget(self.twBehaviors, 1)
 
         # Right Detail Pane (ScrollArea)
-        scroll = QScrollArea(splitter)
+        scroll = self.detail_scroll = QScrollArea(splitter)
         scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
         detail = QWidget(scroll)
         self.detail_pane = detail
         dlay = QVBoxLayout(detail)
@@ -329,7 +340,7 @@ class projectDialog(QDialog):
         color_row.addWidget(self.btn_behav_color_clear)
 
         self.te_behav_desc = QPlainTextEdit(detail)
-        self.te_behav_desc.setMaximumHeight(68)
+        self.te_behav_desc.setMaximumHeight(58)
         self.te_behav_desc.setPlaceholderText("Operational definition shown while coding…")
         self.te_behav_desc.textChanged.connect(self._on_detail_edited)
 
@@ -353,11 +364,16 @@ class projectDialog(QDialog):
         ex_hdr.addWidget(self.btn_excl_clear)
         ex_hdr.addStretch(1)
         ex_lay.addLayout(ex_hdr)
-        self._excl_grid_host = QWidget(self.grp_exclusions)
+        self._excl_scroll = QScrollArea(self.grp_exclusions)
+        self._excl_scroll.setWidgetResizable(True)
+        self._excl_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._excl_scroll.setMaximumHeight(120)
+        self._excl_grid_host = QWidget(self._excl_scroll)
         self._excl_grid = QGridLayout(self._excl_grid_host)
         self._excl_grid.setContentsMargins(0, 2, 0, 2)
         self._excl_grid.setSpacing(4)
-        ex_lay.addWidget(self._excl_grid_host)
+        self._excl_scroll.setWidget(self._excl_grid_host)
+        ex_lay.addWidget(self._excl_scroll)
         dlay.addWidget(self.grp_exclusions)
 
         # Inline Modifier Sets
@@ -501,7 +517,7 @@ class projectDialog(QDialog):
         splitter.addWidget(vw)
         splitter.addWidget(cw)
         splitter.setSizes([720, 320])
-        self.tabProject.addTab(tab, "Variables & Categories")
+        self.tabProject.addTab(tab, "Variables && Categories")
 
     # ---- Tab 4: Project Info ----
     def _build_project_info_tab(self) -> None:
@@ -630,8 +646,9 @@ class projectDialog(QDialog):
             if field == cfg.BEHAVIOR_CODE:
                 item.setData(Qt.ItemDataRole.UserRole, original_identity)
                 item.setData(Qt.ItemDataRole.UserRole + 1, row_id)
-            if field == cfg.COLOR and txt and QColor(txt).isValid():
-                item.setBackground(QColor(txt))
+            if field == cfg.COLOR:
+                disp_col = txt if theme.resolve_qt_color(txt).isValid() else cfg.BEHAVIORS_PLOT_COLORS[r % len(cfg.BEHAVIORS_PLOT_COLORS)]
+                item.setIcon(_color_swatch_icon(disp_col))
             self.twBehaviors.setItem(r, col, item)
         return r
 
@@ -794,9 +811,11 @@ class projectDialog(QDialog):
         self._rebuild_exclusion_chips(row)
 
     def _update_color_button(self, color_str: str) -> None:
-        if color_str and QColor(color_str).isValid():
+        col = QColor(color_str) if color_str else QColor()
+        if col.isValid():
+            fg = "#111" if (0.299 * col.red() + 0.587 * col.green() + 0.114 * col.blue()) > 155 else "#fff"
             self.btn_behav_color.setText(color_str)
-            self.btn_behav_color.setStyleSheet(f"background-color: {color_str}; color: #111;")
+            self.btn_behav_color.setStyleSheet(f"background-color: {color_str}; color: {fg};")
         else:
             self.btn_behav_color.setText("Choose color…")
             self.btn_behav_color.setStyleSheet("")
@@ -813,7 +832,8 @@ class projectDialog(QDialog):
     def set_behavior_color(self, row: int, color_hex: str) -> None:
         col = cfg.behavioursFields[cfg.COLOR]
         item = self._set_cell_text(self.twBehaviors, row, col, color_hex)
-        item.setBackground(QColor(color_hex) if color_hex and QColor(color_hex).isValid() else QColor(0, 0, 0, 0))
+        disp_col = color_hex if theme.resolve_qt_color(color_hex).isValid() else cfg.BEHAVIORS_PLOT_COLORS[row % len(cfg.BEHAVIORS_PLOT_COLORS)]
+        item.setIcon(_color_swatch_icon(disp_col))
         if row == self.twBehaviors.currentRow():
             self._update_color_button(color_hex)
 
@@ -841,6 +861,7 @@ class projectDialog(QDialog):
         cols = 3
         for idx, code in enumerate(others):
             chip = QPushButton(code, self._excl_grid_host)
+            chip.setObjectName("exclChip")
             chip.setCheckable(True)
             chip.setChecked(code in cur_excl)
             chip.toggled.connect(lambda checked, other=code: self._toggle_exclusion_symmetric(other, checked))

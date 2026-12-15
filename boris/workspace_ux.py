@@ -546,7 +546,7 @@ class ShortcutsCheatsheetDialog(qtw.QDialog):
             ("Keyboard shortcuts cheatsheet", "? (if unassigned in project)"),
         ]
         self.tbl_core = self._make_table(["Action", "Shortcut"], core_rows)
-        tabs.addTab(self.tbl_core, "Navigation & App")
+        tabs.addTab(self.tbl_core, "Navigation && App")
 
         # Tab 2: Project Ethogram Keys
         pj = getattr(window, "pj", None) or {}

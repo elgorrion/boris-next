@@ -553,10 +553,14 @@ def check_project_integrity(
     # check if media file have info in media_info section of project
     tmp_out: str = ""
     for obs_id in pj[cfg.OBSERVATIONS]:
-        for player in pj[cfg.OBSERVATIONS][obs_id][cfg.FILE]:
-            for media_file in pj[cfg.OBSERVATIONS][obs_id][cfg.FILE][player]:
+        obs = pj[cfg.OBSERVATIONS][obs_id]
+        if obs.get(cfg.TYPE) != cfg.MEDIA or not isinstance(obs.get(cfg.FILE), dict):
+            continue
+        media_info = obs.get(cfg.MEDIA_INFO) or {}
+        for file_list in obs[cfg.FILE].values():
+            for media_file in file_list or ():
                 for info in (cfg.LENGTH, cfg.FPS, cfg.HAS_AUDIO, cfg.HAS_VIDEO):
-                    if media_file not in pj[cfg.OBSERVATIONS][obs_id][cfg.MEDIA_INFO].get(info, {}):
+                    if media_file not in media_info.get(info, {}):
                         tmp_out += f"Observation <b>{obs_id}</b>:<br>"
                         tmp_out += f"The media file {media_file} has no <b>{info}</b> info.<br>"
     if tmp_out:
@@ -1398,17 +1402,15 @@ def open_project_json(project_file_name: str) -> tuple:
     # transform time to decimal
     pj = util.convert_time_to_decimal(pj)
 
-    # add coding_map key to old project files
+    # add coding_map key to old project files (in-memory default; not a dirty edit)
     if "coding_map" not in pj:
         pj["coding_map"] = {}
-        projectChanged = True
 
-    # add subject description
+    # add subject description (in-memory default; not a dirty edit)
     if cfg.PROJECT_VERSION in pj:
         for idx in [x for x in pj[cfg.SUBJECTS]]:
             if "description" not in pj[cfg.SUBJECTS][idx]:
                 pj[cfg.SUBJECTS][idx]["description"] = ""
-                projectChanged = True
 
     # check if project file version is newer than current BORIS project file version
     if cfg.PROJECT_VERSION in pj and util.versiontuple(pj[cfg.PROJECT_VERSION]) > util.versiontuple(version.__version__):
@@ -1485,11 +1487,10 @@ def open_project_json(project_file_name: str) -> tuple:
             pj[cfg.PROJECT_VERSION] = cfg.project_format_version
             projectChanged = True
 
-    # check if BEHAVIORAL_CATEGORIES is present
+    # check if BEHAVIORAL_CATEGORIES is present (in-memory default; not a dirty edit)
     if cfg.BEHAVIORAL_CATEGORIES not in pj:
         pj[cfg.BEHAVIORAL_CATEGORIES] = []
         logger.info("Behavioral categories section was added to project")
-        projectChanged = True
 
     # check if behavioral categories config are stored as a list
     if cfg.BEHAVIORAL_CATEGORIES_CONF in pj:
@@ -1501,7 +1502,6 @@ def open_project_json(project_file_name: str) -> tuple:
     else:
         pj[cfg.BEHAVIORAL_CATEGORIES_CONF] = dict()
         logger.info("Behavioral categories config section was added to project")
-        projectChanged = True
 
     # add behavioral category key if not found
     for idx in pj[cfg.ETHOGRAM]:
@@ -1620,7 +1620,8 @@ def open_project_json(project_file_name: str) -> tuple:
                 visualizations_str = ",".join(visualizations)
             for media in pj[cfg.OBSERVATIONS][obs_id][cfg.FILE].get(cfg.PLAYER1, []):
                 pj[cfg.OBSERVATIONS][obs_id][cfg.MEDIA_INFO][cfg.PLAYER_PLOT_DISPLAY][media] = visualizations_str
-                projectChanged = True
+                if visualizations_str != cfg.NOTHING:
+                    projectChanged = True
 
     # sort events by time asc
     for obs_id in pj[cfg.OBSERVATIONS]:

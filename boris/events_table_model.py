@@ -274,7 +274,10 @@ class EventsTableModel(QAbstractTableModel):
             if col_idx == 0:
                 t_str = util.convertTime(self._time_format, row[event_col])
                 if self._paired_time_display and not event_store_mod._is_nan(row[event_col]) and (end_t := self.paired_end_time(row_idx)) is not None:
-                    return f"{t_str} – {util.convertTime(self._time_format, end_t)}"
+                    e_str = util.convertTime(self._time_format, end_t)
+                    if self._time_format == cfg.HHMMSS and t_str.startswith("00:") and e_str.startswith("00:"):
+                        t_str, e_str = t_str[3:], e_str[3:]
+                    return f"{t_str} – {e_str}"
                 return t_str
             if self._mask_image_paths and col_idx == self._image_path_col:
                 return "Masked"

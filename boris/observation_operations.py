@@ -257,6 +257,15 @@ class OpenStatesCloseDialog(QDialog):
         lay.addLayout(row)
 
 
+def _can_stop_unpaired_at(ethogram: dict, obs: dict, target_t: dec | None) -> bool:
+    """Return True if every unpaired state start has a valid stop interval (start, target_t]."""
+    if target_t is None or target_t.is_nan():
+        return False
+    unpaired = project_functions._fix_unpaired_state_events(ethogram, obs.get(cfg.EVENTS, []), target_t, dec("0.001"), clamp_max=False)
+    clamped = project_functions._fix_unpaired_state_events(ethogram, obs.get(cfg.EVENTS, []), target_t, dec("0.001"), clamp_max=True)
+    return bool(unpaired) and len(clamped) == len(unpaired)
+
+
 def check_unpaired_before_close_observation(self) -> bool:
     """Check unpaired state events before closing observation; return False to stay in observation."""
     obs = self.pj[cfg.OBSERVATIONS][self.observationId]
@@ -265,13 +274,16 @@ def check_unpaired_before_close_observation(self) -> bool:
         return True
     valid_times = [dec(str(e[0])) for e in obs.get(cfg.EVENTS, ()) if e and not dec(str(e[0])).is_nan()]
     last_t, end_t = (max(valid_times) if valid_times else None), _obs_end_of_media_time(self, obs)
-    dlg = OpenStatesCloseDialog(msg, can_stop_last=self.playerType != cfg.IMAGES and last_t is not None, can_stop_end=end_t is not None, parent=self if isinstance(self, QMainWindow) else None)
+    can_stop_end = _can_stop_unpaired_at(self.pj[cfg.ETHOGRAM], obs, end_t)
+    dlg = OpenStatesCloseDialog(msg, can_stop_last=self.playerType != cfg.IMAGES and last_t is not None, can_stop_end=can_stop_end, parent=self if isinstance(self, QMainWindow) else None)
     if not dlg.exec() or dlg.choice == "cancel":
         return False
     if dlg.choice in ("last", "end"):
         from . import state_events
 
         target_t = (last_t + dec("0.001")) if (dlg.choice == "last" and last_t is not None) else end_t
+        if dlg.choice == "end" and not can_stop_end:
+            return False
         if target_t is not None:
             state_events.fix_unpaired_events(self, silent_mode=True, fix_at_time=target_t.quantize(dec("0.001")))
     return True

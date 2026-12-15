@@ -510,9 +510,25 @@ def test_events_header_columns_single_click_seek_and_inspector_actions(qapp, tmp
         assert ci.lb_events_count.text() == "Events (5)"
         assert ci.btn_events_unpaired.isVisible() and "1" in ci.btn_events_unpaired.text()
         assert not win.inline_event_filter.isVisible()
-        # Paired state START row Time cell formats "start – end"
+        # Paired state START row Time cell formats "start – end" without eliding the end time at 380 px
         time_cell_text = str(proxy.data(proxy.index(0, 0), Qt.ItemDataRole.DisplayRole))
         assert "–" in time_cell_text and "10.000" in time_cell_text and "20.000" in time_cell_text
+        from PySide6.QtGui import QFontMetrics
+        from PySide6.QtWidgets import QStyle, QStyleOptionViewItem
+
+        def _rendered_elided(col: int) -> str:
+            idx = proxy.index(0, col)
+            txt = str(proxy.data(idx, Qt.ItemDataRole.DisplayRole))
+            opt = QStyleOptionViewItem()
+            win.tv_events.initViewItemOption(opt)
+            opt.rect = win.tv_events.visualRect(idx)
+            opt.text = txt
+            if (f := proxy.data(idx, Qt.ItemDataRole.FontRole)) is not None:
+                opt.font, opt.fontMetrics = f, QFontMetrics(f)
+            tr = win.tv_events.style().subElementRect(QStyle.SubElement.SE_ItemViewItemText, opt, win.tv_events)
+            return opt.fontMetrics.elidedText(txt, Qt.TextElideMode.ElideRight, tr.width())
+
+        assert _rendered_elided(0) == time_cell_text
 
         # Filter (/) toggle button opens & closes inline_event_filter
         ci.btn_events_filter.click()
@@ -520,13 +536,15 @@ def test_events_header_columns_single_click_seek_and_inspector_actions(qapp, tmp
         ci.btn_events_filter.click()
         assert not win.inline_event_filter.isVisible()
 
-        # Subject column auto-hidden (0 subjects); Behavior column visible at 380 px with DecorationRole color; display-only 'Owner · Toy'
+        # Subject column auto-hidden (0 subjects); Behavior & Modifier visible at 380 px without eliding Behavior
         fields = cfg.TW_EVENTS_FIELDS[cfg.MEDIA]
         subj_col, code_col, mod_col = fields.index(cfg.SUBJECT), fields.index(cfg.BEHAVIOR_CODE), fields.index(cfg.MODIFIER)
         assert win.tv_events.isColumnHidden(subj_col)
         assert not win.tv_events.isColumnHidden(code_col)
         code_x = win.tv_events.columnViewportPosition(code_col)
-        assert 0 <= code_x < 360
+        assert 0 <= code_x < win.tv_events.viewport().width()
+        assert _rendered_elided(code_col) == "ApproachTowardOwner"
+        assert 0 <= win.tv_events.columnViewportPosition(mod_col) < win.tv_events.viewport().width()
         deco = proxy.data(proxy.index(0, code_col), Qt.ItemDataRole.DecorationRole)
         assert isinstance(deco, QColor) and deco.isValid()
         assert proxy.data(proxy.index(0, mod_col), Qt.ItemDataRole.DisplayRole) == "Owner · Toy"
@@ -684,6 +702,25 @@ def test_close_observation_stop_at_end_keeps_multiple_unpaired_within_media_dura
         inserted_stops = [e[0] for e in events if e[0] > dec("60.000")]
         assert len(inserted_stops) == 2
         assert all(dec("60.000") < ts <= dec("120.000") for ts in inserted_stops)
+
+        # Starts at or beyond media duration (120 s / 121 s on 120 s media) cannot be closed at end of media
+        seen_can_end: list[bool] = []
+
+        def _capture_and_force_end(dlg_self):
+            seen_can_end.append(dlg_self.btn_stop_end.isVisible())
+            dlg_self.choice = "end"
+            return QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(observation_operations.OpenStatesCloseDialog, "exec", _capture_and_force_end)
+        for bad_start in (dec("120.000"), dec("121.000")):
+            win.pj[cfg.OBSERVATIONS]["obs1"][cfg.EVENTS] = [
+                [bad_start, "", "RetreatFromOwner", "", "", 3000],
+            ]
+            seen_can_end.clear()
+            assert observation_operations.check_unpaired_before_close_observation(win) is False
+            assert seen_can_end == [False]
+            assert len(win.pj[cfg.OBSERVATIONS]["obs1"][cfg.EVENTS]) == 1
+            assert win.pj[cfg.OBSERVATIONS]["obs1"][cfg.EVENTS][0][0] == bad_start
     finally:
         _teardown(qapp, win)
 

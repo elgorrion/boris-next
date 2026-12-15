@@ -10,7 +10,7 @@ from typing import Any
 
 from PySide6 import QtWidgets as qtw
 from PySide6.QtCore import QEvent, QObject, Qt
-from PySide6.QtGui import QBrush, QColor, QFont
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics
 
 from . import column_visibility, event_operations, event_undo, theme, write_event
 from . import config as cfg
@@ -440,10 +440,17 @@ class CodingInspectorController(QObject):
         if hasattr(src, "set_paired_time_display"):
             src.set_paired_time_display(True)
         fields = cfg.TW_EVENTS_FIELDS.get(getattr(win, "playerType", cfg.LIVE), ())
-        if not column_visibility.hidden_columns(column_visibility.EVENTS) and cfg.SUBJECT in fields:
-            tv.setColumnHidden(fields.index(cfg.SUBJECT), not bool((getattr(win, "pj", None) or {}).get(cfg.SUBJECTS)))
+        if not column_visibility.hidden_columns(column_visibility.EVENTS):
+            has_subj = bool((getattr(win, "pj", None) or {}).get(cfg.SUBJECTS))
+            for col, field in enumerate(fields):
+                if field == cfg.SUBJECT:
+                    tv.setColumnHidden(col, not has_subj)
+                elif field in (cfg.FRAME_INDEX, "type", cfg.COMMENT):
+                    tv.setColumnHidden(col, True)
         if created_model or cols_changed:
-            widths = {"time": 144, cfg.FRAME_INDEX: 46, cfg.SUBJECT: 58, cfg.BEHAVIOR_CODE: 148, "type": 44, cfg.MODIFIER: 112, cfg.COMMENT: 110}
+            fm_t = QFontMetrics(theme.cached_tabular_font())
+            time_w = max(142, fm_t.horizontalAdvance("00:00.000 – 00:00.000") + 16)
+            widths = {"time": time_w, cfg.FRAME_INDEX: 46, cfg.SUBJECT: 58, cfg.BEHAVIOR_CODE: 164, "type": 44, cfg.MODIFIER: 96, cfg.COMMENT: 110}
             for col, field in enumerate(fields):
                 if field in widths:
                     tv.setColumnWidth(col, widths[field])

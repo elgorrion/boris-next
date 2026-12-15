@@ -1668,6 +1668,8 @@ def _fix_unpaired_state_events(ethogram: dict, events: list, fix_at_time: dec, t
         ordered = sorted(unpaired, key=lambda u: (u[3] if isinstance(u[3], dec) and not u[3].is_nan() else dec(0), u[0], u[1], u[2]))
         n = len(ordered)
         for i, (subject, behavior, mod, start_t) in enumerate(ordered):
+            if isinstance(start_t, dec) and not start_t.is_nan() and start_t >= fix_at_time:
+                continue
             ts = fix_at_time - step * (n - 1 - i)
             if isinstance(start_t, dec) and not start_t.is_nan() and ts <= start_t:
                 ts = min(fix_at_time, start_t + step)

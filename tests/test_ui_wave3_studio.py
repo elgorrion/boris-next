@@ -766,7 +766,9 @@ def test_f4_f5_blind_mode_masking_and_reliability_selection_gate(qapp, tmp_path:
     try:
         media = tmp_path / "clip.mp4"
         media.write_bytes(b"mp4")
-        pj = _multi_obs_project(str(media), str(tmp_path / "missing_video.mp4"))
+        missing_named = tmp_path / "obs_02_treat_unpaired.mp4"
+        pj = _multi_obs_project(str(media), str(missing_named))
+        pj[cfg.OBSERVATIONS]["obs_02_treat_unpaired"][cfg.FILE][cfg.PLAYER1] = [str(missing_named)]
         win.load_project(str(tmp_path / "study.boris"), False, pj)
         win.studio_stage.set_blind_mode(True, seed=1)
 
@@ -775,6 +777,8 @@ def test_f4_f5_blind_mode_masking_and_reliability_selection_gate(qapp, tmp_path:
 
         dlg = results_sheet.ResultsSheetDialog(win, initial_tab="check")
         try:
+            assert not dlg.cb_indep_var_key.isEnabled()
+            assert not dlg.cb_indep_var_val.isEnabled()
             dlg._bulk_check_obs("all")
 
             # Left selector masks every observation ID
@@ -784,11 +788,13 @@ def test_f4_f5_blind_mode_masking_and_reliability_selection_gate(qapp, tmp_path:
                 assert aliases[oid] in it.text()
                 assert oid not in it.text()
 
-            # Check tab table & Copy Table mask observation IDs
+            # Check tab table & Copy Table mask observation IDs AND missing-media filenames
             dlg.btn_check_copy.click()
             check_tsv = QApplication.clipboard().text()
             for oid in aliases:
                 assert oid not in check_tsv
+            assert "obs_02_treat_unpaired.mp4" not in check_tsv
+            assert "masked in Blind Mode" in check_tsv
             assert aliases["obs_02_treat_unpaired"] in check_tsv
 
             # Time budget ungrouped rows & Copy Table mask observation IDs
@@ -809,11 +815,13 @@ def test_f4_f5_blind_mode_masking_and_reliability_selection_gate(qapp, tmp_path:
             assert "coder_A" not in methods_txt and "coder_B" not in methods_txt
             assert aliases["coder_A"] in methods_txt and aliases["coder_B"] in methods_txt
 
-            # Export preview table & Copy Table mask observation IDs
+            # Export preview table & Copy Table mask observation IDs AND independent-variable values
             dlg.btn_exp_copy.click()
             exp_tsv = QApplication.clipboard().text()
             for oid in aliases:
                 assert oid not in exp_tsv
+            assert "Treatment" not in exp_tsv and "Control" not in exp_tsv
+            assert "Masked" in exp_tsv
             assert aliases["obs_01_ctrl"] in exp_tsv
             assert dlg.tw_export_preview.item(0, 0).text() in set(aliases.values())
 
@@ -851,11 +859,16 @@ def test_f6_f7_fix_unpaired_active_obs_undo_and_media_boundary(qapp, tmp_path: P
         media = tmp_path / "clip.mp4"
         media.write_bytes(b"mp4")
         pj = _multi_obs_project(str(media), str(tmp_path / "missing.mp4"))
-        # Add F7 edge cases: closed 100 s MEDIA obs with unpaired Walk at 100 s and at 101 s, plus LIVE obs
+        # Add F7 edge cases: closed 100 s MEDIA obs with unpaired Walk at 100 s and at 101 s, Decimal/str lengths, plus LIVE obs
         pj[cfg.OBSERVATIONS]["obs_at_end"] = copy.deepcopy(pj[cfg.OBSERVATIONS]["obs_02_treat_unpaired"])
         pj[cfg.OBSERVATIONS]["obs_at_end"][cfg.EVENTS] = [[dec("100.000"), "DogA", "Walk", "", "at end", 2500]]
         pj[cfg.OBSERVATIONS]["obs_past_end"] = copy.deepcopy(pj[cfg.OBSERVATIONS]["obs_02_treat_unpaired"])
         pj[cfg.OBSERVATIONS]["obs_past_end"][cfg.EVENTS] = [[dec("101.000"), "DogA", "Walk", "", "past end", 2525]]
+        for bad_len in (dec("100.0"), "100.0"):
+            obs_alt = copy.deepcopy(pj[cfg.OBSERVATIONS]["obs_at_end"])
+            obs_alt[cfg.MEDIA_INFO][cfg.LENGTH][str(media)] = bad_len
+            obs_alt[cfg.TIME_OFFSET] = dec("5.000")
+            assert results_sheet._obs_media_end_time(obs_alt) == dec("105.000")
         pj[cfg.OBSERVATIONS]["obs_live_unpaired"] = {
             cfg.TYPE: cfg.LIVE,
             "date": "2026-12-15T10:00:00",

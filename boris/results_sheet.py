@@ -8,6 +8,7 @@ import math
 import re
 from collections.abc import Callable
 from decimal import Decimal as dec
+from decimal import InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -54,17 +55,31 @@ from . import utilities as util
 _TAB_INDEX = {"check": 0, "time_budget": 1, "reliability": 2, "export": 3}
 
 
+def _to_positive_dec(val: Any) -> dec:
+    """Convert numeric, Decimal, or numeric-string value to a positive Decimal, else 0."""
+    if val is None or isinstance(val, bool):
+        return dec(0)
+    try:
+        d = val if isinstance(val, dec) else dec(str(val).strip())
+    except (InvalidOperation, ValueError, TypeError):
+        return dec(0)
+    return d if (not d.is_nan() and not d.is_infinite() and d > 0) else dec(0)
+
+
 def _obs_media_end_time(obs: dict[str, Any]) -> dec | None:
     """Return known media end timestamp (duration + time_offset) for MEDIA observations, else None."""
     if obs.get(cfg.TYPE) != cfg.MEDIA:
         return None
     lengths = (obs.get(cfg.MEDIA_INFO) or {}).get(cfg.LENGTH) or {}
     files_p1 = (obs.get(cfg.FILE) or {}).get(cfg.PLAYER1) or []
-    dur_s = sum((dec(str(lengths.get(p, 0) or 0)) for p in files_p1 if isinstance(lengths.get(p, 0), (int, float))), dec(0))
+    dur_s = sum((_to_positive_dec(lengths.get(p, 0)) for p in files_p1), dec(0))
     if dur_s <= 0:
         return None
     offset = obs.get(cfg.TIME_OFFSET, dec(0)) or dec(0)
-    offset_dec = offset if isinstance(offset, dec) else dec(str(offset))
+    try:
+        offset_dec = offset if isinstance(offset, dec) else dec(str(offset))
+    except (InvalidOperation, ValueError, TypeError):
+        offset_dec = dec(0)
     return (dur_s + offset_dec).quantize(dec("0.001"))
 
 
@@ -470,6 +485,7 @@ def build_tidy_long_export(
     include_indep_vars: bool = True,
     include_frame_index: bool = True,
     obs_label_fn: Callable[[str], str] | None = None,
+    mask_indep_vars: bool = False,
 ) -> tuple[list[str], list[list[Any]]]:
     """Build tidy long-format event table with globally unique headers, named modifiers, and independent variables."""
     ethogram = pj.get(cfg.ETHOGRAM) or {}
@@ -600,7 +616,7 @@ def build_tidy_long_export(
             row.extend(mod_values)
             row.append(comment)
             for _hdr, raw_lbl, default_v in indep_entries:
-                row.append(str(obs_vars.get(raw_lbl, default_v)))
+                row.append("Masked" if mask_indep_vars else str(obs_vars.get(raw_lbl, default_v)))
             rows.append(row)
 
     return headers, rows
@@ -653,9 +669,12 @@ class ResultsSheetDialog(QDialog):
         self.tabs.setCurrentIndex(_TAB_INDEX.get(initial_tab, 1))
         self.refresh_all_tabs()
 
+    def _is_blind_mode(self) -> bool:
+        return bool(getattr(self._win, "blind_mode_enabled", False) and getattr(self._win, "studio_stage", None) is not None)
+
     def _display_obs_id(self, oid: str) -> str:
-        if getattr(self._win, "blind_mode_enabled", False) and (stage := getattr(self._win, "studio_stage", None)) is not None:
-            return stage.blind_label_for(oid)
+        if self._is_blind_mode():
+            return self._win.studio_stage.blind_label_for(oid)
         return oid
 
     def _build_ui(self) -> None:
@@ -874,6 +893,17 @@ class ResultsSheetDialog(QDialog):
     def _populate_indep_var_filters(self) -> None:
         self.cb_indep_var_key.blockSignals(True)
         self.cb_indep_var_key.clear()
+        if self._is_blind_mode():
+            self.cb_indep_var_key.addItem("Hidden (Blind Mode)", "")
+            self.cb_indep_var_key.setEnabled(False)
+            self.cb_indep_var_key.blockSignals(False)
+            self.cb_indep_var_val.blockSignals(True)
+            self.cb_indep_var_val.clear()
+            self.cb_indep_var_val.addItem("Masked", "")
+            self.cb_indep_var_val.setEnabled(False)
+            self.cb_indep_var_val.blockSignals(False)
+            return
+        self.cb_indep_var_key.setEnabled(True)
         self.cb_indep_var_key.addItem("All variables", "")
         for k in util.sorted_keys(self.pj.get(cfg.INDEPENDENT_VARIABLES) or {}):
             if lbl := (self.pj[cfg.INDEPENDENT_VARIABLES][k] or {}).get("label"):
@@ -1055,10 +1085,19 @@ class ResultsSheetDialog(QDialog):
             self.pj, obs_ids, project_file_name=getattr(self._win, "projectFileName", "")
         )
         headers = ["Severity", "Observation", "Issue", "Details"]
-        rows = [
-            [d["severity"], self._display_obs_id(d["obs_id"]) if d["obs_id"] in self.pj.get(cfg.OBSERVATIONS, {}) else d["obs_id"], d["issue"], d["details"]]
-            for d in (blocking + advisories)
-        ]
+        blind = self._is_blind_mode()
+        obs_map = self.pj.get(cfg.OBSERVATIONS, {})
+        rows = []
+        for d in blocking + advisories:
+            raw_oid = d["obs_id"]
+            disp_oid = self._display_obs_id(raw_oid) if raw_oid in obs_map else raw_oid
+            details = d["details"]
+            if blind:
+                if d["issue"] == "Missing media file":
+                    details = "Media file missing (masked in Blind Mode)"
+                elif raw_oid and raw_oid in obs_map and raw_oid in details:
+                    details = details.replace(raw_oid, disp_oid)
+            rows.append([d["severity"], disp_oid, d["issue"], details])
         self._last_check_data = (headers, rows)
         self._fill_table(self.tw_check, headers, rows)
         has_unpaired = any("Unpaired" in d["issue"] for d in blocking)
@@ -1252,6 +1291,7 @@ class ResultsSheetDialog(QDialog):
             include_indep_vars=self.cb_exp_indep.isChecked(),
             include_frame_index=self.cb_exp_frame.isChecked(),
             obs_label_fn=self._display_obs_id,
+            mask_indep_vars=self._is_blind_mode(),
         )
         self._last_export_data = (headers, rows)
         preview = rows[:200]

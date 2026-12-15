@@ -222,6 +222,9 @@ class CodingInspectorController(QObject):
         win.splitter.setCollapsible(1, True)
         win.splitter.setStretchFactor(0, 3)
         win.splitter.setStretchFactor(1, 2)
+        if (dlay := win.dockWidgetContents_2.layout()) is not None:
+            dlay.setContentsMargins(4, 4, 4, 4)
+        win.tv_events.verticalHeader().setVisible(False)
         win.tv_events.viewport().installEventFilter(self)
         win.tv_events.clicked.connect(self._on_events_clicked)
         self.refresh_inspector()
@@ -440,7 +443,7 @@ class CodingInspectorController(QObject):
         if hasattr(src, "set_paired_time_display"):
             src.set_paired_time_display(True)
         fields = cfg.TW_EVENTS_FIELDS.get(getattr(win, "playerType", cfg.LIVE), ())
-        if not column_visibility.hidden_columns(column_visibility.EVENTS):
+        if not column_visibility.has_saved_columns(column_visibility.EVENTS):
             has_subj = bool((getattr(win, "pj", None) or {}).get(cfg.SUBJECTS))
             for col, field in enumerate(fields):
                 if field == cfg.SUBJECT:
@@ -449,8 +452,8 @@ class CodingInspectorController(QObject):
                     tv.setColumnHidden(col, True)
         if created_model or cols_changed:
             fm_t = QFontMetrics(theme.cached_tabular_font())
-            time_w = max(142, fm_t.horizontalAdvance("00:00.000 – 00:00.000") + 16)
-            widths = {"time": time_w, cfg.FRAME_INDEX: 46, cfg.SUBJECT: 58, cfg.BEHAVIOR_CODE: 164, "type": 44, cfg.MODIFIER: 96, cfg.COMMENT: 110}
+            time_w = max(136, fm_t.horizontalAdvance("00:00.000–00:00.000") + 10)
+            widths = {"time": time_w, cfg.FRAME_INDEX: 46, cfg.SUBJECT: 58, cfg.BEHAVIOR_CODE: 148, "type": 44, cfg.MODIFIER: 84, cfg.COMMENT: 110}
             for col, field in enumerate(fields):
                 if field in widths:
                     tv.setColumnWidth(col, widths[field])

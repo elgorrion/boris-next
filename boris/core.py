@@ -2138,7 +2138,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.event_state = events_table_model.EventStateView(source_model, proxy)
 
         cols_changed = reset_occurred and source_model.columnCount() != prev_cols
-        if created_model or cols_changed:
+        if created_model or reset_occurred:
             column_visibility.apply_hidden_columns(self.tv_events, column_visibility.EVENTS)
         if (ci := getattr(self, "coding_inspector", None)) is not None:
             ci.apply_default_events_columns(created_model=created_model, cols_changed=cols_changed)

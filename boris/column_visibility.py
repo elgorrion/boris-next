@@ -41,6 +41,10 @@ def _settings() -> QSettings:
     return QSettings(str(pl.Path.home() / ".boris"), QSettings.Format.IniFormat)
 
 
+def has_saved_columns(table_name: str) -> bool:
+    return _settings().contains(f"hidden_columns/{table_name}")
+
+
 def hidden_columns(table_name: str) -> list:
     """
     returns the header labels of the hidden columns of the table
@@ -79,7 +83,8 @@ def apply_hidden_columns(view: QAbstractItemView, table_name: str) -> None:
 
 
 def set_column_visible(view: QAbstractItemView, table_name: str, label: str, visible: bool) -> None:
-    hidden = [x for x in hidden_columns(table_name) if x != label]
+    cur = hidden_columns(table_name) if has_saved_columns(table_name) else [lbl for c, lbl in enumerate(column_labels(view)) if view.isColumnHidden(c)]
+    hidden = [x for x in cur if x != label]
     if not visible:
         hidden.append(label)
     save_hidden_columns(table_name, hidden)

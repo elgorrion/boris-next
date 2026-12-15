@@ -526,7 +526,9 @@ def test_events_header_columns_single_click_seek_and_inspector_actions(qapp, tmp
             if (f := proxy.data(idx, Qt.ItemDataRole.FontRole)) is not None:
                 opt.font, opt.fontMetrics = f, QFontMetrics(f)
             tr = win.tv_events.style().subElementRect(QStyle.SubElement.SE_ItemViewItemText, opt, win.tv_events)
-            return opt.fontMetrics.elidedText(txt, Qt.TextElideMode.ElideRight, tr.width())
+            vp_w = win.tv_events.viewport().width()
+            vis_w = max(0, min(tr.right(), vp_w - 1) - tr.left() + 1)
+            return opt.fontMetrics.elidedText(txt, Qt.TextElideMode.ElideRight, min(tr.width(), vis_w))
 
         assert _rendered_elided(0) == time_cell_text
 
@@ -536,7 +538,7 @@ def test_events_header_columns_single_click_seek_and_inspector_actions(qapp, tmp
         ci.btn_events_filter.click()
         assert not win.inline_event_filter.isVisible()
 
-        # Subject column auto-hidden (0 subjects); Behavior & Modifier visible at 380 px without eliding Behavior
+        # Subject column auto-hidden (0 subjects); Time, Behavior & Modifier all fit un-elided inside 380 px viewport
         fields = cfg.TW_EVENTS_FIELDS[cfg.MEDIA]
         subj_col, code_col, mod_col = fields.index(cfg.SUBJECT), fields.index(cfg.BEHAVIOR_CODE), fields.index(cfg.MODIFIER)
         assert win.tv_events.isColumnHidden(subj_col)
@@ -544,11 +546,30 @@ def test_events_header_columns_single_click_seek_and_inspector_actions(qapp, tmp
         code_x = win.tv_events.columnViewportPosition(code_col)
         assert 0 <= code_x < win.tv_events.viewport().width()
         assert _rendered_elided(code_col) == "ApproachTowardOwner"
-        assert 0 <= win.tv_events.columnViewportPosition(mod_col) < win.tv_events.viewport().width()
+        assert _rendered_elided(mod_col) == "Owner · Toy"
         deco = proxy.data(proxy.index(0, code_col), Qt.ItemDataRole.DecorationRole)
         assert isinstance(deco, QColor) and deco.isValid()
         assert proxy.data(proxy.index(0, mod_col), Qt.ItemDataRole.DisplayRole) == "Owner · Toy"
         assert win.event_store.events[0][3] == "Owner|Toy"
+
+        # Column visibility preferences survive reload: enabling Comment alone keeps Frame/Type hidden, Show all stays visible
+        from PySide6.QtCore import QSettings
+
+        from boris import column_visibility
+
+        col_ini = tmp_path / ".boris_cols_pref"
+        monkeypatch.setattr(column_visibility, "_settings", lambda: QSettings(str(col_ini), QSettings.Format.IniFormat))
+        column_visibility.set_column_visible(win.tv_events, column_visibility.EVENTS, "Comment", True)
+        win.load_tw_events("obs1")
+        assert not win.tv_events.isColumnHidden(fields.index(cfg.COMMENT))
+        assert win.tv_events.isColumnHidden(fields.index(cfg.FRAME_INDEX))
+        assert win.tv_events.isColumnHidden(fields.index("type"))
+        column_visibility.show_all_columns(win.tv_events, column_visibility.EVENTS)
+        win.load_tw_events("obs1")
+        assert all(not win.tv_events.isColumnHidden(i) for i in range(len(fields)))
+        # Restore clean default for subsequent click-seek assertions below
+        col_ini.unlink(missing_ok=True)
+        win.load_tw_events("obs1")
 
         # Single-click seeks video & populates paired Start/End inspector; clicking left vs right half of Time seeks start vs end
         win.tv_events.selectRow(0)

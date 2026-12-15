@@ -10,7 +10,7 @@ from decimal import Decimal as dec
 from typing import Any
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, Qt
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QBrush, QColor
 
 from . import config as cfg
 from . import event_store as event_store_mod
@@ -229,13 +229,13 @@ class EventsTableModel(QAbstractTableModel):
         return self._compute_fallback_states()[row_idx]
 
     def set_paired_time_display(self, enabled: bool) -> None:
-        """Toggle display-only 'start – end' formatting on paired state START rows."""
+        """Toggle display-only 'start–end' / '↳ stop' formatting and muted STOP rows."""
         enabled = bool(enabled)
         if enabled == self._paired_time_display:
             return
         self._paired_time_display = enabled
-        if self._store is not None and self._store.events:
-            self.dataChanged.emit(self.index(0, 0), self.index(len(self._store.events) - 1, 0), _DISPLAY_ROLES)
+        if self._store is not None and self._store.events and self._col_count > 0:
+            self.dataChanged.emit(self.index(0, 0), self.index(len(self._store.events) - 1, self._col_count - 1), [_DISPLAY_ROLE, _FG_ROLE])
 
     def paired_end_time(self, row_idx: int) -> Any | None:
         """Return matching STOP timestamp for a paired START row_idx, or None."""
@@ -273,11 +273,13 @@ class EventsTableModel(QAbstractTableModel):
             row = events[row_idx]
             if col_idx == 0:
                 t_str = util.convertTime(self._time_format, row[event_col])
-                if self._paired_time_display and not event_store_mod._is_nan(row[event_col]) and (end_t := self.paired_end_time(row_idx)) is not None:
-                    e_str = util.convertTime(self._time_format, end_t)
-                    if self._time_format == cfg.HHMMSS and t_str.startswith("00:") and e_str.startswith("00:"):
-                        t_str, e_str = t_str[3:], e_str[3:]
-                    return f"{t_str}–{e_str}"
+                if self._paired_time_display and not event_store_mod._is_nan(row[event_col]):
+                    strip_h = lambda s: s[3:] if (self._time_format == cfg.HHMMSS and s.startswith("00:")) else s
+                    if (end_t := self.paired_end_time(row_idx)) is not None:
+                        return f"{strip_h(t_str)}–{strip_h(util.convertTime(self._time_format, end_t))}"
+                    t_str = strip_h(t_str)
+                    if self.state_for_row(row_idx) == cfg.STOP:
+                        return f"↳ {t_str}"
                 return t_str
             if self._mask_image_paths and col_idx == self._image_path_col:
                 return "Masked"
@@ -295,6 +297,8 @@ class EventsTableModel(QAbstractTableModel):
             state = self.state_for_row(row_idx)
             if state == cfg.START or state == cfg.STOP:
                 return theme.state_cell_brush(state, is_bg=(role == _BG_ROLE))
+        if role == _FG_ROLE and self._paired_time_display and self.state_for_row(row_idx) == cfg.STOP:
+            return QBrush(theme.timeline_palette()["text_muted"])
         return None
 
     def _emit_col_range(self, lo: int, hi: int, col: int, roles: list[int], *, respect_state_filter: bool = False) -> None:
@@ -394,7 +398,7 @@ class EventsTableModel(QAbstractTableModel):
             else:
                 self._emit_state_keys_from(((old_idx, old_key), (new_idx, new_key)))
         if self._paired_time_display and store.events:
-            self._emit_col_range(0, len(store.events) - 1, 0, _DISPLAY_ROLES)
+            self._emit_col_range(0, len(store.events) - 1, 0, [_DISPLAY_ROLE, _FG_ROLE])
 
 
 class EventsFilterProxyModel(QSortFilterProxyModel):

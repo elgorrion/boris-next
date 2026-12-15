@@ -26,6 +26,16 @@ THEME_TOKENS: dict[str, dict[str, str]] = {
 _ACTIVE_MODE = _SYSTEM_FALLBACK = _TABULAR_FONT = None
 _APPLYING_THEME = False
 _CACHE: dict[tuple[str, str], Any] = {}
+_TAB_COLORS: dict[str, str] = {
+    "tab:blue": "#1f77b4", "tab:orange": "#ff7f0e", "tab:green": "#2ca02c", "tab:red": "#d62728", "tab:purple": "#9467bd",
+    "tab:brown": "#8c564b", "tab:pink": "#e377c2", "tab:gray": "#7f7f7f", "tab:olive": "#bcbd22", "tab:cyan": "#17becf",
+}
+
+
+def resolve_qt_color(raw: str) -> QColor:
+    """Resolve a hex, CSS/SVG color name, or matplotlib 'tab:*' name into a QColor."""
+    s = str(raw or "").strip()
+    return QColor(_TAB_COLORS.get(s.lower(), s)) if s else QColor()
 _QSS = (
     "QMainWindow,QDialog,QWidget{{background-color:{bg};color:{text};}}QLabel{{background-color:transparent;color:{text};}}"
     "QDockWidget::title{{background-color:{surface_alt};color:{text};padding:4px 8px;border-bottom:{bw} solid {border};}}"
@@ -37,6 +47,7 @@ _QSS = (
     "QLineEdit,QComboBox,QSpinBox,QDoubleSpinBox{{background-color:{surface};color:{text};border:{bw} solid {border};border-radius:3px;padding:2px 6px;selection-background-color:{selection_bg};selection-color:{selection_fg};}}"
     "QLineEdit:focus,QComboBox:focus,QSpinBox:focus,QDoubleSpinBox:focus,QPushButton:focus{{border:2px solid {focus_ring};}}QComboBox QAbstractItemView{{background-color:{surface};color:{text};selection-background-color:{selection_bg};selection-color:{selection_fg};}}"
     "QPushButton{{background-color:{surface_alt};color:{text};border:{bw} solid {border};border-radius:3px;padding:3px 10px;}}QPushButton:hover{{border-color:{accent};}}QPushButton:pressed{{background-color:{accent};color:{accent_fg};}}QPushButton:disabled{{color:{text_muted};}}"
+    "QPushButton#exclChip{{background-color:{surface};color:{text};border:{bw} solid {border};border-radius:10px;padding:2px 8px;}}QPushButton#exclChip:hover{{border-color:{accent};}}QPushButton#exclChip:checked{{background-color:{accent};color:{accent_fg};border:2px solid {accent};font-weight:600;}}"
     "QTabWidget::pane{{border:{bw} solid {border};background-color:{bg};}}QTabBar::tab{{background-color:{surface_alt};color:{text_muted};border:{bw} solid {border};padding:4px 10px;margin-right:2px;}}QTabBar::tab:selected{{background-color:{surface};color:{text};border-bottom:2px solid {accent};}}"
     "QScrollBar:vertical{{background:{bg};width:12px;margin:0;}}QScrollBar:horizontal{{background:{bg};height:12px;margin:0;}}QScrollBar::handle:vertical,QScrollBar::handle:horizontal{{background:{border};border-radius:4px;min-height:24px;min-width:24px;}}QScrollBar::handle:hover{{background:{text_muted};}}QScrollBar::add-line,QScrollBar::sub-line{{width:0;height:0;}}"
     "QStatusBar{{background-color:{surface};color:{text};border-top:{bw} solid {border};}}QSplitter::handle{{background-color:{border};width:4px;height:4px;}}"

@@ -7,6 +7,7 @@ from __future__ import annotations
 import math
 import time
 import weakref
+import zlib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal as dec
@@ -14,13 +15,14 @@ from typing import Any
 
 from PySide6.QtCore import QEvent, QLineF, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFontMetrics, QPainter, QPen, QPolygonF
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QScrollBar, QVBoxLayout, QWidget
 
 from . import config as cfg
 from . import event_store as event_store_mod
 from . import theme
 
-_RULER_H, _AUDIO_H, _BAR_H, _RIGHT_PAD, _HIT_TOL_PX = 24, 32, 30, 8, 6.0
+_RULER_H, _AUDIO_H, _BAR_H, _RIGHT_PAD, _HIT_TOL_PX, _MIN_TRACK_H, _SCROLL_W = 24, 32, 30, 8, 6.0, 18.0, 12
+MIN_TRACK_H = _MIN_TRACK_H
 _MIN_INTERVAL, _MAX_INTERVAL = 0.5, 86400.0 * 365.0
 _NICE_STEPS = (0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0)
 _ALIGN_L = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
@@ -79,7 +81,11 @@ class TimelineWidget(QWidget):
         self._audio_min = self._audio_max = self._audio_pyramid = self._audio_start_s = self._cache_key = self._drag_mode = self._drag_state = None
         self._audio_duration_s, self._audio_media_path, self._media_duration_s, self._last_drag_seek_ts = 0.0, "", 0.0, 0.0
         self._cached_lanes, self._cached_state_spans, self._cached_points, self._color_cache = [], {}, {}, {}
-        self._pan_start_x = self._pan_orig_start = self._pan_orig_end = 0.0
+        self._pan_start_x = self._pan_orig_start = self._pan_orig_end = self._scroll_y = 0.0
+        self._vscroll = QScrollBar(Qt.Orientation.Vertical, self)
+        self._vscroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._vscroll.setVisible(False)
+        self._vscroll.valueChanged.connect(self._on_vscroll)
         layout, bar, nf = QVBoxLayout(self), QHBoxLayout(), Qt.FocusPolicy.NoFocus
         layout.setContentsMargins(4, 2, 4, 2)
         layout.setSpacing(2)
@@ -235,10 +241,35 @@ class TimelineWidget(QWidget):
             self._view_start, self._view_end = self._current_time - half, self._current_time + half
         self.update()
 
+    def _on_vscroll(self, val: int) -> None:
+        self._scroll_y = float(val)
+        self.update()
+
+    def _track_layout(self, th: float, n_lanes: int) -> tuple[float, float]:
+        lane_h = max(_MIN_TRACK_H, th / n_lanes) if n_lanes else th
+        max_scroll = max(0.0, n_lanes * lane_h - th)
+        self._scroll_y = max(0.0, min(self._scroll_y, max_scroll))
+        return lane_h, max_scroll
+
+    def _sync_vscroll(self, ty0: float, th: float, max_scroll: float) -> None:
+        overflow = max_scroll > 0.5
+        if overflow:
+            self._vscroll.blockSignals(True)
+            self._vscroll.setRange(0, math.ceil(max_scroll))
+            self._vscroll.setPageStep(max(1, int(th)))
+            self._vscroll.setSingleStep(int(_MIN_TRACK_H))
+            self._vscroll.setValue(round(self._scroll_y))
+            self._vscroll.blockSignals(False)
+            self._vscroll.setGeometry(max(0, self.width() - _SCROLL_W - 2), int(ty0), _SCROLL_W, max(1, int(th)))
+        if self._vscroll.isVisible() != overflow:
+            self._vscroll.setVisible(overflow)
+
     def _geometry_metrics(self) -> tuple[float, float, float, float, float, float]:
         w, plot_h = float(max(1, self.width())), float(max(_RULER_H + 16, self.height() - _BAR_H))
         lw, ty0 = min(180.0, max(96.0, w * 0.24)), float(_RULER_H + (_AUDIO_H if self._has_audio() else 0))
-        return lw, lw, max(1.0, w - _RIGHT_PAD - lw), ty0, max(1.0, plot_h - ty0), plot_h
+        th = max(1.0, plot_h - ty0)
+        rpad = _RIGHT_PAD + (_SCROLL_W + 2.0 if (self._cached_lanes and len(self._cached_lanes) * _MIN_TRACK_H > th + 0.5) else 0.0)
+        return lw, lw, max(1.0, w - rpad - lw), ty0, th, plot_h
 
     def time_to_x(self, t: float) -> float:
         _, x0, tw, _, _, _ = self._geometry_metrics()
@@ -261,10 +292,10 @@ class TimelineWidget(QWidget):
             self._owned_store = event_store_mod.EventStore(self._events_list, self.observation_type)
         return self._owned_store
 
-    def _color_for_code(self, code: str, lane_idx: int) -> QColor:
-        raw = self.behav_color.get(code) or cfg.BEHAVIORS_PLOT_COLORS[lane_idx % len(cfg.BEHAVIORS_PLOT_COLORS)]
+    def _color_for_code(self, code: str, lane_idx: int = 0) -> QColor:
+        raw = self.behav_color.get(code) or cfg.BEHAVIORS_PLOT_COLORS[zlib.crc32(code.encode("utf-8")) % len(cfg.BEHAVIORS_PLOT_COLORS)]
         if (color := self._color_cache.get(raw)) is None:
-            color = self._color_cache[raw] = c if (c := QColor(raw)).isValid() else QColor("#3b82f6")
+            color = self._color_cache[raw] = c if (c := theme.resolve_qt_color(raw)).isValid() else QColor("#3b82f6")
         return color
 
     def _ensure_visible_data(self, tracks_w: float) -> None:
@@ -295,7 +326,8 @@ class TimelineWidget(QWidget):
         if x < x0 or y < ty0 or y >= ty0 + th or (span := self._view_end - self._view_start) <= 0.0:
             return None
         self._ensure_visible_data(tw)
-        if not self._cached_lanes or not (0 <= (lane_idx := int((y - ty0) / (th / len(self._cached_lanes)))) < len(self._cached_lanes)):
+        lane_h, _ = self._track_layout(th, len(self._cached_lanes))
+        if not self._cached_lanes or not (0 <= (lane_idx := int((y - ty0 + self._scroll_y) / lane_h)) < len(self._cached_lanes)):
             return None
         lane = self._cached_lanes[lane_idx]
         subj, code, mod = lane
@@ -372,18 +404,25 @@ class TimelineWidget(QWidget):
         if (delta := dy if dy != 0 else dx) == 0:
             event.ignore()
             return
-        steps = delta / 120.0
-        if bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier) or (dy == 0 and dx != 0):
+        steps, mods = delta / 120.0, event.modifiers()
+        if bool(mods & Qt.KeyboardModifier.ShiftModifier) or (dy == 0 and dx != 0):
             shift = -0.15 * self.interval * steps
             self._view_start, self._view_end = self._view_start + shift, self._view_end + shift
+            self._follow_cursor = False
         else:
-            _, x0, tw, _, _, _ = self._geometry_metrics()
-            ax = float(event.position().x())
-            frac = 0.5 if ax < x0 else max(0.0, min(1.0, (ax - x0) / tw))
-            anchor_t = self._view_start + frac * (self._view_end - self._view_start)
-            self.interval = max(_MIN_INTERVAL, min(_MAX_INTERVAL, self.interval * (0.8**steps)))
-            self._view_start, self._view_end = anchor_t - frac * self.interval, anchor_t + (1.0 - frac) * self.interval
-        self._follow_cursor = False
+            _, x0, tw, ty0, th, _ = self._geometry_metrics()
+            self._ensure_visible_data(tw)
+            _, max_scroll = self._track_layout(th, len(self._cached_lanes))
+            if max_scroll > 0.5 and not bool(mods & Qt.KeyboardModifier.ControlModifier):
+                self._scroll_y = max(0.0, min(max_scroll, self._scroll_y - steps * _MIN_TRACK_H * 2.0))
+                self._sync_vscroll(ty0, th, max_scroll)
+            else:
+                ax = float(event.position().x())
+                frac = 0.5 if ax < x0 else max(0.0, min(1.0, (ax - x0) / tw))
+                anchor_t = self._view_start + frac * (self._view_end - self._view_start)
+                self.interval = max(_MIN_INTERVAL, min(_MAX_INTERVAL, self.interval * (0.8**steps)))
+                self._view_start, self._view_end = anchor_t - frac * self.interval, anchor_t + (1.0 - frac) * self.interval
+                self._follow_cursor = False
         self.update()
         event.accept()
 
@@ -422,6 +461,10 @@ class TimelineWidget(QWidget):
     def paintEvent(self, _event: Any) -> None:
         painter, tp = QPainter(self), theme.timeline_palette()
         label_w, x0, tw, ty0, th, plot_h = self._geometry_metrics()
+        self._ensure_visible_data(tw)
+        lane_h, max_scroll = self._track_layout(th, len(self._cached_lanes))
+        self._sync_vscroll(ty0, th, max_scroll)
+        label_w, x0, tw, ty0, th, plot_h = self._geometry_metrics()
         width_f, v0, v1 = float(self.width()), self._view_start, self._view_end
         scale, x_right = (tw / span if (span := v1 - v0) > 0.0 else 1.0), x0 + tw
         mid_col, text_col, muted_col = tp["border"], tp["text"], tp["text_muted"]
@@ -446,25 +489,31 @@ class TimelineWidget(QWidget):
         painter.drawLine(QLineF(0.0, float(_RULER_H), width_f, float(_RULER_H)))
         if self._has_audio():
             self._paint_audio_strip(painter, x0, tw)
-        self._ensure_visible_data(tw)
         if lanes := self._cached_lanes:
-            lane_h, fm, store, include_mods = th / len(lanes), QFontMetrics(painter.font()), self._resolve_store(), self.groupby == "modifiers"
-            bar_h, alt_col, lane_lines = max(4.0, min(26.0, lane_h * 0.65)), tp["surface_alt"], []
+            fm, store, include_mods = QFontMetrics(painter.font()), self._resolve_store(), self.groupby == "modifiers"
+            bar_h, alt_col, lane_lines, avail_lbl_w = max(4.0, min(26.0, lane_h * 0.65)), tp["surface_alt"], [], max(8.0, label_w - 20.0)
+            painter.save()
+            painter.setClipRect(QRectF(0.0, ty0, x_right, th))
             for idx, (subj, code, mod) in enumerate(lanes):
-                ly = ty0 + idx * lane_h
+                ly = ty0 + idx * lane_h - self._scroll_y
+                if ly + lane_h < ty0 or ly > ty0 + th:
+                    continue
                 if idx & 1:
-                    painter.fillRect(QRectF(0.0, ly, width_f, lane_h), alt_col)
-                lane_lines.append(QLineF(0.0, ly + lane_h, width_f, ly + lane_h))
+                    painter.fillRect(QRectF(0.0, ly, x_right, lane_h), alt_col)
+                lane_lines.append(QLineF(0.0, ly + lane_h, x_right, ly + lane_h))
                 painter.fillRect(QRectF(4.0, ly + 0.5 * (lane_h - 8.0), 8.0, 8.0), self._color_for_code(code, idx))
                 raw_label = self._format_track_label(subj, code, mod, include_mods)
                 painter.setPen(text_col)
-                painter.drawText(QRectF(16.0, ly, label_w - 18.0, lane_h), _ALIGN_L, fm.elidedText(raw_label, Qt.TextElideMode.ElideRight, int(label_w - 18.0)))
+                painter.drawText(QRectF(16.0, ly, avail_lbl_w, lane_h), _ALIGN_L, fm.elidedText(raw_label, Qt.TextElideMode.ElideRight, int(avail_lbl_w)))
             painter.setPen(grid_pen)
             painter.drawLines(lane_lines)
+            painter.restore()
             painter.save()
             painter.setClipRect(QRectF(x0, ty0, tw, th))
             for idx, lane in enumerate(lanes):
-                ly = ty0 + idx * lane_h
+                ly = ty0 + idx * lane_h - self._scroll_y
+                if ly + lane_h < ty0 or ly > ty0 + th:
+                    continue
                 cy, by, col = ly + 0.5 * lane_h, ly + 0.5 * (lane_h - bar_h), self._color_for_code(lane[1], idx)
                 if (spans := self._cached_state_spans.get(lane)) is not None:
                     fill_col, dense, closed_rects, unpaired = _rgba(col, 215), len(spans) > 60, [], []
@@ -480,6 +529,7 @@ class TimelineWidget(QWidget):
                             else:
                                 painter.fillRect(rect, fill_col)
                                 if rw >= 4.0:
+                                    painter.setBrush(Qt.BrushStyle.NoBrush)
                                     painter.setPen(QPen(col.darker(130), 1.0))
                                     painter.drawRect(rect)
                                 if rw >= 42.0 and bar_h >= 12.0:
@@ -497,6 +547,7 @@ class TimelineWidget(QWidget):
                         urect = QRectF((ux0 := max(x0, sx)), by, max(4.0, ux1 - ux0), bar_h)
                         painter.fillRect(urect, _rgba(col, 60))
                         painter.fillRect(urect, QBrush(col, Qt.BrushStyle.BDiagPattern))
+                        painter.setBrush(Qt.BrushStyle.NoBrush)
                         painter.setPen(QPen(col.darker(140), 1.0, Qt.PenStyle.DashLine))
                         painter.drawRect(urect)
                         if x0 - 4.0 <= sx <= x_right + 4.0:
@@ -539,9 +590,12 @@ class TimelineWidget(QWidget):
         if self._drag_mode == "event" and (ds := self._drag_state) is not None:
             px, accent = x0 + (float(ds.preview_time) - v0) * scale, tp["accent"]
             if ds.lane in lanes and ds.other_time is not None:
-                lane_h, bar_h = th / len(lanes), max(4.0, min(26.0, (th / len(lanes)) * 0.65))
-                by, ox = ty0 + lanes.index(ds.lane) * lane_h + 0.5 * (lane_h - bar_h), x0 + (ds.other_time - v0) * scale
+                bar_h = max(4.0, min(26.0, lane_h * 0.65))
+                by, ox = ty0 + lanes.index(ds.lane) * lane_h - self._scroll_y + 0.5 * (lane_h - bar_h), x0 + (ds.other_time - v0) * scale
+                painter.save()
+                painter.setClipRect(QRectF(x0, ty0, tw, th))
                 painter.fillRect(QRectF(max(x0, min(px, ox)), by, max(2.0, min(x_right, max(px, ox)) - max(x0, min(px, ox))), bar_h), _rgba(accent, 90))
+                painter.restore()
             painter.setPen(QPen(accent, 2.0, Qt.PenStyle.DashLine))
             painter.drawLine(QLineF(px, float(_RULER_H), px, plot_h))
             bx = max(x0, min(width_f - 76.0, px - 36.0))

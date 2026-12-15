@@ -368,7 +368,7 @@ def test_step7_master_detail_editor_exclusions_modifiers_and_cascading_rename(qa
         assert [dlg.tabProject.tabText(i) for i in range(dlg.tabProject.count())] == [
             "Ethogram",
             "Subjects",
-            "Variables & Categories",
+            "Variables && Categories",
             "Project Info",
         ]
 

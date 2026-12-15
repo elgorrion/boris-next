@@ -39,7 +39,7 @@ from decimal import ROUND_DOWN
 from decimal import Decimal as dec
 from pathlib import Path
 
-from PySide6.QtCore import QElapsedTimer, QEvent, QRectF, QSettings, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QElapsedTimer, QEvent, QRectF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QCursor, QDesktopServices, QFont, QIcon, QKeyEvent, QKeySequence, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -2835,21 +2835,15 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                     for idx in pj[cfg.SUBJECTS]:
                         pj[cfg.SUBJECTS][idx][cfg.SUBJECT_KEY] = pj[cfg.SUBJECTS][idx][cfg.SUBJECT_KEY].lower()
 
-            # check project integrity
+            # check project integrity (non-blocking notice; full details live in Hub & Results -> Check)
+            integrity_msg = ""
             if self.config_param.get(cfg.CHECK_PROJECT_INTEGRITY, True):
-                msg = project_functions.check_project_integrity(
+                integrity_msg = project_functions.check_project_integrity(
                     pj,
                     self.config_param["time_format"],
                     project_path,
                     media_file_available=True,
                 )
-                if msg:
-                    self.remove_closed_results_objects()
-                    self.results_objects.append(dialog.Results_widget())
-                    self.results_objects[-1].setWindowTitle("Project integrity results")
-                    self.results_objects[-1].ptText.clear()
-                    self.results_objects[-1].ptText.appendHtml(f"Some issues were found in the project<br><br>{msg}")
-                    self.results_objects[-1].show()
 
             self.load_project(
                 project_path,
@@ -2858,6 +2852,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 recovered_revision=recovered_rev,
                 loaded_revision=loaded_rev,
             )
+            if integrity_msg:
+                self.statusbar.showMessage("Project integrity notice(s) found — open Results → Check for details", 8000)
             del pj
             return True
 
@@ -4547,24 +4543,21 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                     self.update_project_zoom_pan_values()
 
         if self.playerType in (cfg.MEDIA, cfg.IMAGES):
-            # frame-by-frame mode
-            # previous frame
-            if seq == QKeySequence("Left"):
+            no_mod = not has_non_shift_modifier and not (modifiers & Qt.KeyboardModifier.ShiftModifier)
+            # frame-by-frame / image stepping (also handles KeypadModifier on Windows/SendInput)
+            if seq == QKeySequence("Left") or (no_mod and ek == Qt.Key.Key_Left):
                 self.previous_frame()
                 return
 
-            # next frame
-            if seq == QKeySequence("Right"):
+            if seq == QKeySequence("Right") or (no_mod and ek == Qt.Key.Key_Right):
                 self.next_frame()
                 return
 
-            # next media file (page up)
-            if seq == QKeySequence(Qt.Key.Key_PageUp):
+            if seq == QKeySequence(Qt.Key.Key_PageUp) or (no_mod and ek == Qt.Key.Key_PageUp):
                 self.next_media_file()
                 return
 
-            # previous media file (page down)
-            if seq == QKeySequence(Qt.Key.Key_PageDown):
+            if seq == QKeySequence(Qt.Key.Key_PageDown) or (no_mod and ek == Qt.Key.Key_PageDown):
                 self.previous_media_file()
                 return
 
@@ -4818,11 +4811,18 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             return
 
         if self.playerType == cfg.MEDIA:
-            # get tv_events cell content
+            # get authoritative event timestamp (handles paired 'start–end' and '↳ stop' display formatting)
             index = self.tv_events.selectionModel().selectedIndexes()[0]
-            time_str = index.sibling(index.row(), cfg.TW_OBS_FIELD[self.playerType]["time"]).data()
-
-            time_ = util.time2seconds(time_str) if ":" in time_str else dec(time_str)
+            model = self.tv_events.model()
+            src_row = model.map_proxy_to_source(index.row()) if hasattr(model, "map_proxy_to_source") else index.row()
+            if (store := getattr(self, "event_store", None)) is not None and 0 <= src_row < len(store.events):
+                raw_t = store.events[src_row][cfg.EVENT_TIME_FIELD_IDX]
+                time_ = raw_t if isinstance(raw_t, dec) else dec(str(raw_t))
+            else:
+                time_str = str(index.sibling(index.row(), cfg.TW_OBS_FIELD[self.playerType]["time"]).data() or "").lstrip("↳ ").split("–", 1)[0]
+                if time_str.count(":") == 1:
+                    time_str = f"00:{time_str}"
+                time_ = util.time2seconds(time_str) if ":" in time_str else dec(time_str)
 
             # substract time offset
             time_ -= self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TIME_OFFSET]
@@ -5493,7 +5493,7 @@ def main(argv=None):
     if options.project:
         project_to_open = options.project
         # hook for Mac bundle created with pyinstaller
-        if sys.platform == "darwin" and "sn_0_" in project_to_open:
+        if sys.platform == "darwin" and project_to_open.startswith("sn_0_") and project_to_open[5:].isdigit() and not os.path.isfile(project_to_open):
             project_to_open = ""
 
     logger.debug(f"command line arguments: {args}")
@@ -5504,58 +5504,14 @@ def main(argv=None):
             sys.exit()
         observation_to_open = options.observation
 
+    project_loaded = False
     if project_to_open:
-        project_path, project_changed, pj, msg = project_functions.open_project_json(project_to_open)
-
-        if "error" in pj:
-            logger.debug(pj["error"])
-            QMessageBox.critical(window, cfg.programName, pj["error"])
-        else:
-            if msg:
-                QMessageBox.information(window, cfg.programName, msg)
-            recovered, recovered_rev, loaded_rev = window._maybe_recover_project(project_path, pj)
-            if recovered:
-                project_changed = True
-            window.load_project(
-                project_path,
-                project_changed,
-                pj,
-                recovered_revision=recovered_rev,
-                loaded_revision=loaded_rev,
-            )
-
-        # check project integrity
-        # read config
-        config_param: dict = {}
-        ini_file_path = Path.home() / Path(".boris")
-        if ini_file_path.is_file():
-            settings = QSettings(str(ini_file_path), QSettings.Format.IniFormat)
-            try:
-                config_param = settings.value("config")
-            except Exception:
-                config_param = {}
-        if config_param == {}:
-            config_param = cfg.INIT_PARAM
-
-        if config_param.get(cfg.CHECK_PROJECT_INTEGRITY, True):
-            msg = project_functions.check_project_integrity(
-                pj,
-                "S",
-                project_path,
-                media_file_available=True,
-            )
-            if msg:
-                window.remove_closed_results_objects()
-                window.results_objects.append(dialog.Results_widget())
-                window.results_objects[-1].setWindowTitle("Project integrity results")
-                window.results_objects[-1].ptText.clear()
-                window.results_objects[-1].ptText.appendHtml(f"Some issues were found in the project<br><br>{msg}")
-                window.results_objects[-1].show()
+        project_loaded = window.open_project_file(project_to_open, confirm_close=False)
 
     window.show()
     window.raise_()  # for overlapping widget (?)
 
-    if observation_to_open and "error" not in pj:
+    if observation_to_open and project_loaded:
         r = observation_operations.load_observation(window, obs_id=observation_to_open, mode=cfg.OBS_START)
         if r:
             QMessageBox.warning(

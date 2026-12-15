@@ -2987,6 +2987,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             if newProjectWindow.subject_renames and self.currentSubject in newProjectWindow.subject_renames:
                 self.currentSubject = newProjectWindow.subject_renames[self.currentSubject]
 
+            if mode == cfg.EDIT and (newProjectWindow.behavior_renames or newProjectWindow.subject_renames):
+                event_undo.rewrite_identities(self, newProjectWindow.behavior_renames, newProjectWindow.subject_renames)
+
             self.state_behaviors_codes = util.state_behavior_codes(self.pj[cfg.ETHOGRAM])
             self.load_behaviors_in_twEthogram([self.pj[cfg.ETHOGRAM][x][cfg.BEHAVIOR_CODE] for x in self.pj[cfg.ETHOGRAM]])
             self.load_subjects_in_twSubjects([self.pj[cfg.SUBJECTS][x][cfg.SUBJECT_NAME] for x in self.pj[cfg.SUBJECTS]])

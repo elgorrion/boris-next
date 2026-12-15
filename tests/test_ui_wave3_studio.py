@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from decimal import Decimal as dec
 from pathlib import Path
 from unittest.mock import Mock
@@ -12,14 +13,16 @@ from unittest.mock import Mock
 import tablib
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QKeyEvent, QKeySequence
-from PySide6.QtWidgets import QApplication, QDialog, QToolButton
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QToolButton
 
 from boris import config as cfg
 from boris import (
     config_file,
     core,
+    event_undo,
     export_observation,
     project,
+    project_import_export,
     results_sheet,
     time_budget_widget,
     workspace_ux,
@@ -554,6 +557,13 @@ def test_step8_results_sheet_all_four_tabs_and_tidy_export(qapp, tmp_path: Path,
             assert "Walk" in QApplication.clipboard().text()
 
             # 4) Tab 3 (Reliability): Cohen's kappa + Needleman-Wunsch + per-behavior breakdown + Copy methods text
+            for i in range(dlg.lw_observations.count()):
+                it = dlg.lw_observations.item(i)
+                it.setCheckState(
+                    Qt.CheckState.Checked
+                    if it.data(Qt.ItemDataRole.UserRole) in {"coder_A", "coder_B"}
+                    else Qt.CheckState.Unchecked
+                )
             dlg.cb_irr_obs_a.setCurrentIndex(dlg.cb_irr_obs_a.findData("coder_A"))
             dlg.cb_irr_obs_b.setCurrentIndex(dlg.cb_irr_obs_b.findData("coder_B"))
             dlg.sb_irr_interval.setValue(1.0)
@@ -612,3 +622,412 @@ def test_step8_results_sheet_all_four_tabs_and_tidy_export(qapp, tmp_path: Path,
         opened.assert_called_once_with(win, initial_tab="time_budget", by_category=True, current_only=True)
     finally:
         _teardown(qapp, win)
+
+
+# =============================================================================
+# PART 4 — Regression Tests for Wave 3 Repair Findings (F1–F10)
+# =============================================================================
+
+
+def test_f1_undo_redo_preserves_renamed_subject_and_behavior(qapp, tmp_path: Path, monkeypatch):
+    win = _make_window(qapp, tmp_path, monkeypatch)
+    try:
+        media = tmp_path / "clip.mp4"
+        media.write_bytes(b"mp4")
+        pj = _multi_obs_project(str(media), str(tmp_path / "missing.mp4"))
+        win.load_project(str(tmp_path / "study.boris"), False, pj)
+        win.observationId = "obs_02_treat_unpaired"
+        win.playerType = cfg.MEDIA
+        win.currentSubject = "DogA"
+        win.load_tw_events("obs_02_treat_unpaired")
+
+        # Insert Bark at 20 s for DogA via capture_deltas before renaming subject
+        store = win.get_event_store("obs_02_treat_unpaired")
+        with event_undo.capture_deltas(win, store, "Insert Bark"):
+            store.insert([dec("20.000"), "DogA", "Bark", "", "", 500], keep_sorted=True)
+        assert [ev[cfg.EVENT_SUBJECT_FIELD_IDX] for ev in win.event_store.events] == ["DogA", "DogA", "DogA"]
+
+        # Rename DogA -> Rex and Bark -> Yip through edit_project(EDIT)
+        orig_cls = project.projectDialog
+
+        class _RenameEditor(orig_cls):
+            def exec(self):
+                bark_row = self._find_behavior_row("Bark")
+                self.twBehaviors.selectRow(bark_row)
+                self._load_behavior_detail(bark_row)
+                self.ed_behav_code.setText("Yip")
+                self._on_detail_edited()
+                self.twSubjects.item(0, 1).setText("Rex")
+                self.pbOK_clicked()
+                return int(QDialog.DialogCode.Accepted)
+
+        monkeypatch.setattr(project, "projectDialog", _RenameEditor)
+        win.edit_project(cfg.EDIT)
+
+        assert [ev[cfg.EVENT_SUBJECT_FIELD_IDX] for ev in win.event_store.events] == ["Rex", "Rex", "Rex"]
+        assert [ev[cfg.EVENT_BEHAVIOR_FIELD_IDX] for ev in win.event_store.events] == ["Walk", "Yip", "Yip"]
+
+        # Undo and Redo must NEVER restore DogA or Bark
+        win.undo_stack.undo()
+        assert [ev[cfg.EVENT_SUBJECT_FIELD_IDX] for ev in win.event_store.events] == ["Rex", "Rex"]
+        assert [ev[cfg.EVENT_BEHAVIOR_FIELD_IDX] for ev in win.event_store.events] == ["Walk", "Yip"]
+
+        win.undo_stack.redo()
+        assert [ev[cfg.EVENT_SUBJECT_FIELD_IDX] for ev in win.event_store.events] == ["Rex", "Rex", "Rex"]
+        assert [ev[cfg.EVENT_BEHAVIOR_FIELD_IDX] for ev in win.event_store.events] == ["Walk", "Yip", "Yip"]
+    finally:
+        _teardown(qapp, win)
+
+
+def test_f2_project_editor_preserves_unknown_extension_fields(qapp, tmp_path: Path):
+    media = tmp_path / "clip.mp4"
+    media.write_bytes(b"mp4")
+    pj = _multi_obs_project(str(media), str(tmp_path / "missing.mp4"))
+    pj[cfg.ETHOGRAM]["0"]["extension"] = "value"
+    pj[cfg.ETHOGRAM]["2"][cfg.MODIFIERS]["0"]["custom_mod_meta"] = 42
+    pj[cfg.SUBJECTS]["0"]["subject_ext"] = {"tag": "alpha"}
+    pj[cfg.INDEPENDENT_VARIABLES]["0"]["var_ext"] = "keep_me"
+
+    dlg = project.projectDialog(pj, dict(cfg.INIT_PARAM), mode=cfg.EDIT)
+    try:
+        # Accept unchanged editor -> every unknown field survives
+        dlg.pbOK_clicked()
+        assert dlg.result() == int(QDialog.DialogCode.Accepted)
+        walk = next(b for b in dlg.pj[cfg.ETHOGRAM].values() if b["code"] == "Walk")
+        play = next(b for b in dlg.pj[cfg.ETHOGRAM].values() if b["code"] == "Play")
+        dog_a = next(s for s in dlg.pj[cfg.SUBJECTS].values() if s[cfg.SUBJECT_NAME] == "DogA")
+        grp_var = next(v for v in dlg.pj[cfg.INDEPENDENT_VARIABLES].values() if v["label"] == "Group")
+        assert walk["extension"] == "value"
+        assert play[cfg.MODIFIERS]["0"]["custom_mod_meta"] == 42
+        assert dog_a["subject_ext"] == {"tag": "alpha"}
+        assert grp_var["var_ext"] == "keep_me"
+    finally:
+        dlg.deleteLater()
+
+
+def test_f3_import_then_export_preserves_behavioral_categories_conf_dict(qapp, tmp_path: Path, monkeypatch):
+    src_pj = copy.deepcopy(cfg.EMPTY_PROJECT)
+    src_pj[cfg.BEHAVIORAL_CATEGORIES] = ["Locomotion", "Play"]
+    src_pj[cfg.BEHAVIORAL_CATEGORIES_CONF] = {
+        "0": {"name": "Locomotion", "color": "#3b82f6"},
+        "1": {"name": "Play", "color": "#f59e0b"},
+    }
+    src_pj[cfg.ETHOGRAM] = {
+        "0": {
+            cfg.TYPE: cfg.STATE_EVENT,
+            "key": "w",
+            "code": "Walk",
+            "description": "",
+            cfg.COLOR: "#3b82f6",
+            "category": "Locomotion",
+            cfg.MODIFIERS: {},
+            "excluded": "",
+            "coding map": "",
+        },
+        "1": {
+            cfg.TYPE: cfg.STATE_EVENT,
+            "key": "p",
+            "code": "Play",
+            "description": "",
+            cfg.COLOR: "#f59e0b",
+            "category": "Play",
+            cfg.MODIFIERS: {
+                "0": {"name": "Owner", "type": cfg.SINGLE_SELECTION, "values": ["Alice", "Bob"]},
+            },
+            "excluded": "",
+            "coding map": "",
+        },
+    }
+
+    dlg = project.projectDialog(copy.deepcopy(cfg.EMPTY_PROJECT), dict(cfg.INIT_PARAM), mode=cfg.EDIT)
+    try:
+        monkeypatch.setattr(project_import_export, "select_behaviors", lambda **_kw: ["Walk", "Play"])
+        project_import_export.import_ethogram_from_dict(dlg, src_pj)
+        assert isinstance(dlg.pj[cfg.BEHAVIORAL_CATEGORIES_CONF], dict)
+        assert dlg.pj[cfg.BEHAVIORAL_CATEGORIES_CONF] == src_pj[cfg.BEHAVIORAL_CATEGORIES_CONF]
+
+        out_boris = tmp_path / "exported_etho.boris"
+        monkeypatch.setattr(
+            QFileDialog,
+            "getSaveFileName",
+            lambda *_a, **_kw: (str(out_boris), "BORIS project file (*.boris)"),
+        )
+        project_import_export.export_ethogram(dlg)
+        assert out_boris.is_file()
+        exported = json.loads(out_boris.read_text(encoding="utf-8"))
+        assert isinstance(exported[cfg.BEHAVIORAL_CATEGORIES_CONF], dict)
+        assert exported[cfg.BEHAVIORAL_CATEGORIES_CONF] == src_pj[cfg.BEHAVIORAL_CATEGORIES_CONF]
+    finally:
+        dlg.deleteLater()
+
+
+def test_f4_f5_blind_mode_masking_and_reliability_selection_gate(qapp, tmp_path: Path, monkeypatch):
+    win = _make_window(qapp, tmp_path, monkeypatch)
+    try:
+        media = tmp_path / "clip.mp4"
+        media.write_bytes(b"mp4")
+        pj = _multi_obs_project(str(media), str(tmp_path / "missing_video.mp4"))
+        win.load_project(str(tmp_path / "study.boris"), False, pj)
+        win.studio_stage.set_blind_mode(True, seed=1)
+
+        aliases = {oid: win.studio_stage.blind_label_for(oid) for oid in pj[cfg.OBSERVATIONS]}
+        assert all(lbl.startswith("Blind #") for lbl in aliases.values())
+
+        dlg = results_sheet.ResultsSheetDialog(win, initial_tab="check")
+        try:
+            dlg._bulk_check_obs("all")
+
+            # Left selector masks every observation ID
+            for i in range(dlg.lw_observations.count()):
+                it = dlg.lw_observations.item(i)
+                oid = it.data(Qt.ItemDataRole.UserRole)
+                assert aliases[oid] in it.text()
+                assert oid not in it.text()
+
+            # Check tab table & Copy Table mask observation IDs
+            dlg.btn_check_copy.click()
+            check_tsv = QApplication.clipboard().text()
+            for oid in aliases:
+                assert oid not in check_tsv
+            assert aliases["obs_02_treat_unpaired"] in check_tsv
+
+            # Time budget ungrouped rows & Copy Table mask observation IDs
+            dlg.cb_tb_group.setChecked(False)
+            dlg.btn_tb_copy.click()
+            tb_tsv = QApplication.clipboard().text()
+            for oid in aliases:
+                assert oid not in tb_tsv
+            assert aliases["obs_01_ctrl"] in tb_tsv
+
+            # Reliability dropdowns & Copy methods text mask observation IDs
+            dlg.cb_irr_obs_a.setCurrentIndex(dlg.cb_irr_obs_a.findData("coder_A"))
+            dlg.cb_irr_obs_b.setCurrentIndex(dlg.cb_irr_obs_b.findData("coder_B"))
+            assert dlg.cb_irr_obs_a.currentText() == aliases["coder_A"]
+            assert dlg.cb_irr_obs_b.currentText() == aliases["coder_B"]
+            dlg.refresh_reliability_tab()
+            methods_txt = dlg.copy_methods_text()
+            assert "coder_A" not in methods_txt and "coder_B" not in methods_txt
+            assert aliases["coder_A"] in methods_txt and aliases["coder_B"] in methods_txt
+
+            # Export preview table & Copy Table mask observation IDs
+            dlg.btn_exp_copy.click()
+            exp_tsv = QApplication.clipboard().text()
+            for oid in aliases:
+                assert oid not in exp_tsv
+            assert aliases["obs_01_ctrl"] in exp_tsv
+            assert dlg.tw_export_preview.item(0, 0).text() in set(aliases.values())
+
+            # F5: Clicking None leaves 0 checked -> Reliability selectors empty & disabled, Compute disabled
+            dlg._bulk_check_obs("none")
+            assert dlg.checked_observation_ids() == []
+            assert dlg.cb_irr_obs_a.count() == 0
+            assert dlg.cb_irr_obs_b.count() == 0
+            assert not dlg.cb_irr_obs_a.isEnabled()
+            assert not dlg.cb_irr_obs_b.isEnabled()
+            assert not dlg.btn_irr_compute.isEnabled()
+            assert "Select at least 2 observations" in dlg.lb_irr_headline.text()
+
+            # Checking only 1 observation still keeps Reliability selectors empty & disabled
+            dlg.lw_observations.item(0).setCheckState(Qt.CheckState.Checked)
+            assert len(dlg.checked_observation_ids()) == 1
+            assert dlg.cb_irr_obs_a.count() == 0
+            assert not dlg.btn_irr_compute.isEnabled()
+
+            # Checking a 2nd observation populates Reliability selectors ONLY with the 2 checked obs
+            dlg.lw_observations.item(1).setCheckState(Qt.CheckState.Checked)
+            assert dlg.cb_irr_obs_a.count() == 2
+            assert dlg.cb_irr_obs_b.count() == 2
+            assert dlg.btn_irr_compute.isEnabled()
+            assert {dlg.cb_irr_obs_a.itemData(i) for i in range(dlg.cb_irr_obs_a.count())} == set(dlg.checked_observation_ids())
+        finally:
+            dlg.deleteLater()
+    finally:
+        _teardown(qapp, win)
+
+
+def test_f6_f7_fix_unpaired_active_obs_undo_and_media_boundary(qapp, tmp_path: Path, monkeypatch):
+    win = _make_window(qapp, tmp_path, monkeypatch)
+    try:
+        media = tmp_path / "clip.mp4"
+        media.write_bytes(b"mp4")
+        pj = _multi_obs_project(str(media), str(tmp_path / "missing.mp4"))
+        # Add F7 edge cases: closed 100 s MEDIA obs with unpaired Walk at 100 s and at 101 s, plus LIVE obs
+        pj[cfg.OBSERVATIONS]["obs_at_end"] = copy.deepcopy(pj[cfg.OBSERVATIONS]["obs_02_treat_unpaired"])
+        pj[cfg.OBSERVATIONS]["obs_at_end"][cfg.EVENTS] = [[dec("100.000"), "DogA", "Walk", "", "at end", 2500]]
+        pj[cfg.OBSERVATIONS]["obs_past_end"] = copy.deepcopy(pj[cfg.OBSERVATIONS]["obs_02_treat_unpaired"])
+        pj[cfg.OBSERVATIONS]["obs_past_end"][cfg.EVENTS] = [[dec("101.000"), "DogA", "Walk", "", "past end", 2525]]
+        pj[cfg.OBSERVATIONS]["obs_live_unpaired"] = {
+            cfg.TYPE: cfg.LIVE,
+            "date": "2026-12-15T10:00:00",
+            cfg.DESCRIPTION: "live",
+            cfg.TIME_OFFSET: dec("0.000"),
+            cfg.EVENTS: [[dec("15.000"), "DogA", "Walk", "", "open"]],
+            cfg.OBSERVATION_TIME_INTERVAL: [0, 0],
+            cfg.INDEPENDENT_VARIABLES: {},
+        }
+        win.load_project(str(tmp_path / "study.boris"), False, pj)
+
+        # F6: Active observation fix uses EventStore + capture_deltas (undoable!)
+        win.observationId = "obs_02_treat_unpaired"
+        win.playerType = cfg.MEDIA
+        win.load_tw_events("obs_02_treat_unpaired")
+        before_len = len(win.event_store.events)
+
+        dlg = results_sheet.ResultsSheetDialog(win, initial_tab="check")
+        try:
+            assert dlg.checked_observation_ids() == ["obs_02_treat_unpaired"]
+            added = dlg.fix_unpaired_selected()
+            assert added == 1
+            assert len(win.event_store.events) == before_len + 1
+            assert win.event_store.events[-1][cfg.EVENT_TIME_FIELD_IDX] <= dec("100.000")
+            assert win.undo_stack.canUndo()
+            win.undo_stack.undo()
+            assert len(win.event_store.events) == before_len
+            win.undo_stack.redo()
+            assert len(win.event_store.events) == before_len + 1
+
+            # F7: MEDIA obs with unpaired start at 100 s or 101 s on 100 s media must NOT write stops past 100 s
+            for i in range(dlg.lw_observations.count()):
+                it = dlg.lw_observations.item(i)
+                it.setCheckState(
+                    Qt.CheckState.Checked
+                    if it.data(Qt.ItemDataRole.UserRole) in {"obs_at_end", "obs_past_end"}
+                    else Qt.CheckState.Unchecked
+                )
+            added_boundary = dlg.fix_unpaired_selected()
+            assert added_boundary == 0
+            assert dlg._last_fix_unpaired_skipped == 2
+            assert len(win.pj[cfg.OBSERVATIONS]["obs_at_end"][cfg.EVENTS]) == 1
+            assert len(win.pj[cfg.OBSERVATIONS]["obs_past_end"][cfg.EVENTS]) == 1
+            assert "skipped 2" in dlg.lb_check_summary.text()
+
+            # LIVE obs still closes at last_t + 0.001
+            for i in range(dlg.lw_observations.count()):
+                it = dlg.lw_observations.item(i)
+                it.setCheckState(
+                    Qt.CheckState.Checked
+                    if it.data(Qt.ItemDataRole.UserRole) == "obs_live_unpaired"
+                    else Qt.CheckState.Unchecked
+                )
+            added_live = dlg.fix_unpaired_selected()
+            assert added_live == 1
+            live_evs = win.pj[cfg.OBSERVATIONS]["obs_live_unpaired"][cfg.EVENTS]
+            assert len(live_evs) == 2
+            assert live_evs[1][cfg.EVENT_TIME_FIELD_IDX] == dec("15.001")
+        finally:
+            dlg.deleteLater()
+    finally:
+        _teardown(qapp, win)
+
+
+def test_f8_time_budget_merges_overlapping_excluded_intervals(tmp_path: Path):
+    media = tmp_path / "clip.mp4"
+    media.write_bytes(b"mp4")
+    pj = _multi_obs_project(str(media), str(tmp_path / "missing.mp4"))
+    # Add Rest from 45 to 55 s inside OutOfSight (40 to 60 s) for DogA on 100 s obs_01_ctrl
+    pj[cfg.OBSERVATIONS]["obs_01_ctrl"][cfg.EVENTS].extend(
+        [
+            [dec("45.000"), "DogA", "Rest", "", "overlap start", 1125],
+            [dec("55.000"), "DogA", "Rest", "", "overlap end", 1375],
+        ]
+    )
+    pj[cfg.OBSERVATIONS]["obs_01_ctrl"][cfg.EVENTS].sort(key=lambda e: e[0])
+
+    headers, rows, total_s = results_sheet.compute_time_budget_table(
+        pj,
+        ["obs_01_ctrl"],
+        group_observations=True,
+        excluded_behaviors=["OutOfSight", "Rest"],
+    )
+    assert total_s == 100.0
+    pct_col = headers.index("% of total")
+    beh_col = headers.index("Behavior")
+    subj_col = headers.index("Subject")
+    walk_row = next(r for r in rows if r[subj_col] == "DogA" and r[beh_col] == "Walk")
+    # Union([40, 60], [45, 55]) = 20 s -> Walk = 20 / (100 - 20) = 25.0% (NOT 28.6%)
+    assert walk_row[pct_col] == "25.0"
+
+
+def test_f9_reliability_undefined_binary_kappa_at_zero_variance(qapp, tmp_path: Path, monkeypatch):
+    win = _make_window(qapp, tmp_path, monkeypatch)
+    try:
+        media = tmp_path / "clip.mp4"
+        media.write_bytes(b"mp4")
+        pj = _multi_obs_project(str(media), str(tmp_path / "missing.mp4"))
+        # Identical Walk 10..30 s for 1 subject -> all 21 bins positive -> p_e = 1 -> binary kappa undefined
+        pj[cfg.SUBJECTS] = {"0": {cfg.SUBJECT_KEY: "1", cfg.SUBJECT_NAME: "DogA", cfg.DESCRIPTION: ""}}
+        pj[cfg.OBSERVATIONS]["coder_A"][cfg.EVENTS] = [
+            [dec("10.000"), "DogA", "Walk", "", "", 250],
+            [dec("30.000"), "DogA", "Walk", "", "", 750],
+        ]
+        pj[cfg.OBSERVATIONS]["coder_B"][cfg.EVENTS] = [
+            [dec("10.000"), "DogA", "Walk", "", "", 250],
+            [dec("30.000"), "DogA", "Walk", "", "", 750],
+        ]
+        win.load_project(str(tmp_path / "study.boris"), False, pj)
+
+        rep = results_sheet.compute_reliability_report(
+            pj, "coder_A", "coder_B", interval=dec("1.0"), selected_subjects=["DogA"]
+        )
+        walk_entry = next(b for b in rep["per_behavior"] if b["behavior"] == "Walk")
+        assert walk_entry["agreement_pct"] == 100.0
+        assert walk_entry["kappa"] is None
+
+        dlg = results_sheet.ResultsSheetDialog(win, initial_tab="reliability")
+        try:
+            for i in range(dlg.lw_observations.count()):
+                it = dlg.lw_observations.item(i)
+                it.setCheckState(
+                    Qt.CheckState.Checked
+                    if it.data(Qt.ItemDataRole.UserRole) in {"coder_A", "coder_B"}
+                    else Qt.CheckState.Unchecked
+                )
+            dlg.cb_irr_obs_a.setCurrentIndex(dlg.cb_irr_obs_a.findData("coder_A"))
+            dlg.cb_irr_obs_b.setCurrentIndex(dlg.cb_irr_obs_b.findData("coder_B"))
+            dlg.sb_irr_interval.setValue(1.0)
+            dlg.refresh_reliability_tab()
+            assert dlg.tw_irr_breakdown.item(0, 3).text() == "100.0%"
+            assert dlg.tw_irr_breakdown.item(0, 4).text() == "NA"
+            tsv = dlg._copy_irr_table()
+            assert "100.0%\tNA" in tsv
+        finally:
+            dlg.deleteLater()
+    finally:
+        _teardown(qapp, win)
+
+
+def test_f10_tidy_export_disambiguates_colliding_headers(tmp_path: Path):
+    media = tmp_path / "clip.mp4"
+    media.write_bytes(b"mp4")
+    pj = _multi_obs_project(str(media), str(tmp_path / "missing.mp4"))
+    # Rename Play modifiers to collide with independent var "Group" and fixed column "Subject"
+    pj[cfg.ETHOGRAM]["2"][cfg.MODIFIERS] = {
+        "0": {"name": "Group", "type": cfg.SINGLE_SELECTION, "values": ["Alice", "Bob"], "ask at stop": False},
+        "1": {"name": "Subject", "type": cfg.SINGLE_SELECTION, "values": ["Ball", "Rope"], "ask at stop": True},
+    }
+    # Add an independent variable colliding with fixed column "Comment"
+    pj[cfg.INDEPENDENT_VARIABLES]["2"] = {
+        "label": "Comment",
+        "description": "Extra note",
+        "type": cfg.TEXT,
+        "default value": "meta",
+        "possible values": "",
+    }
+
+    headers, rows = results_sheet.build_tidy_long_export(pj, ["obs_01_ctrl"], include_indep_vars=True, include_frame_index=True)
+    assert len(headers) == len(set(headers))
+    assert "Subject" in headers and "Modifier: Subject" in headers
+    assert "Group" in headers and "Modifier: Group" in headers
+    assert "Comment" in headers and "Var: Comment" in headers
+
+    ds = tablib.Dataset()
+    ds.headers = headers
+    for r in rows:
+        ds.append(r)
+    play_dict = next(d for d in ds.dict if d["Behavior"] == "Play" and d["Behavior type"] == cfg.START)
+    assert play_dict["Subject"] == "DogA"
+    assert play_dict["Modifier: Subject"] == "Ball"
+    assert play_dict["Group"] == "Control"
+    assert play_dict["Modifier: Group"] == "Alice"
+    assert play_dict["Comment"] == "fetch"
+    assert play_dict["Var: Comment"] == "meta"

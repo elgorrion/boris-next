@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import math
+import re
+from collections.abc import Callable
 from decimal import Decimal as dec
 from pathlib import Path
 from typing import Any
@@ -36,10 +38,117 @@ from PySide6.QtWidgets import (
 )
 
 from . import config as cfg
-from . import db_functions, event_undo, export_observation, irr, project_functions, time_budget_functions, version
+from . import (
+    db_functions,
+    event_undo,
+    export_observation,
+    irr,
+    project_functions,
+    time_budget_functions,
+    version,
+    workspace_ux,
+)
+from . import event_store as event_store_mod
 from . import utilities as util
 
 _TAB_INDEX = {"check": 0, "time_budget": 1, "reliability": 2, "export": 3}
+
+
+def _obs_media_end_time(obs: dict[str, Any]) -> dec | None:
+    """Return known media end timestamp (duration + time_offset) for MEDIA observations, else None."""
+    if obs.get(cfg.TYPE) != cfg.MEDIA:
+        return None
+    lengths = (obs.get(cfg.MEDIA_INFO) or {}).get(cfg.LENGTH) or {}
+    files_p1 = (obs.get(cfg.FILE) or {}).get(cfg.PLAYER1) or []
+    dur_s = sum((dec(str(lengths.get(p, 0) or 0)) for p in files_p1 if isinstance(lengths.get(p, 0), (int, float))), dec(0))
+    if dur_s <= 0:
+        return None
+    offset = obs.get(cfg.TIME_OFFSET, dec(0)) or dec(0)
+    offset_dec = offset if isinstance(offset, dec) else dec(str(offset))
+    return (dur_s + offset_dec).quantize(dec("0.001"))
+
+
+def _merge_interval_union_length(intervals: list[tuple[float, float]]) -> float:
+    """Return total duration of the union of closed [start, end] intervals."""
+    if not intervals:
+        return 0.0
+    ordered = sorted(intervals)
+    cur_s, cur_e = ordered[0]
+    total = 0.0
+    for s, e in ordered[1:]:
+        if s <= cur_e:
+            cur_e = max(cur_e, e)
+        else:
+            total += cur_e - cur_s
+            cur_s, cur_e = s, e
+    return total + (cur_e - cur_s)
+
+
+def _excluded_union_durations_by_subject(
+    pj: dict[str, Any],
+    obs_ids: list[str],
+    excl_set: set[str],
+) -> dict[str, float]:
+    """Compute merged excluded-behavior interval union duration per subject across obs_ids."""
+    if not excl_set:
+        return {}
+    ethogram = pj.get(cfg.ETHOGRAM) or {}
+    excl_states = excl_set & set(util.state_behavior_codes(ethogram))
+    if not excl_states:
+        return {}
+    observations = pj.get(cfg.OBSERVATIONS) or {}
+    totals: dict[str, float] = {}
+    for oid in obs_ids:
+        obs = observations.get(oid)
+        if obs is None:
+            continue
+        open_starts: dict[tuple[str, str, str], float] = {}
+        intervals_by_subj: dict[str, list[tuple[float, float]]] = {}
+        for ev in obs.get(cfg.EVENTS) or ():
+            code = ev[cfg.EVENT_BEHAVIOR_FIELD_IDX]
+            if code not in excl_states:
+                continue
+            t_raw = ev[cfg.EVENT_TIME_FIELD_IDX]
+            if t_raw is None:
+                continue
+            t = float(t_raw)
+            if math.isnan(t):
+                continue
+            raw_subj = ev[cfg.EVENT_SUBJECT_FIELD_IDX]
+            subj = cfg.NO_FOCAL_SUBJECT if raw_subj == "" else raw_subj
+            mod = str(ev[cfg.EVENT_MODIFIER_FIELD_IDX] or "")
+            key = (subj, code, mod)
+            if key in open_starts:
+                s = open_starts.pop(key)
+                if t >= s:
+                    intervals_by_subj.setdefault(subj, []).append((s, t))
+            else:
+                open_starts[key] = t
+        for subj, ivals in intervals_by_subj.items():
+            totals[subj] = totals.get(subj, 0.0) + _merge_interval_union_length(ivals)
+    return totals
+
+
+def _fmt_binary_kappa(val: float | None) -> str:
+    if val is None or (isinstance(val, float) and math.isnan(val)):
+        return "NA"
+    return f"{val:.3f}"
+
+
+def _alloc_unique_header(raw: str, prefix: str, used: set[str]) -> str:
+    if raw not in used:
+        used.add(raw)
+        return raw
+    cand = f"{prefix}: {raw}"
+    if cand not in used:
+        used.add(cand)
+        return cand
+    n = 2
+    while f"{cand} (#{n})" in used:
+        n += 1
+    final = f"{cand} (#{n})"
+    used.add(final)
+    return final
 
 
 def _obs_duration_seconds(obs: dict[str, Any]) -> float:
@@ -162,6 +271,7 @@ def compute_time_budget_table(
     excluded_behaviors: tuple[str, ...] | list[str] = (),
     selected_subjects: list[str] | None = None,
     selected_behaviors: list[str] | None = None,
+    obs_label_fn: Callable[[str], str] | None = None,
 ) -> tuple[list[str], list[list[str]], float]:
     """Compute time budget rows with live % of total and excluded-behavior denominator subtraction."""
     if not obs_ids:
@@ -171,6 +281,7 @@ def compute_time_budget_table(
     subjects = list(selected_subjects) if selected_subjects else _all_project_subjects(pj, obs_ids)
     behaviors = list(selected_behaviors) if selected_behaviors else _all_project_behaviors(pj)
     excl_set = set(excluded_behaviors or ())
+    label_fn = obs_label_fn or (lambda oid: oid)
     groups = [obs_ids] if group_observations else [[oid] for oid in obs_ids]
     total_all = sum(_obs_duration_seconds(observations[oid]) for oid in obs_ids if oid in observations)
 
@@ -200,14 +311,9 @@ def compute_time_budget_table(
         finally:
             cursor.connection.close()
 
-        excl_time_by_subj: dict[str, float] = {}
-        for el in out:
-            subj = el["subject"]
-            excl_time_by_subj.setdefault(subj, 0.0)
-            if el["behavior"] in excl_set and isinstance(el["duration"], (int, float)):
-                excl_time_by_subj[subj] += float(el["duration"])
+        excl_time_by_subj = _excluded_union_durations_by_subject(pj, grp, excl_set)
 
-        prefix = [grp[0]] if not group_observations else []
+        prefix = [label_fn(grp[0])] if not group_observations else []
         if by_category:
             for subj, cat_map in categories.items():
                 denom = max(0.0, grp_total - excl_time_by_subj.get(subj, 0.0))
@@ -254,13 +360,22 @@ def compute_reliability_report(
     include_modifiers: bool = False,
     selected_subjects: list[str] | None = None,
     selected_behaviors: list[str] | None = None,
+    obs_label_fn: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """Compute time-unit Cohen's kappa, Needleman-Wunsch identity, per-behavior kappa, and methods text."""
+    label_fn = obs_label_fn or (lambda oid: oid)
+    disp_a, disp_b = label_fn(obs_a), label_fn(obs_b)
+    repl = {k: v for k, v in ((obs_a, disp_a), (obs_b, disp_b)) if k and k != v}
+    pat = re.compile("|".join(re.escape(k) for k in sorted(repl, key=len, reverse=True))) if repl else None
+
+    def _mask(txt: str) -> str:
+        return pat.sub(lambda m: repl[m.group(0)], txt) if pat is not None and txt else txt
+
     subjects = list(selected_subjects) if selected_subjects else _all_project_subjects(pj, [obs_a, obs_b])
     behaviors = list(selected_behaviors) if selected_behaviors else _all_project_behaviors(pj)
     ok, msg, db_conn = db_functions.load_aggregated_events_in_db(pj, subjects, [obs_a, obs_b], behaviors)
     if not ok or db_conn is None:
-        return {"error": msg or "Could not load aggregated events for reliability analysis."}
+        return {"error": _mask(msg) if msg else "Could not load aggregated events for reliability analysis."}
     try:
         cur = db_conn.cursor()
         kappa, kappa_txt = irr.cohen_kappa(cur, obs_a, obs_b, interval, subjects, include_modifiers)
@@ -308,7 +423,7 @@ def compute_reliability_report(
                 p_a = (n11 + n10) / total if total else 0.0
                 p_b = (n11 + n01) / total if total else 0.0
                 p_e = p_a * p_b + (1.0 - p_a) * (1.0 - p_b)
-                bk = 1.0 if abs(1.0 - p_e) < 1e-12 else round((p_o - p_e) / (1.0 - p_e), 3)
+                bk = None if abs(1.0 - p_e) < 1e-12 else round((p_o - p_e) / (1.0 - p_e), 3)
                 per_behavior.append(
                     {
                         "behavior": b,
@@ -328,19 +443,19 @@ def compute_reliability_report(
         f"measures global sequence alignment identity."
     )
     mod_phrase = "including modifiers" if include_modifiers else "excluding modifiers"
-    k_str = f"{kappa:.3f}" if isinstance(kappa, (int, float)) and kappa != -100 else "NA"
-    nw_str = f"{nw_id:.1f}%" if isinstance(nw_id, (int, float)) and nw_id != -100 else "NA"
+    k_str = f"{kappa:.3f}" if isinstance(kappa, (int, float)) and kappa != -100 and not math.isnan(float(kappa)) else "NA"
+    nw_str = f"{nw_id:.1f}%" if isinstance(nw_id, (int, float)) and nw_id != -100 and not math.isnan(float(nw_id)) else "NA"
     methods_text = (
-        f"Inter-rater reliability between observations '{obs_a}' and '{obs_b}' was evaluated in "
+        f"Inter-rater reliability between observations '{disp_a}' and '{disp_b}' was evaluated in "
         f"BORIS-next ({cfg.programName} v{version.__version__}) using a {float(interval):.2f} s time-unit interval "
         f"across {len(subjects)} subject(s) ({', '.join(subjects)}) and {len(behaviors)} ethogram behavior(s), "
         f"{mod_phrase}. Overall time-unit Cohen's κ was {k_str} and Needleman-Wunsch sequence alignment identity was {nw_str}."
     )
     return {
         "kappa": kappa,
-        "kappa_text": kappa_txt,
+        "kappa_text": _mask(kappa_txt),
         "nw_identity": nw_id,
-        "nw_text": nw_txt,
+        "nw_text": _mask(nw_txt),
         "per_behavior": per_behavior,
         "semantics": semantics,
         "methods_text": methods_text,
@@ -354,14 +469,32 @@ def build_tidy_long_export(
     *,
     include_indep_vars: bool = True,
     include_frame_index: bool = True,
+    obs_label_fn: Callable[[str], str] | None = None,
 ) -> tuple[list[str], list[list[Any]]]:
-    """Build tidy long-format event table with named modifier columns and joined independent variables."""
+    """Build tidy long-format event table with globally unique headers, named modifiers, and independent variables."""
     ethogram = pj.get(cfg.ETHOGRAM) or {}
     state_codes = set(util.state_behavior_codes(ethogram))
+    label_fn = obs_label_fn or (lambda oid: oid)
 
-    # Derive deterministic named modifier columns from ethogram modifier definitions
+    fixed_prefix: list[str] = ["Observation id", "Observation type", "Time (s)"]
+    if include_frame_index:
+        fixed_prefix.append("Frame index")
+    fixed_prefix.extend(["Subject", "Behavior", "Behavior type", "Duration (s)"])
+    used_headers: set[str] = set(fixed_prefix) | {"Comment"}
+
+    indep_defs = pj.get(cfg.INDEPENDENT_VARIABLES) or {}
+    indep_entries: list[tuple[str, str, str]] = []
+    if include_indep_vars:
+        for k in util.sorted_keys(indep_defs):
+            raw_lbl = str((indep_defs[k] or {}).get("label") or "")
+            if raw_lbl:
+                hdr = _alloc_unique_header(raw_lbl, "Var", used_headers)
+                indep_entries.append((hdr, raw_lbl, str(indep_defs[k].get("default value", ""))))
+
+    # Derive deterministic, globally unique named modifier columns from ethogram modifier definitions
     modifier_cols: list[str] = []
     behav_mod_col_map: dict[str, list[str]] = {}
+    mod_header_for_name: dict[str, str] = {}
     for k in util.sorted_keys(ethogram):
         beh = ethogram[k]
         code = beh.get(cfg.BEHAVIOR_CODE, "")
@@ -373,30 +506,24 @@ def build_tidy_long_export(
         used_in_beh: set[str] = set()
         for idx, mk in enumerate(util.sorted_keys(mods)):
             raw_name = str((mods[mk] or {}).get("name") or "").strip()
-            col_name = raw_name if raw_name else f"Modifier #{idx + 1}"
-            if col_name in used_in_beh:
-                col_name = f"{col_name} #{idx + 1}"
-            used_in_beh.add(col_name)
-            cols_for_beh.append(col_name)
-            if col_name not in modifier_cols:
-                modifier_cols.append(col_name)
+            base_name = raw_name if raw_name else f"Modifier #{idx + 1}"
+            if base_name in mod_header_for_name and mod_header_for_name[base_name] not in used_in_beh:
+                hdr = mod_header_for_name[base_name]
+            elif base_name not in used_headers:
+                hdr = base_name
+                used_headers.add(hdr)
+                mod_header_for_name[base_name] = hdr
+                modifier_cols.append(hdr)
+            else:
+                hdr = _alloc_unique_header(base_name, "Modifier", used_headers)
+                if base_name not in mod_header_for_name:
+                    mod_header_for_name[base_name] = hdr
+                modifier_cols.append(hdr)
+            used_in_beh.add(hdr)
+            cols_for_beh.append(hdr)
         behav_mod_col_map[code] = cols_for_beh
 
-    indep_defs = pj.get(cfg.INDEPENDENT_VARIABLES) or {}
-    indep_vars: list[tuple[str, str]] = [
-        (indep_defs[k].get("label", ""), str(indep_defs[k].get("default value", "")))
-        for k in util.sorted_keys(indep_defs)
-        if indep_defs[k].get("label")
-    ]
-
-    headers: list[str] = ["Observation id", "Observation type", "Time (s)"]
-    if include_frame_index:
-        headers.append("Frame index")
-    headers.extend(["Subject", "Behavior", "Behavior type", "Duration (s)"])
-    headers.extend(modifier_cols)
-    headers.append("Comment")
-    if include_indep_vars:
-        headers.extend([lbl for lbl, _ in indep_vars])
+    headers: list[str] = [*fixed_prefix, *modifier_cols, "Comment", *(hdr for hdr, _, _ in indep_entries)]
 
     mod_col_idx = {name: i for i, name in enumerate(modifier_cols)}
     observations = pj.get(cfg.OBSERVATIONS) or {}
@@ -406,6 +533,7 @@ def build_tidy_long_export(
         obs = observations.get(oid)
         if obs is None:
             continue
+        disp_oid = label_fn(oid)
         obs_type = obs.get(cfg.TYPE, "")
         obs_vars = obs.get(cfg.INDEPENDENT_VARIABLES) or {}
         events = obs.get(cfg.EVENTS) or []
@@ -450,26 +578,29 @@ def build_tidy_long_export(
                     if p_idx < len(mapped_cols):
                         mod_values[mod_col_idx[mapped_cols[p_idx]]] = part
                     else:
-                        fallback = f"Modifier #{p_idx + 1}"
-                        if fallback not in mod_col_idx:
-                            mod_col_idx[fallback] = len(modifier_cols)
-                            modifier_cols.append(fallback)
-                            headers.insert(headers.index("Comment"), fallback)
+                        fallback_key = f"Modifier #{p_idx + 1}"
+                        fallback_hdr = mod_header_for_name.get(fallback_key)
+                        if fallback_hdr is None:
+                            fallback_hdr = _alloc_unique_header(fallback_key, "Modifier", used_headers)
+                            mod_header_for_name[fallback_key] = fallback_hdr
+                        if fallback_hdr not in mod_col_idx:
+                            mod_col_idx[fallback_hdr] = len(modifier_cols)
+                            modifier_cols.append(fallback_hdr)
+                            headers.insert(headers.index("Comment"), fallback_hdr)
                             for prev in rows:
-                                prev.insert(len(prev) - 1 - (len(indep_vars) if include_indep_vars else 0), "")
+                                prev.insert(len(prev) - 1 - len(indep_entries), "")
                             mod_values.append(part)
                         else:
-                            mod_values[mod_col_idx[fallback]] = part
+                            mod_values[mod_col_idx[fallback_hdr]] = part
 
-            row: list[Any] = [oid, obs_type, t_str]
+            row: list[Any] = [disp_oid, obs_type, t_str]
             if include_frame_index:
                 row.append(frame_val)
             row.extend([subj, code, ev_roles[i], ev_durations[i]])
             row.extend(mod_values)
             row.append(comment)
-            if include_indep_vars:
-                for lbl, default_v in indep_vars:
-                    row.append(str(obs_vars.get(lbl, default_v)))
+            for _hdr, raw_lbl, default_v in indep_entries:
+                row.append(str(obs_vars.get(raw_lbl, default_v)))
             rows.append(row)
 
     return headers, rows
@@ -505,6 +636,8 @@ class ResultsSheetDialog(QDialog):
         self._last_tb_data: tuple[list[str], list[list[str]]] = ([], [])
         self._last_irr_report: dict[str, Any] = {}
         self._last_export_data: tuple[list[str], list[list[Any]]] = ([], [])
+        self._last_fix_unpaired_added = 0
+        self._last_fix_unpaired_skipped = 0
         self._refreshing_obs = False
 
         self.setWindowTitle("Results")
@@ -790,12 +923,12 @@ class ResultsSheetDialog(QDialog):
                     checked = (oid in coded_ids) if coded_ids else True
                 item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
                 self.lw_observations.addItem(item)
-            self._sync_irr_combos()
+            self._apply_obs_filter(refresh=False)
+            self._sync_reliability_selectors()
         finally:
             self._refreshing_obs = False
-        self._apply_obs_filter()
 
-    def _apply_obs_filter(self) -> None:
+    def _apply_obs_filter(self, *, refresh: bool = True) -> None:
         q = self.ed_obs_search.text().strip().casefold()
         vkey = self.cb_indep_var_key.currentData() or ""
         vval = self.cb_indep_var_val.currentData() or ""
@@ -814,6 +947,9 @@ class ResultsSheetDialog(QDialog):
             if show:
                 visible_n += 1
         self._update_obs_summary(visible_n)
+        if refresh and not self._refreshing_obs:
+            self._sync_reliability_selectors()
+            self.refresh_all_tabs()
 
     def _update_obs_summary(self, visible_n: int | None = None) -> None:
         checked = self.checked_observation_ids()
@@ -840,6 +976,7 @@ class ResultsSheetDialog(QDialog):
         finally:
             self._refreshing_obs = False
         self._update_obs_summary()
+        self._sync_reliability_selectors()
         self.refresh_all_tabs()
 
     def checked_observation_ids(self) -> list[str]:
@@ -854,27 +991,43 @@ class ResultsSheetDialog(QDialog):
         if self._refreshing_obs:
             return
         self._update_obs_summary()
-        self._sync_irr_combos()
+        self._sync_reliability_selectors()
         self.refresh_all_tabs()
 
-    def _sync_irr_combos(self) -> None:
+    def _clear_reliability_view(self, message: str) -> None:
+        self.lb_irr_headline.setText(message)
+        self.lb_irr_semantics.setText("")
+        self.tw_irr_breakdown.setRowCount(0)
+        self._last_irr_report = {}
+
+    def _sync_reliability_selectors(self) -> None:
         checked = self.checked_observation_ids()
-        pool = checked if len(checked) >= 2 else sorted((self.pj.get(cfg.OBSERVATIONS) or {}).keys())
         cur_a, cur_b = self.cb_irr_obs_a.currentData(), self.cb_irr_obs_b.currentData()
+        has_pair = len(checked) >= 2
         for cb in (self.cb_irr_obs_a, self.cb_irr_obs_b):
             cb.blockSignals(True)
             cb.clear()
-            for oid in pool:
-                cb.addItem(self._display_obs_id(oid), oid)
+            if has_pair:
+                for oid in checked:
+                    cb.addItem(self._display_obs_id(oid), oid)
+            cb.setEnabled(has_pair)
             cb.blockSignals(False)
-        if cur_a in pool:
-            self.cb_irr_obs_a.setCurrentIndex(pool.index(cur_a))
-        elif pool:
+        self.btn_irr_compute.setEnabled(has_pair)
+        if not has_pair:
+            self._clear_reliability_view("Select at least 2 observations in the left list to compute reliability.")
+            return
+        if cur_a in checked:
+            self.cb_irr_obs_a.setCurrentIndex(checked.index(cur_a))
+        else:
             self.cb_irr_obs_a.setCurrentIndex(0)
-        if cur_b in pool and cur_b != self.cb_irr_obs_a.currentData():
-            self.cb_irr_obs_b.setCurrentIndex(pool.index(cur_b))
-        elif len(pool) > 1:
-            self.cb_irr_obs_b.setCurrentIndex(1)
+        chosen_a = self.cb_irr_obs_a.currentData()
+        if cur_b in checked and cur_b != chosen_a:
+            self.cb_irr_obs_b.setCurrentIndex(checked.index(cur_b))
+        else:
+            other_idx = next((i for i, oid in enumerate(checked) if oid != chosen_a), 0)
+            self.cb_irr_obs_b.setCurrentIndex(other_idx)
+
+    _sync_irr_combos = _sync_reliability_selectors
 
     # ---- Tab Refreshers ----
     @staticmethod
@@ -892,7 +1045,8 @@ class ResultsSheetDialog(QDialog):
         self.refresh_check_tab()
         self.refresh_time_budget_tab()
         self.refresh_export_tab()
-        if self.cb_irr_obs_a.count() >= 2 and self.cb_irr_obs_a.currentData() != self.cb_irr_obs_b.currentData():
+        self._sync_reliability_selectors()
+        if len(self.checked_observation_ids()) >= 2 and self.cb_irr_obs_a.currentData() != self.cb_irr_obs_b.currentData():
             self.refresh_reliability_tab()
 
     def refresh_check_tab(self) -> None:
@@ -920,16 +1074,32 @@ class ResultsSheetDialog(QDialog):
         etho = self.pj.get(cfg.ETHOGRAM) or {}
         obs_map = self.pj.get(cfg.OBSERVATIONS) or {}
         total_added = 0
+        total_skipped = 0
+        fixed_active = False
+        fixed_closed = False
+        active_oid = getattr(self._win, "observationId", "")
+
         for oid in obs_ids:
             obs = obs_map.get(oid)
             if not obs or not _obs_has_unpaired(etho, obs):
                 continue
             events = obs.get(cfg.EVENTS) or []
-            valid_t = [ev[cfg.EVENT_TIME_FIELD_IDX] for ev in events if ev[cfg.EVENT_TIME_FIELD_IDX] is not None and not math.isnan(float(ev[cfg.EVENT_TIME_FIELD_IDX]))]
-            last_ev_t = max(valid_t) if valid_t else dec("0.000")
-            dur = dec(str(round(_obs_duration_seconds(obs), 3)))
-            fix_t = dur if dur > last_ev_t else (last_ev_t + dec("0.001"))
-            to_add = project_functions.fix_unpaired_state_events(etho, obs, fix_t, clamp_max=True)
+            media_end = _obs_media_end_time(obs)
+            if media_end is not None:
+                fix_t = media_end
+                all_unpaired = project_functions._fix_unpaired_state_events(etho, events, fix_t, dec("0.001"), clamp_max=False)
+                to_add = project_functions.fix_unpaired_state_events(etho, obs, fix_t, clamp_max=True)
+                total_skipped += max(0, len(all_unpaired) - len(to_add))
+            else:
+                valid_t = [
+                    ev[cfg.EVENT_TIME_FIELD_IDX]
+                    for ev in events
+                    if ev[cfg.EVENT_TIME_FIELD_IDX] is not None and not math.isnan(float(ev[cfg.EVENT_TIME_FIELD_IDX]))
+                ]
+                last_ev_t = max(valid_t) if valid_t else dec("0.000")
+                last_dec = last_ev_t if isinstance(last_ev_t, dec) else dec(str(last_ev_t))
+                fix_t = last_dec + dec("0.001")
+                to_add = project_functions.fix_unpaired_state_events(etho, obs, fix_t, clamp_max=True)
             if not to_add:
                 continue
             obs_type = obs.get(cfg.TYPE, cfg.MEDIA)
@@ -940,25 +1110,55 @@ class ResultsSheetDialog(QDialog):
                 while len(row) < n_fields:
                     row.append(cfg.NA)
                 normalized.append(row)
-            if oid == getattr(self._win, "observationId", "") and getattr(self._win, "event_store", None) is not None:
-                store = self._win.event_store
-                with event_undo.record_event_delta(self._win, "Fix unpaired states"):
+
+            if oid == active_oid:
+                store = (
+                    self._win.get_event_store(oid)
+                    if hasattr(self._win, "get_event_store")
+                    else event_store_mod.for_window(self._win, oid)
+                )
+                with event_undo.capture_deltas(self._win, store, "Fix unpaired states"):
                     for row in normalized:
-                        store.insert_event(row)
+                        store.insert(row, keep_sorted=True)
+                fixed_active = True
                 if (ci := getattr(self._win, "coding_inspector", None)) is not None:
                     ci.refresh_active_states()
                     ci.refresh_events_header()
+                workspace_ux.update_unpaired_badge(self._win)
             else:
-                obs[cfg.EVENTS].extend(normalized)
-                obs[cfg.EVENTS].sort(key=lambda e: float(e[0]) if e[0] is not None and not math.isnan(float(e[0])) else float("inf"))
+                existing = event_store_mod.lookup_store(obs[cfg.EVENTS])
+                store = existing if existing is not None else event_store_mod.EventStore(obs[cfg.EVENTS], obs_type)
+                try:
+                    for row in normalized:
+                        store.insert(row, keep_sorted=True)
+                finally:
+                    if existing is None:
+                        store.detach()
+                fixed_closed = True
             total_added += len(normalized)
+
+        self._last_fix_unpaired_added = total_added
+        self._last_fix_unpaired_skipped = total_skipped
 
         if total_added:
             prev_checked = set(obs_ids)
-            if hasattr(self._win, "project_changed"):
+            if fixed_closed and hasattr(self._win, "project_changed"):
                 self._win.project_changed()
+            elif fixed_active:
+                if event_undo.has_undo_stack(self._win) and hasattr(self._win, "project_changed"):
+                    event_undo.mark_undoable_change(self._win)
+                elif hasattr(self._win, "project_changed"):
+                    self._win.project_changed()
             self._populate_observations(keep_checked=prev_checked)
             self.refresh_all_tabs()
+
+        if total_skipped:
+            self.lb_check_summary.setText(
+                f"{self.lb_check_summary.text()}  ·  Fixed {total_added} unpaired state(s); "
+                f"skipped {total_skipped} starting at/after media end."
+            )
+        elif total_added:
+            self.lb_check_summary.setText(f"{self.lb_check_summary.text()}  ·  Fixed {total_added} unpaired state(s).")
         return total_added
 
     def _on_excluded_toggled(self, code: str, checked: bool) -> None:
@@ -989,6 +1189,7 @@ class ResultsSheetDialog(QDialog):
             by_category=self.cb_tb_category.isChecked(),
             excluded_behaviors=sorted(self._excluded_behaviors),
             selected_subjects=[subj] if subj else None,
+            obs_label_fn=self._display_obs_id,
         )
         self._last_tb_data = (headers, rows)
         self._fill_table(self.tw_time_budget, headers, rows)
@@ -996,13 +1197,13 @@ class ResultsSheetDialog(QDialog):
         self.lb_tb_summary.setText(f"{len(obs_ids)} observation(s)  ·  Total duration: {total_s:.3f} s{excl_note}")
 
     def refresh_reliability_tab(self) -> dict[str, Any]:
+        if len(self.checked_observation_ids()) < 2:
+            self._clear_reliability_view("Select at least 2 observations in the left list to compute reliability.")
+            return {}
         obs_a = self.cb_irr_obs_a.currentData() or ""
         obs_b = self.cb_irr_obs_b.currentData() or ""
         if not obs_a or not obs_b or obs_a == obs_b:
-            self.lb_irr_headline.setText("Select two different observations to compute reliability.")
-            self.lb_irr_semantics.setText("")
-            self.tw_irr_breakdown.setRowCount(0)
-            self._last_irr_report = {}
+            self._clear_reliability_view("Select two different observations to compute reliability.")
             return {}
         rep = compute_reliability_report(
             self.pj,
@@ -1010,6 +1211,7 @@ class ResultsSheetDialog(QDialog):
             obs_b,
             interval=dec(f"{self.sb_irr_interval.value():.3f}"),
             include_modifiers=self.cb_irr_modifiers.isChecked(),
+            obs_label_fn=self._display_obs_id,
         )
         self._last_irr_report = rep
         if "error" in rep:
@@ -1017,12 +1219,12 @@ class ResultsSheetDialog(QDialog):
             return rep
         k_val = rep["kappa"]
         nw_val = rep["nw_identity"]
-        k_str = f"{k_val:.3f}" if isinstance(k_val, (int, float)) and k_val != -100 else "NA"
-        nw_str = f"{nw_val:.1f}%" if isinstance(nw_val, (int, float)) and nw_val != -100 else "NA"
+        k_str = f"{k_val:.3f}" if isinstance(k_val, (int, float)) and k_val != -100 and not math.isnan(float(k_val)) else "NA"
+        nw_str = f"{nw_val:.1f}%" if isinstance(nw_val, (int, float)) and nw_val != -100 and not math.isnan(float(nw_val)) else "NA"
         self.lb_irr_headline.setText(f"<b>Cohen's κ:</b> {k_str}    ·    <b>Needleman-Wunsch identity:</b> {nw_str}")
         self.lb_irr_semantics.setText(rep["semantics"])
         rows = [
-            [b["behavior"], str(b["obs_a_bins"]), str(b["obs_b_bins"]), f"{b['agreement_pct']:.1f}%", f"{b['kappa']:.3f}"]
+            [b["behavior"], str(b["obs_a_bins"]), str(b["obs_b_bins"]), f"{b['agreement_pct']:.1f}%", _fmt_binary_kappa(b["kappa"])]
             for b in rep["per_behavior"]
         ]
         self._fill_table(self.tw_irr_breakdown, ["Behavior", "Obs A bins", "Obs B bins", "Agreement %", "Binary κ"], rows)
@@ -1037,7 +1239,7 @@ class ResultsSheetDialog(QDialog):
     def _copy_irr_table(self) -> str:
         rep = self._last_irr_report
         rows = [
-            [b["behavior"], str(b["obs_a_bins"]), str(b["obs_b_bins"]), f"{b['agreement_pct']:.1f}%", f"{b['kappa']:.3f}"]
+            [b["behavior"], str(b["obs_a_bins"]), str(b["obs_b_bins"]), f"{b['agreement_pct']:.1f}%", _fmt_binary_kappa(b["kappa"])]
             for b in rep.get("per_behavior", ())
         ]
         return _copy_table_tsv(["Behavior", "Obs A bins", "Obs B bins", "Agreement %", "Binary κ"], rows)
@@ -1049,6 +1251,7 @@ class ResultsSheetDialog(QDialog):
             obs_ids,
             include_indep_vars=self.cb_exp_indep.isChecked(),
             include_frame_index=self.cb_exp_frame.isChecked(),
+            obs_label_fn=self._display_obs_id,
         )
         self._last_export_data = (headers, rows)
         preview = rows[:200]

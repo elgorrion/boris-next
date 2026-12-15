@@ -180,6 +180,10 @@ class projectDialog(QDialog):
         self._syncing_mod = False
         self.behavior_renames: dict[str, str] = {}
         self.subject_renames: dict[str, str] = {}
+        self._row_id_seq = 0
+        self._orig_behavior_rows: dict[int, dict[str, Any]] = {}
+        self._orig_subject_rows: dict[int, dict[str, Any]] = {}
+        self._orig_variable_rows: dict[int, dict[str, Any]] = {}
         self.exclusion_chips: dict[str, QPushButton] = {}
         self.lbObservationsState = QLabel("")
 
@@ -540,9 +544,17 @@ class projectDialog(QDialog):
             self.twBehaviors.selectRow(max(0, self.twBehaviors.currentRow()))
             self._load_behavior_detail(self.twBehaviors.currentRow())
 
+    def _register_orig_row(self, bucket: dict[int, dict[str, Any]], data: dict[str, Any]) -> int:
+        self._row_id_seq += 1
+        bucket[self._row_id_seq] = copy.deepcopy(data)
+        return self._row_id_seq
+
     # ---- Loading project data ----
     def load_from_project(self, pj: dict[str, Any], *, project_file_name: str = "") -> None:
         self.pj = copy.deepcopy(pj)
+        self._orig_behavior_rows.clear()
+        self._orig_subject_rows.clear()
+        self._orig_variable_rows.clear()
         self.leProjectName.setText(self.pj.get(cfg.PROJECT_NAME, ""))
         self.teDescription.setPlainText(self.pj.get(cfg.PROJECT_DESCRIPTION, ""))
         dt_str = self.pj.get(cfg.PROJECT_DATE, "")
@@ -579,10 +591,12 @@ class projectDialog(QDialog):
             sub = self.pj[cfg.SUBJECTS][idx]
             r = self.twSubjects.rowCount()
             self.twSubjects.insertRow(r)
+            row_id = self._register_orig_row(self._orig_subject_rows, sub)
             for c, field in enumerate(cfg.subjectsFields):
                 item = QTableWidgetItem(str(sub.get(field, "")))
                 if field == cfg.SUBJECT_NAME:
                     item.setData(Qt.ItemDataRole.UserRole, str(sub.get(field, "")))
+                    item.setData(Qt.ItemDataRole.UserRole + 1, row_id)
                 self.twSubjects.setItem(r, c, item)
         self.twSubjects.resizeColumnsToContents()
 
@@ -608,12 +622,14 @@ class projectDialog(QDialog):
     def _append_behavior_row(self, beh: dict[str, Any], *, original_identity: tuple[str, bool] | None = None) -> int:
         r = self.twBehaviors.rowCount()
         self.twBehaviors.insertRow(r)
+        row_id = self._register_orig_row(self._orig_behavior_rows, beh)
         for field, col in cfg.behavioursFields.items():
             val = beh.get(field, cfg.DEFAULT_BEHAVIOR_TYPE if field == cfg.TYPE else "")
             txt = json.dumps(val) if (field == cfg.MODIFIERS and isinstance(val, dict) and val) else ("" if field == cfg.MODIFIERS else str(val or ""))
             item = QTableWidgetItem(txt)
             if field == cfg.BEHAVIOR_CODE:
                 item.setData(Qt.ItemDataRole.UserRole, original_identity)
+                item.setData(Qt.ItemDataRole.UserRole + 1, row_id)
             if field == cfg.COLOR and txt and QColor(txt).isValid():
                 item.setBackground(QColor(txt))
             self.twBehaviors.setItem(r, col, item)
@@ -622,9 +638,13 @@ class projectDialog(QDialog):
     def _append_variable_row(self, var: dict[str, Any]) -> int:
         r = self.twVariables.rowCount()
         self.twVariables.insertRow(r)
+        row_id = self._register_orig_row(self._orig_variable_rows, var)
         for c, field in enumerate(cfg.tw_indVarFields):
             val = str(var.get(field, cfg.TEXT if field == "type" else ""))
-            self.twVariables.setItem(r, c, QTableWidgetItem(val))
+            item = QTableWidgetItem(val)
+            if c == 0:
+                item.setData(Qt.ItemDataRole.UserRole + 1, row_id)
+            self.twVariables.setItem(r, c, item)
         cb = QComboBox(self.twVariables)
         cb.addItems(list(_INDVAR_TYPES))
         cur_type = str(var.get("type", cfg.TEXT))
@@ -948,12 +968,16 @@ class projectDialog(QDialog):
             return
         mtype = self.cb_mod_type.currentData()
         vals = [] if mtype == cfg.NUMERIC_MODIFIER else [ln.strip() for ln in self.te_mod_values.toPlainText().splitlines() if ln.strip()]
-        mods[keys[mrow]] = {
-            "name": self.ed_mod_name.text().strip(),
-            "type": mtype,
-            "values": vals,
-            "ask at stop": self.cb_mod_ask_at_stop.isChecked(),
-        }
+        entry = dict(mods.get(keys[mrow]) or {})
+        entry.update(
+            {
+                "name": self.ed_mod_name.text().strip(),
+                "type": mtype,
+                "values": vals,
+                "ask at stop": self.cb_mod_ask_at_stop.isChecked(),
+            }
+        )
+        mods[keys[mrow]] = entry
         self._write_row_modifiers_dict(brow, mods)
         self.te_mod_values.setEnabled(mtype != cfg.NUMERIC_MODIFIER)
         if (item := self.lw_mod_sets.item(mrow)) is not None:
@@ -1107,17 +1131,23 @@ class projectDialog(QDialog):
     # ---- Validation & Save ----
     def _row_to_behavior_dict(self, row: int) -> dict[str, Any]:
         f = cfg.behavioursFields
-        return {
-            cfg.TYPE: self._cell_text(self.twBehaviors, row, f[cfg.TYPE]) or cfg.DEFAULT_BEHAVIOR_TYPE,
-            "key": self._cell_text(self.twBehaviors, row, f["key"]),
-            "code": self._cell_text(self.twBehaviors, row, f["code"]).strip(),
-            "description": self._cell_text(self.twBehaviors, row, f["description"]),
-            cfg.COLOR: self._cell_text(self.twBehaviors, row, f[cfg.COLOR]),
-            "category": self._cell_text(self.twBehaviors, row, f["category"]),
-            cfg.MODIFIERS: self._row_modifiers_dict(row),
-            "excluded": self._cell_text(self.twBehaviors, row, f["excluded"]),
-            "coding map": self._cell_text(self.twBehaviors, row, f["coding map"]),
-        }
+        code_item = self.twBehaviors.item(row, f["code"])
+        row_id = code_item.data(Qt.ItemDataRole.UserRole + 1) if code_item is not None else None
+        base = copy.deepcopy(self._orig_behavior_rows.get(row_id, {})) if row_id is not None else {}
+        base.update(
+            {
+                cfg.TYPE: self._cell_text(self.twBehaviors, row, f[cfg.TYPE]) or cfg.DEFAULT_BEHAVIOR_TYPE,
+                "key": self._cell_text(self.twBehaviors, row, f["key"]),
+                "code": self._cell_text(self.twBehaviors, row, f["code"]).strip(),
+                "description": self._cell_text(self.twBehaviors, row, f["description"]),
+                cfg.COLOR: self._cell_text(self.twBehaviors, row, f[cfg.COLOR]),
+                "category": self._cell_text(self.twBehaviors, row, f["category"]),
+                cfg.MODIFIERS: self._row_modifiers_dict(row),
+                "excluded": self._cell_text(self.twBehaviors, row, f["excluded"]),
+                "coding map": self._cell_text(self.twBehaviors, row, f["coding map"]),
+            }
+        )
+        return base
 
     def check_ethogram(self) -> dict[str, Any]:
         etho: dict[str, Any] = {}
@@ -1169,16 +1199,22 @@ class projectDialog(QDialog):
                 QMessageBox.warning(self, cfg.programName, f"Duplicate subject name '{name}' at row #{r + 1}.")
                 return
             seen_subjs.add(name)
-            orig_name = self.twSubjects.item(r, 1).data(Qt.ItemDataRole.UserRole) if self.twSubjects.item(r, 1) else None
+            name_item = self.twSubjects.item(r, 1)
+            orig_name = name_item.data(Qt.ItemDataRole.UserRole) if name_item is not None else None
             if orig_name:
                 surviving_orig_subjs.add(orig_name)
                 if orig_name != name:
                     subject_renames[orig_name] = name
-            new_subjects[str(r)] = {
-                cfg.SUBJECT_KEY: self._cell_text(self.twSubjects, r, 0),
-                cfg.SUBJECT_NAME: name,
-                cfg.DESCRIPTION: self._cell_text(self.twSubjects, r, 2),
-            }
+            s_row_id = name_item.data(Qt.ItemDataRole.UserRole + 1) if name_item is not None else None
+            s_base = copy.deepcopy(self._orig_subject_rows.get(s_row_id, {})) if s_row_id is not None else {}
+            s_base.update(
+                {
+                    cfg.SUBJECT_KEY: self._cell_text(self.twSubjects, r, 0),
+                    cfg.SUBJECT_NAME: name,
+                    cfg.DESCRIPTION: self._cell_text(self.twSubjects, r, 2),
+                }
+            )
+            new_subjects[str(r)] = s_base
 
         # Track behavior renames & destructive changes against coded events
         behavior_renames: dict[str, str] = {}
@@ -1215,20 +1251,26 @@ class projectDialog(QDialog):
             return
 
         # Independent variables
-        new_vars: dict[str, dict[str, str]] = {}
+        new_vars: dict[str, dict[str, Any]] = {}
         for r in range(self.twVariables.rowCount()):
             lbl = self._cell_text(self.twVariables, r, 0).strip()
             if not lbl:
                 continue
             cb = self.twVariables.cellWidget(r, 2)
             vtype = cb.currentText() if isinstance(cb, QComboBox) else (self._cell_text(self.twVariables, r, 2) or cfg.TEXT)
-            new_vars[str(len(new_vars))] = {
-                "label": lbl,
-                "description": self._cell_text(self.twVariables, r, 1),
-                "type": vtype,
-                "default value": self._cell_text(self.twVariables, r, 3),
-                "possible values": self._cell_text(self.twVariables, r, 4),
-            }
+            lbl_item = self.twVariables.item(r, 0)
+            v_row_id = lbl_item.data(Qt.ItemDataRole.UserRole + 1) if lbl_item is not None else None
+            v_base = copy.deepcopy(self._orig_variable_rows.get(v_row_id, {})) if v_row_id is not None else {}
+            v_base.update(
+                {
+                    "label": lbl,
+                    "description": self._cell_text(self.twVariables, r, 1),
+                    "type": vtype,
+                    "default value": self._cell_text(self.twVariables, r, 3),
+                    "possible values": self._cell_text(self.twVariables, r, 4),
+                }
+            )
+            new_vars[str(len(new_vars))] = v_base
 
         self.pj[cfg.PROJECT_NAME] = self.leProjectName.text().strip()
         self.pj[cfg.PROJECT_DATE] = self.dteDate.dateTime().toString("yyyy-MM-ddThh:mm:ss")

@@ -174,6 +174,49 @@ def reset_undo_stack(window: Any) -> None:
             q.clear()
 
 
+def _rewrite_row_identities(row: list[Any], bmap: dict[str, str], smap: dict[str, str]) -> None:
+    if smap and len(row) > cfg.EVENT_SUBJECT_FIELD_IDX and row[cfg.EVENT_SUBJECT_FIELD_IDX] in smap:
+        row[cfg.EVENT_SUBJECT_FIELD_IDX] = smap[row[cfg.EVENT_SUBJECT_FIELD_IDX]]
+    if bmap and len(row) > cfg.EVENT_BEHAVIOR_FIELD_IDX and row[cfg.EVENT_BEHAVIOR_FIELD_IDX] in bmap:
+        row[cfg.EVENT_BEHAVIOR_FIELD_IDX] = bmap[row[cfg.EVENT_BEHAVIOR_FIELD_IDX]]
+
+
+def _rewrite_command_identities(cmd: QUndoCommand, bmap: dict[str, str], smap: dict[str, str]) -> int:
+    rewritten = 0
+    if isinstance(cmd, EventDeltaCommand):
+        for _, row in cmd._removed:
+            _rewrite_row_identities(row, bmap, smap)
+        for _, row in cmd._inserted:
+            _rewrite_row_identities(row, bmap, smap)
+        rewritten += 1
+    for i in range(cmd.childCount()):
+        if (child := cmd.child(i)) is not None:
+            rewritten += _rewrite_command_identities(child, bmap, smap)
+    return rewritten
+
+
+def rewrite_identities(
+    window: Any,
+    behavior_renames: dict[str, str] | None = None,
+    subject_renames: dict[str, str] | None = None,
+) -> int:
+    """Rewrite stored behavior and subject names inside existing undo commands after project renames."""
+    bmap = {old: new for old, new in (behavior_renames or {}).items() if old and new and old != new}
+    smap = {old: new for old, new in (subject_renames or {}).items() if old and new and old != new}
+    if not bmap and not smap:
+        return 0
+    rewritten = 0
+    if isinstance(stack := getattr(window, "undo_stack", None), QUndoStack):
+        for i in range(stack.count()):
+            if (cmd := stack.command(i)) is not None:
+                rewritten += _rewrite_command_identities(cmd, bmap, smap)
+    if isinstance(legacy_q := getattr(window, "undo_queue", None), deque):
+        for snapshot in legacy_q:
+            for row in snapshot:
+                _rewrite_row_identities(row, bmap, smap)
+    return rewritten
+
+
 def mark_undo_clean(window: Any) -> None:
     window._undo_external_dirty = False
     if isinstance(stack := getattr(window, "undo_stack", None), QUndoStack):

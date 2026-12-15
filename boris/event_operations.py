@@ -588,7 +588,7 @@ def edit_selected_events(self):
                     if event["modifiers"]:
                         orig_obs_id, orig_pj = self.observationId, self.pj
                         modifiers_selector = select_modifiers.ModifiersList(
-                            behavior_codes[0], eval(str(event["modifiers"])), current_modifier
+                            behavior_codes[0], eval(str(event["modifiers"])), current_modifier, self
                         )
                         r = modifiers_selector.exec_()
                         if not orig_obs_id or self.pj is not orig_pj or self.observationId != orig_obs_id:

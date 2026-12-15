@@ -42,13 +42,13 @@ class ModifiersList(qtw.QDialog):
     """Non-modal, keyboard-first modifier selector popover (100% ModifiersList API compatible)."""
 
     def __init__(self, code: str, modifiers_dict: dict, currentModifier: str, parent=None):
-        super().__init__(parent)
+        super().__init__(parent if isinstance(parent, qtw.QWidget) else None)
         self.setWindowTitle(cfg.programName)
         self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint)
         self.setModal(False)
         self.setWindowModality(Qt.WindowModality.NonModal)
         self.modifiers_dict, cur_list = dict(modifiers_dict), currentModifier.split("|")
-        self._result_code, self._event_loop, self._callback = _REJ, None, None
+        self._result_code, self._event_loop, self._callback, self._prev_window = _REJ, None, None, None
         self._list_widgets: list[tuple[int, qtw.QListWidget]] = []
         self._numeric_widgets: list[qtw.QLineEdit] = []
 
@@ -202,6 +202,7 @@ class ModifiersList(qtw.QDialog):
         self._callback, self._result_code = callback, _REJ
         self.adjustSize()
         anchor = self.parentWidget() or qtw.QApplication.activeWindow()
+        self._prev_window = weakref.ref(anchor) if (anchor is not None and anchor is not self) else None
         x, y = (
             (anchor.frameGeometry().center().x() - self.width() // 2, anchor.frameGeometry().top() + max(48, (anchor.height() - self.height()) // 3))
             if anchor is not None and anchor.isVisible()
@@ -227,6 +228,15 @@ class ModifiersList(qtw.QDialog):
         self.hide()
         if _ACTIVE_POPOVER is not None and _ACTIVE_POPOVER() is self:
             _ACTIVE_POPOVER = None
+        prev_ref, self._prev_window = self._prev_window, None
+        prev = None if prev_ref is None else prev_ref()
+        if prev is not None and prev is not self:
+            try:
+                if prev.isVisible():
+                    prev.activateWindow()
+                    prev.setFocus()
+            except RuntimeError:
+                pass
         cb, self._callback = self._callback, None
         if cb is not None:
             cb(self._result_code == _ACC, self.get_modifiers() if self._result_code == _ACC else {})

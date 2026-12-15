@@ -278,7 +278,7 @@ def write_event(self, event: dict, mem_time: dec) -> int:
                     currentModifiers = event.get("original_modifiers", "")
 
                     modifiers_selector = select_modifiers.ModifiersList(
-                        event[cfg.BEHAVIOR_CODE], eval(str(event[cfg.MODIFIERS])), currentModifiers
+                        event[cfg.BEHAVIOR_CODE], eval(str(event[cfg.MODIFIERS])), currentModifiers, self
                     )
 
                     r = modifiers_selector.exec_()
@@ -402,7 +402,8 @@ def write_event(self, event: dict, mem_time: dec) -> int:
                             modifiers_selector = select_modifiers.ModifiersList(
                                 behavior_to_stop[cfg.BEHAVIOR_CODE],
                                 eval(str(behavior_to_stop[cfg.MODIFIERS])),
-                                currentModifier="",
+                                "",
+                                self,
                             )
 
                             r = modifiers_selector.exec_()

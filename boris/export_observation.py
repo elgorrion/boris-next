@@ -437,27 +437,6 @@ def export_tabular_events(
                         fps_str += ";".join(fps_lst)
                         media_durations_str += ";".join(media_durations_lst)
 
-                """
-                # number of players
-                n_players = len([x for x in observation[cfg.FILE] if observation[cfg.FILE][x]])
-                media_file_str, fps_str = "", ""
-                for player in observation[cfg.FILE]:
-                    if observation[cfg.FILE][player]:
-                        if media_file_str:
-                            media_file_str += " "
-                        if fps_str:
-                            fps_str += " "
-                        if n_players > 1:
-                            media_file_str += f"player #{player}: "
-                            fps_str += f"player #{player}: "
-                        media_list, fps_list = [], []
-                        for media_file in observation[cfg.FILE][player]:
-                            media_list.append(media_file)
-                            fps_list.append(f"{observation[cfg.MEDIA_INFO][cfg.FPS].get(media_file, cfg.NA):.3f}")
-                        media_file_str += ";".join(media_list)
-                        fps_str += ";".join(fps_list)
-                """
-
                 fields.append(media_file_str)
 
             elif observation[cfg.TYPE] == cfg.LIVE:
@@ -1046,10 +1025,6 @@ def events_to_timed_behavioral_sequences(
 
     current = []
     while t < pj[cfg.OBSERVATIONS][obs_id][cfg.EVENTS][-1][0]:
-        """
-        if out:
-            out += behav_seq_separator
-        """
         csbs = util.get_current_states_modifiers_by_subject(
             state_behaviors_codes,
             pj[cfg.OBSERVATIONS][obs_id][cfg.EVENTS],

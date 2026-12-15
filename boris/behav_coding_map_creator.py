@@ -999,23 +999,6 @@ class BehaviorsMapCreatorWindow(QMainWindow):
 
         self.pixmap.load(self.bitmapFileName)
 
-        # scale image
-        """
-        if (
-            self.pixmap.size().width() > cfg.CODING_MAP_RESIZE_W
-            or self.pixmap.size().height() > cfg.CODING_MAP_RESIZE_H
-        ):
-            self.pixmap = self.pixmap.scaled(cfg.CODING_MAP_RESIZE_W, cfg.CODING_MAP_RESIZE_H, Qt.KeepAspectRatio)
-            QMessageBox.information(
-                self,
-                cfg.programName,
-                (
-                    f"The bitmap was resized to {self.pixmap.size().width()}x{self.pixmap.size().height()} pixels\n"
-                    "The original file was not modified"
-                ),
-            )
-        """
-
         self.view.setSceneRect(0, 0, self.pixmap.size().width(), self.pixmap.size().height())
         pixitem = QGraphicsPixmapItem(self.pixmap)
         pixitem.setPos(0, 0)

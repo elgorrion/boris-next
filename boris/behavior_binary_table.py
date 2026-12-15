@@ -93,11 +93,6 @@ def create_behavior_binary_table(pj: dict, selected_observations: list, paramete
                 if idx[1] == (subject if subject != cfg.NO_FOCAL_SUBJECT else "") and idx[2] in parameters_obs[cfg.SELECTED_BEHAVIORS]
             ]
 
-            # extract observed subjects NOT USED at the moment
-            """observed_subjects = [
-                event[cfg.EVENT_SUBJECT_FIELD_IDX] for event in pj[cfg.OBSERVATIONS][obs_id][cfg.EVENTS]
-            ]"""
-
             # add selected behavior if not found in (behavior, modifier)
             if not parameters_obs[cfg.EXCLUDE_BEHAVIORS]:
                 # for behav in state_behavior_codes:
@@ -182,23 +177,6 @@ def behavior_binary_table(self):
     not_ok, selected_observations = project_functions.check_state_events(self.pj, selected_observations)
     if not_ok or not selected_observations:
         return
-
-    """
-    max_obs_length, _ = observation_operations.observation_length(self.pj, selected_observations)
-    if max_obs_length == dec(-1):  # media length not available, user choose to not use events
-        return
-
-    # exit with message if events do not have timestamp
-    if max_obs_length.is_nan():
-        QMessageBox.critical(
-            None,
-            cfg.programName,
-            ("This function is not available for observations with events that do not have timestamp"),
-            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Default,
-            QMessageBox.StandardButton.NoButton,
-        )
-        return
-    """
 
     max_media_duration_all_obs, _ = observation_operations.media_duration(self.pj[cfg.OBSERVATIONS], selected_observations)
 

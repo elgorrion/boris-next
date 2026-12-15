@@ -62,6 +62,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import (
+    coding_inspector,
     column_visibility,
     config_file,
     connections,
@@ -395,6 +396,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         connections.connections(self)
         menu_options.update_menu(self)
         workspace_ux.install_workspace_ux(self)
+        self.coding_inspector = coding_inspector.CodingInspectorController(self)
         self.studio_stage.sync_state(self)
 
         # bring back on screen the floating dock widgets (video players included) when a monitor is disconnected.
@@ -1503,6 +1505,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         else:
             self.currentSubject = subject
             self.lbFocalSubject.setText(f" Focal subject: <b>{self.currentSubject}</b>")
+        if (ci := getattr(self, "coding_inspector", None)) is not None:
+            ci.refresh_active_states()
 
     def extract_frame(self, dw) -> None:
         """
@@ -2101,6 +2105,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             proxy.setSourceModel(source_model)
             for sig in (source_model.modelReset, source_model.rowsInserted, source_model.rowsRemoved, source_model.dataChanged):
                 sig.connect(lambda *_args: workspace_ux.update_unpaired_badge(self))
+                sig.connect(lambda *_args: getattr(self, "coding_inspector", None) and self.coding_inspector.refresh_events_header())
             self.tv_events.setSortingEnabled(False)
             self.tv_events.setModel(proxy)
             self.tv_events.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
@@ -2114,6 +2119,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             state_codes=util.state_behavior_codes(self.pj[cfg.ETHOGRAM]),
         )
         source_model.set_mask_image_paths(bool(getattr(self, "blind_mode_enabled", False)))
+        source_model.set_behavior_colors(coding_inspector.behavior_colors(self.pj.get(cfg.ETHOGRAM, {})))
 
         beh_filter = () if behaviors_filter is tuple or not behaviors_filter else behaviors_filter
         subj_filter = () if subjects_filter is tuple or not subjects_filter else subjects_filter
@@ -2131,8 +2137,13 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         ):
             self.event_state = events_table_model.EventStateView(source_model, proxy)
 
-        if created_model or (reset_occurred and source_model.columnCount() != prev_cols):
+        cols_changed = reset_occurred and source_model.columnCount() != prev_cols
+        if created_model or cols_changed:
             column_visibility.apply_hidden_columns(self.tv_events, column_visibility.EVENTS)
+        if (ci := getattr(self, "coding_inspector", None)) is not None:
+            ci.apply_default_events_columns(created_model=created_model, cols_changed=cols_changed)
+            ci.refresh_events_header()
+            ci.refresh_inspector()
         workspace_ux.update_unpaired_badge(self)
 
     def get_event_store(self, obs_id: str | None = None) -> event_store_mod.EventStore:
@@ -2179,6 +2190,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.tv_idx2events_idx = []
         self._unpaired_jump_cursor = -1
         workspace_ux.update_unpaired_badge(self)
+        if (ci := getattr(self, "coding_inspector", None)) is not None:
+            ci.refresh_events_header()
+            ci.refresh_inspector()
 
     def load_tw_events(self, obs_id) -> None:
         """
@@ -3532,17 +3546,27 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             return
 
         if self.twEthogram.selectedIndexes():
+            if not self.currentSubject and self.config_param.get("alert_if_no_focal_subject", False):
+                was_playing = False
+                if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.MEDIA and self.playerType == cfg.MEDIA and self.is_playing():
+                    was_playing = True
+                    self.pause_video()
+                response = dialog.MessageDialog(
+                    cfg.programName,
+                    ("The focal subject is not defined. Do you want to continue?\nUse Preferences menu option to modify this behaviour."),
+                    (cfg.YES, cfg.NO),
+                )
+                if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.MEDIA and was_playing:
+                    self.play_video()
+                if response == cfg.NO:
+                    return
+
             ethogram_row = self.twEthogram.selectedIndexes()[0].row()
             code = self.twEthogram.item(ethogram_row, 1).text()
 
             ethogram_idx = [x for x in self.pj[cfg.ETHOGRAM] if self.pj[cfg.ETHOGRAM][x][cfg.BEHAVIOR_CODE] == code][0]
 
             event = self.full_event(ethogram_idx)
-            # MEDIA / LIVE
-            """
-            if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] in (cfg.MEDIA, cfg.LIVE):
-                time_ = self.getLaps()
-            """
 
             # IMAGES
             if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.IMAGES:
@@ -3725,6 +3749,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                     )
             except KeyError:
                 self.twSubjects.item(i, len(cfg.subjectsFields)).setText("")
+        if (ci := getattr(self, "coding_inspector", None)) is not None:
+            ci.refresh_active_states()
 
     def media_player_enabled(self, n_player: int, enable: bool):
         """
@@ -4003,6 +4029,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
             if hasattr(self, "plot_events") and self.plot_events.isVisible():
                 self.plot_events.plot_events(float(currentTimeOffset))
+            if (stage := getattr(self, "studio_stage", None)) is not None and stage.media_timeline.isVisible():
+                stage.sync_media_timeline(currentTimeOffset)
 
             if scroll_slider and not self.user_move_slider and current_media_time_pos is not None and current_media_duration:
                 self.video_slider.setValue(round(current_media_time_pos / current_media_duration * (cfg.SLIDER_MAXIMUM - 1)))
@@ -4131,6 +4159,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.dwEthogram.setWindowTitle("Ethogram")
             if self.observationId:
                 self.pj[cfg.OBSERVATIONS][self.observationId].pop(cfg.FILTERED_BEHAVIORS, None)
+        if (ci := getattr(self, "coding_inspector", None)) is not None:
+            ci.configure_ethogram_table()
 
     def load_subjects_in_twSubjects(self, subjects_to_show):
         """
@@ -4167,6 +4197,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                         len(cfg.subjectsFields),
                         QTableWidgetItem(""),
                     )
+        if (ci := getattr(self, "coding_inspector", None)) is not None:
+            ci.refresh_subjects()
 
     def checkSameEvent(self, obs_id: str, time: dec, subject: str, code: str) -> bool:
         """
@@ -5428,6 +5460,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
 
         self.plot_timer_out()  # real-time, waveform, spectrogram
+        if (stage := getattr(self, "studio_stage", None)) is not None and getattr(self, "playerType", "") == cfg.MEDIA:
+            stage.sync_media_timeline(force=True)
         for idx in self.plot_data:
             self.timer_plot_data_out(self.plot_data[idx])
 

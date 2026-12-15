@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import time
 import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -62,6 +63,7 @@ class TimelineWidget(QWidget):
     """Single-widget QPainter timeline with O(log N) visible-range queries and pixel binning."""
 
     sendEvent = Signal(QEvent)
+    audioToggled = Signal(bool)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -74,8 +76,8 @@ class TimelineWidget(QWidget):
         self._state_events_list, self._state_codes_set, self._events_list = [], frozenset(), []
         self._store = self._owned_store = self._store_listener = self._seek_cb = self._commit_edit_cb = None
         self._time_offset, self._current_time, self._view_start, self._view_end, self._follow_cursor = dec(0), 0.0, -30.0, 30.0, True
-        self._audio_min = self._audio_max = self._audio_start_s = self._cache_key = self._drag_mode = self._drag_state = None
-        self._audio_duration_s, self._audio_media_path = 0.0, ""
+        self._audio_min = self._audio_max = self._audio_pyramid = self._audio_start_s = self._cache_key = self._drag_mode = self._drag_state = None
+        self._audio_duration_s, self._audio_media_path, self._media_duration_s, self._last_drag_seek_ts = 0.0, "", 0.0, 0.0
         self._cached_lanes, self._cached_state_spans, self._cached_points, self._color_cache = [], {}, {}, {}
         self._pan_start_x = self._pan_orig_start = self._pan_orig_end = 0.0
         layout, bar, nf = QVBoxLayout(self), QHBoxLayout(), Qt.FocusPolicy.NoFocus
@@ -85,7 +87,12 @@ class TimelineWidget(QWidget):
         bar.setContentsMargins(0, 0, 0, 0)
         bar.setSpacing(4)
         self.pb_mode = QPushButton("Include modifiers", self, clicked=self.change_mode, focusPolicy=nf)
-        for w in (QLabel("Time interval", self), QPushButton("+", self, clicked=lambda: self.time_interval_changed(1), focusPolicy=nf), QPushButton("-", self, clicked=lambda: self.time_interval_changed(-1), focusPolicy=nf), self.pb_mode):
+        self.btn_zoom_full = QPushButton("Full", self, clicked=lambda: self.set_zoom_preset("full"), focusPolicy=nf, toolTip="Fit full timeline range")
+        self.btn_zoom_15s = QPushButton("±15s", self, clicked=lambda: self.set_zoom_preset("15s"), focusPolicy=nf, toolTip="30 s window centered on playhead")
+        self.btn_zoom_5s = QPushButton("±5s", self, clicked=lambda: self.set_zoom_preset("5s"), focusPolicy=nf, toolTip="10 s window centered on playhead")
+        self.btn_audio = QPushButton("Audio", self, checkable=True, focusPolicy=nf, toolTip="Show or hide audio waveform strip")
+        self.btn_audio.toggled.connect(self.audioToggled.emit)
+        for w in (QLabel("Time interval", self), QPushButton("+", self, clicked=lambda: self.time_interval_changed(1), focusPolicy=nf), QPushButton("-", self, clicked=lambda: self.time_interval_changed(-1), focusPolicy=nf), self.btn_zoom_full, self.btn_zoom_15s, self.btn_zoom_5s, self.btn_audio, self.pb_mode):
             bar.addWidget(w)
         bar.addStretch(1)
         layout.addLayout(bar)
@@ -117,6 +124,7 @@ class TimelineWidget(QWidget):
     def _cancel_drag(self) -> None:
         if self._drag_mode is not None:
             self._drag_mode = self._drag_state = None
+            self._last_drag_seek_ts = 0.0
             self.unsetCursor()
 
     def _detach_store(self) -> None:
@@ -157,10 +165,34 @@ class TimelineWidget(QWidget):
     ) -> None:
         """Supply optional min/max audio peak arrays for the compact waveform strip."""
         valid = peaks_min is not None and peaks_max is not None and len(peaks_min) > 0 and len(peaks_max) > 0 and duration_s > 0.0
+        self._audio_pyramid = None
         self._audio_min, self._audio_max = (peaks_min, peaks_max) if valid else (None, None)
         self._audio_duration_s, self._audio_media_path = (float(duration_s), media_path) if valid else (0.0, "")
         self._audio_start_s = float(start_time_s) if (valid and start_time_s is not None) else None
         self.update()
+
+    def set_audio_pyramid(self, pyramid: Any | None, media_path: str = "", *, start_time_s: float | None = None) -> None:
+        """Bind a multi-resolution AudioPeakPyramid for pixel-locked windowed waveform rendering."""
+        self._audio_min, self._audio_max, self._audio_pyramid = None, None, pyramid
+        self._audio_duration_s, self._audio_media_path = (float(getattr(pyramid, "duration_s", 0.0)), media_path) if pyramid is not None else (0.0, "")
+        self._audio_start_s = float(start_time_s) if (pyramid is not None and start_time_s is not None) else None
+        self.update()
+    def set_media_duration(self, duration_s: float) -> None:
+        self._media_duration_s = max(0.0, float(duration_s or 0.0))
+    def set_zoom_preset(self, preset: str) -> None:
+        """Apply a timeline zoom preset ('full', '15s', or '5s')."""
+        if preset == "full":
+            off, end = float(self._time_offset), float(self._time_offset) + self._media_duration_s
+            if end <= off and (store := self._resolve_store()) is not None and (valid := [float(r[0]) for r in store.events if r and not dec(str(r[0])).is_nan()]):
+                off, end = min(off, min(valid)), max(valid) + 1.0
+            self.set_view_range(off, max(off + 1.0, end if end > off else off + max(60.0, self._current_time - off + 5.0)))
+        elif preset in ("15s", "5s"):
+            half = 15.0 if preset == "15s" else 5.0
+            self.interval, self._follow_cursor, self._cache_key = half * 2.0, True, None
+            self._view_start, self._view_end = self._current_time - half, self._current_time + half
+            self.update()
+    def _has_audio(self) -> bool:
+        return self._audio_pyramid is not None or self._audio_min is not None
 
     def set_view_range(self, start: float, end: float) -> None:
         """Set explicit visible [start, end] display-time bounds (disables cursor auto-center)."""
@@ -205,7 +237,7 @@ class TimelineWidget(QWidget):
 
     def _geometry_metrics(self) -> tuple[float, float, float, float, float, float]:
         w, plot_h = float(max(1, self.width())), float(max(_RULER_H + 16, self.height() - _BAR_H))
-        lw, ty0 = min(150.0, max(64.0, w * 0.2)), float(_RULER_H + (_AUDIO_H if self._audio_min is not None else 0))
+        lw, ty0 = min(150.0, max(64.0, w * 0.2)), float(_RULER_H + (_AUDIO_H if self._has_audio() else 0))
         return lw, lw, max(1.0, w - _RIGHT_PAD - lw), ty0, max(1.0, plot_h - ty0), plot_h
 
     def time_to_x(self, t: float) -> float:
@@ -296,7 +328,7 @@ class TimelineWidget(QWidget):
             event.accept()
         elif event.button() == Qt.MouseButton.LeftButton and x >= x0:
             if y >= _RULER_H and (hit := self._hit_test(x, y)) is not None:
-                self._drag_mode, self._drag_state = "event", hit
+                self._drag_mode, self._drag_state, self._last_drag_seek_ts = "event", hit, 0.0
                 self.setCursor(Qt.CursorShape.SizeHorCursor)
                 self.update()
             else:
@@ -318,6 +350,10 @@ class TimelineWidget(QWidget):
             self._scrub_to_x(x)
         elif self._drag_mode == "event" and self._drag_state is not None:
             self._drag_state.preview_time = self._quantize_drag_time(self.x_to_time(x))
+            now = time.monotonic()
+            if self._seek_cb is not None and (now - self._last_drag_seek_ts) >= 0.04:
+                self._last_drag_seek_ts = now
+                self._seek_cb(max((self._drag_state.preview_time - self._time_offset).quantize(dec("0.001")), dec("0.000")))
             self.update()
         event.accept()
 
@@ -352,16 +388,26 @@ class TimelineWidget(QWidget):
         event.accept()
 
     def _paint_audio_strip(self, painter: QPainter, x0: float, tw: float) -> None:
-        p_min, p_max, dur = self._audio_min, self._audio_max, self._audio_duration_s
-        if p_min is None or p_max is None or dur <= 0.0 or (n_peaks := min(len(p_min), len(p_max))) == 0:
-            return
         off = float(self._time_offset) if self._audio_start_s is None else self._audio_start_s
         y1, cy, half_h = float(_RULER_H + _AUDIO_H), float(_RULER_H) + 0.5 * _AUDIO_H, 0.44 * _AUDIO_H
         span, w_int, lines = self._view_end - self._view_start, max(1, int(tw)), []
-        for col in range(w_int):
-            if 0.0 <= (t_local := self._view_start + (col + 0.5) * (span / w_int) - off) <= dur:
-                idx, px = min(n_peaks - 1, int(t_local / dur * n_peaks)), x0 + col
-                lines.append(QLineF(px, cy - max(-1.0, min(1.0, float(p_max[idx]))) * half_h, px, cy - max(-1.0, min(1.0, float(p_min[idx]))) * half_h))
+        if self._audio_pyramid is not None and span > 0.0:
+            times, mins, maxs = self._audio_pyramid.slice_window(self._view_start - off, self._view_end - off, width_px=w_int)
+            n_pts = len(times)
+            if n_pts > 0:
+                scale, inv, step = tw / span, 1.0 / 32768.0, max(1, n_pts // (w_int * 2))
+                for i in range(0, n_pts, step):
+                    px = x0 + (float(times[i]) + off - self._view_start) * scale
+                    if x0 <= px <= x0 + tw:
+                        lines.append(QLineF(px, cy - max(-1.0, min(1.0, float(maxs[i]) * inv)) * half_h, px, cy - max(-1.0, min(1.0, float(mins[i]) * inv)) * half_h))
+        else:
+            p_min, p_max, dur = self._audio_min, self._audio_max, self._audio_duration_s
+            if p_min is None or p_max is None or dur <= 0.0 or (n_peaks := min(len(p_min), len(p_max))) == 0:
+                return
+            for col in range(w_int):
+                if 0.0 <= (t_local := self._view_start + (col + 0.5) * (span / w_int) - off) <= dur:
+                    idx, px = min(n_peaks - 1, int(t_local / dur * n_peaks)), x0 + col
+                    lines.append(QLineF(px, cy - max(-1.0, min(1.0, float(p_max[idx]))) * half_h, px, cy - max(-1.0, min(1.0, float(p_min[idx]))) * half_h))
         if lines:
             painter.setPen(QPen(theme.timeline_palette()["accent"], 1.0))
             painter.drawLines(lines)
@@ -393,7 +439,7 @@ class TimelineWidget(QWidget):
             painter.drawLines(grid_lines)
         painter.setPen(QPen(mid_col, 1.0))
         painter.drawLine(QLineF(0.0, float(_RULER_H), width_f, float(_RULER_H)))
-        if self._audio_min is not None:
+        if self._has_audio():
             self._paint_audio_strip(painter, x0, tw)
         self._ensure_visible_data(tw)
         if lanes := self._cached_lanes:
@@ -405,7 +451,8 @@ class TimelineWidget(QWidget):
                     painter.fillRect(QRectF(0.0, ly, width_f, lane_h), alt_col)
                 lane_lines.append(QLineF(0.0, ly + lane_h, width_f, ly + lane_h))
                 painter.fillRect(QRectF(4.0, ly + 0.5 * (lane_h - 8.0), 8.0, 8.0), self._color_for_code(code, idx))
-                raw_label = f"{subj or 'No focal'} - {code} ({mod})" if include_mods else f"{subj or 'No focal'} - {code}"
+                base_label = f"{subj} · {code}" if subj else code
+                raw_label = f"{base_label} ({mod})" if (include_mods and mod) else base_label
                 painter.setPen(text_col)
                 painter.drawText(QRectF(16.0, ly, label_w - 18.0, lane_h), _ALIGN_L, fm.elidedText(raw_label, Qt.TextElideMode.ElideRight, int(label_w - 18.0)))
             painter.setPen(grid_pen)

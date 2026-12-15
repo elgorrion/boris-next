@@ -17,11 +17,11 @@ from . import config as cfg
 
 THEME_OPTIONS: tuple[tuple[str, str], ...] = (("system", "System"), ("light", "Light"), ("dark", "Dark"), ("high_contrast", "High Contrast"))
 THEME_PREFERENCES: tuple[str, ...] = tuple(k for k, _ in THEME_OPTIONS)
-_KEYS = ("bg", "surface", "surface_alt", "text", "text_muted", "border", "accent", "accent_fg", "selection_bg", "selection_fg", "start_badge_bg", "start_badge_fg", "stop_badge_bg", "stop_badge_fg", "focus_ring")
+_KEYS = ("bg", "surface", "surface_alt", "text", "text_muted", "border", "accent", "accent_fg", "selection_bg", "selection_fg", "start_badge_bg", "start_badge_fg", "stop_badge_bg", "stop_badge_fg", "focus_ring", "amber_bg", "amber_fg")
 THEME_TOKENS: dict[str, dict[str, str]] = {
-    "light": dict(zip(_KEYS, ("#f5f7fa", "#ffffff", "#edf0f5", "#161a20", "#4b5563", "#c5ccd6", "#1d4ed8", "#ffffff", "#1d4ed8", "#ffffff", "#dcfce7", "#14532d", "#fee2e2", "#7f1d1d", "#1d4ed8"))),
-    "dark": dict(zip(_KEYS, ("#14181f", "#1c222d", "#242b38", "#f1f5f9", "#9ca7b8", "#3b4659", "#60a5fa", "#0b1120", "#1d4ed8", "#ffffff", "#123524", "#86efac", "#451418", "#fca5a5", "#60a5fa"))),
-    "high_contrast": dict(zip(_KEYS, ("#000000", "#0a0a0a", "#171717", "#ffffff", "#d4d4d8", "#facc15", "#fde047", "#000000", "#fde047", "#000000", "#052e16", "#86efac", "#450a0a", "#fecaca", "#38bdf8"))),
+    "light": dict(zip(_KEYS, ("#f5f7fa", "#ffffff", "#edf0f5", "#161a20", "#4b5563", "#c5ccd6", "#1d4ed8", "#ffffff", "#1d4ed8", "#ffffff", "#dcfce7", "#14532d", "#fee2e2", "#7f1d1d", "#1d4ed8", "#fef3c7", "#78350f"))),
+    "dark": dict(zip(_KEYS, ("#14181f", "#1c222d", "#242b38", "#f1f5f9", "#9ca7b8", "#3b4659", "#60a5fa", "#0b1120", "#1d4ed8", "#ffffff", "#123524", "#86efac", "#451418", "#fca5a5", "#60a5fa", "#451a03", "#fde68a"))),
+    "high_contrast": dict(zip(_KEYS, ("#000000", "#0a0a0a", "#171717", "#ffffff", "#d4d4d8", "#facc15", "#fde047", "#000000", "#fde047", "#000000", "#052e16", "#86efac", "#450a0a", "#fecaca", "#38bdf8", "#000000", "#fde047"))),
 }
 _ACTIVE_MODE = _SYSTEM_FALLBACK = _TABULAR_FONT = None
 _APPLYING_THEME = False
@@ -56,6 +56,14 @@ _QSS = (
     '#studioSavePill[saveState="saving"]{{background-color:{surface_alt};color:{accent};border-color:{accent};}}'
     '#studioSavePill[saveState="failed"]{{background-color:{stop_badge_bg};color:{stop_badge_fg};border-color:{stop_badge_fg};}}'
     "#studioBlindPill{{background-color:{accent};color:{accent_fg};border-radius:10px;padding:2px 10px;font-size:11px;font-weight:600;}}"
+    "#studioActiveStatesBar{{background-color:{amber_bg};color:{amber_fg};border-top:{bw} solid #f59e0b;border-bottom:{bw} solid #f59e0b;}}"
+    "#studioActiveStatesBar QLabel{{color:{amber_fg};font-weight:600;}}"
+    "#studioActiveStatesBar QToolButton{{background-color:{surface};color:{text};border:{bw} solid #f59e0b;border-radius:3px;padding:1px 6px;font-weight:600;}}"
+    "#codingSubjectBar QToolButton{{background-color:{surface_alt};color:{text};border:{bw} solid {border};border-radius:10px;padding:2px 8px;}}"
+    "#codingSubjectBar QToolButton:checked{{background-color:{accent};color:{accent_fg};border-color:{accent};font-weight:600;}}"
+    "#codingOpDefCard,#codingEventInspector{{background-color:{surface};border:{bw} solid {border};border-radius:4px;}}"
+    "#codingInspectorError{{background-color:{stop_badge_bg};color:{stop_badge_fg};border:{bw} solid {stop_badge_fg};border-radius:3px;padding:2px 6px;}}"
+    "#eventsUnpairedPill{{background-color:{amber_bg};color:{amber_fg};border:{bw} solid #f59e0b;border-radius:9px;padding:1px 8px;font-weight:600;}}"
 )
 def contrast_ratio(fg_hex: str, bg_hex: str) -> float:
     """Return WCAG 2.1 contrast ratio between two #RRGGBB colors."""
@@ -142,9 +150,12 @@ def refresh_window_theme(win: Any, resolved_mode: str) -> None:
         getattr(getattr(win, "tv_events", None), "viewport", lambda: None)(),
         getattr(win, "plot_events", None),
         getattr(stage, "live_timeline", None),
+        getattr(stage, "media_timeline", None),
     ):
         if w is not None and hasattr(w, "update"):
             w.update()
+    if (ci := getattr(win, "coding_inspector", None)) is not None:
+        ci.refresh_active_states()
     if stage is not None:
         stage.sync_play_state()
         stage.sync_active_player()

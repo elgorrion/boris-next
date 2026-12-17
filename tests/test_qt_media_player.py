@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import shutil
 import subprocess
 import time
@@ -14,12 +15,12 @@ from unittest.mock import Mock
 import imageio_ffmpeg
 import pytest
 from PIL import Image
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QApplication, QWidget
 
 from boris import config as cfg
-from boris import playback_sync, player_dock_widget, qt_media_player
+from boris import media_backend, playback_sync, player_dock_widget, qt_media_player
 from boris.qt_media_player import (
     QtMediaPlayerAdapter,
     QtVideoCanvas,
@@ -673,3 +674,401 @@ def test_f3_invalid_playlist_item_clears_previous_screenshot(qapp, tmp_path):
         player.terminate()
         canvas.deleteLater()
         qapp.processEvents()
+
+
+# ---------------------------------------------------------------------------
+# 8. Fast playback (2x/4x), Windows D3D11va env, zoom clamping & debouncing,
+#    and no-focal-subject prompt suppression
+# ---------------------------------------------------------------------------
+
+
+def test_configure_qt_multimedia_env_windows_default_and_preserve(monkeypatch):
+    """configure_qt_multimedia_env disables D3D11va on win32 with ',' unless explicitly set and leaves Linux untouched."""
+    monkeypatch.delenv("QT_FFMPEG_DECODING_HW_DEVICE_TYPES", raising=False)
+    monkeypatch.setattr(media_backend.sys, "platform", "linux")
+    media_backend.configure_qt_multimedia_env()
+    assert "QT_FFMPEG_DECODING_HW_DEVICE_TYPES" not in media_backend.os.environ
+
+    monkeypatch.setattr(media_backend.sys, "platform", "win32")
+    media_backend.configure_qt_multimedia_env()
+    assert media_backend.os.environ["QT_FFMPEG_DECODING_HW_DEVICE_TYPES"] == ","
+
+    monkeypatch.setenv("QT_FFMPEG_DECODING_HW_DEVICE_TYPES", "d3d11va")
+    media_backend.configure_qt_multimedia_env()
+    assert media_backend.os.environ["QT_FFMPEG_DECODING_HW_DEVICE_TYPES"] == "d3d11va"
+
+
+@pytest.mark.parametrize("speed", [1.0, 1.25])
+def test_normal_speed_60fps_jittery_frames_never_dropped_from_ring(qapp, monkeypatch, speed):
+    """F1: At speed <= 1.25x, all 24 jittery 60 fps frames convert into _frame_ring with 0 dropped."""
+    canvas = QtVideoCanvas(id_=0)
+    player = QtMediaPlayerAdapter(canvas)
+    try:
+        clock = [50.0]
+        monkeypatch.setattr(qt_media_player.time, "monotonic", lambda: clock[0])
+
+        class _Fake60FpsFrame:
+            def __init__(self, pts_us: int) -> None:
+                self._pts_us = pts_us
+
+            def isValid(self) -> bool:
+                return True
+
+            def startTime(self) -> int:
+                return self._pts_us
+
+            def toImage(self) -> QImage:
+                img = QImage(16, 12, QImage.Format.Format_RGBA8888)
+                img.fill(Qt.GlobalColor.blue)
+                return img
+
+        player._paused = False
+        player._speed = speed
+        player._fps = 60.0
+        player._frame_ring.clear()
+
+        # 24 frames at 60 fps (16.67 ms nominal) with alternating -2 ms / +2 ms jitter
+        t = 50.0
+        for i in range(24):
+            jitter = -0.002 if (i % 2 == 1) else 0.002
+            t += (1.0 / 60.0) / speed + jitter
+            clock[0] = t
+            player._on_video_frame(_Fake60FpsFrame(round(i * (1_000_000 / 60.0))))
+
+        assert len(player._frame_ring) == 24
+        assert player._pending_frame is None
+    finally:
+        player.terminate()
+        canvas.deleteLater()
+        qapp.processEvents()
+
+
+def test_fast_playback_2x_4x_throttles_toimage_skips_ring_and_flushes_on_pause(qapp, monkeypatch):
+    """2x/4x real MP4 playback + rapid zoom stays stable, skips _frame_ring, throttles toImage(), and flushes on pause."""
+    canvas = QtVideoCanvas(id_=0)
+    canvas.resize(480, 360)
+    player = QtMediaPlayerAdapter(canvas)
+    try:
+        player.play(str(GEESE_MP4))
+        assert player.wait_until_playing(timeout=5.0)
+
+        for speed in (2.0, 4.0):
+            player.speed = speed
+            assert len(player._frame_ring) == 0
+            t0 = time.monotonic()
+            step = 0
+            while time.monotonic() - t0 < 0.35:
+                qapp.processEvents()
+                step += 1
+                player.set_video_transform(zoom=0.5 + (step % 4) * 0.4, pan_x=0.05 * ((step % 3) - 1), pan_y=0.0)
+                if step % 3 == 0:
+                    assert canvas.grab().width() == 480
+                time.sleep(0.015)
+            assert len(player._frame_ring) == 0
+
+        player.pause = True
+        qapp.processEvents()
+        assert player._pending_frame is None
+        assert player.screenshot_raw() is not None
+
+        # Deterministic cadence check: 10 frames 5 ms apart at 4x speed -> throttled toImage(), latest pending flushed on pause
+        clock = [100.0]
+        monkeypatch.setattr(qt_media_player.time, "monotonic", lambda: clock[0])
+        to_image_calls: list[int] = []
+
+        class _FakeFrame:
+            def __init__(self, idx: int, pts_us: int, color: QColor) -> None:
+                self.idx = idx
+                self._pts_us = pts_us
+                self._color = color
+
+            def isValid(self) -> bool:
+                return True
+
+            def startTime(self) -> int:
+                return self._pts_us
+
+            def toImage(self) -> QImage:
+                to_image_calls.append(self.idx)
+                img = QImage(32, 24, QImage.Format.Format_RGBA8888)
+                img.fill(self._color)
+                return img
+
+        player._paused = False
+        player._has_current_frame = True
+        player._displayed_pts_s = 1.0
+        player._last_frame_convert_ts = 100.0
+        player._speed = 4.0
+        player._frame_ring.clear()
+
+        for i in range(1, 11):
+            clock[0] = 100.0 + i * 0.005  # 5 ms spacing (< 33.3 ms fast cadence)
+            player._on_video_frame(_FakeFrame(i, 1_000_000 + i * 40_000, QColor(10 * i, 50, 200)))
+
+        # Only frames crossing the 1/30 s threshold (~33.3 ms -> idx 7 at 35 ms) convert during playback
+        assert len(to_image_calls) < 4
+        assert to_image_calls == [7]
+        assert player._pending_frame is not None and player._pending_frame.idx == 10
+        assert len(player._frame_ring) == 0
+
+        # Pausing flushes the single latest pending frame (idx 10) and clears _pending_frame
+        player.pause = True
+        assert player._pending_frame is None
+        assert to_image_calls[-1] == 10
+        assert player._displayed_pts_s == pytest.approx(1.40, abs=1e-4)
+        assert QColor(canvas.current_image().pixel(5, 5)).red() == 100
+    finally:
+        player.terminate()
+        canvas.deleteLater()
+        qapp.processEvents()
+
+
+def test_zoom_clamping_cropped_paint_atomic_transform_and_zero_size_guard(qapp):
+    """Zoom/pan clamp to 0.1x..12x and [-4,4], zoomed paintEvent crops accurately, set_video_transform repaints once, zero-size is safe."""
+    from boris.core import MainWindow
+
+    canvas = QtVideoCanvas(id_=0)
+    canvas.resize(200, 200)
+    player = QtMediaPlayerAdapter(canvas)
+    try:
+        # Clamping bounds
+        player.video_zoom = 20.0
+        assert player.video_zoom == pytest.approx(math.log2(12.0))
+        player.video_zoom = -20.0
+        assert player.video_zoom == pytest.approx(math.log2(0.1))
+        player.video_pan_x = 9.0
+        player.video_pan_y = -9.0
+        assert (player.video_pan_x, player.video_pan_y) == (pytest.approx(4.0), pytest.approx(-4.0))
+
+        # Atomic set_video_transform invokes canvas.set_video_transform once
+        orig_set = canvas.set_video_transform
+        calls: list[dict] = []
+
+        def _spy(**kw):
+            calls.append(kw)
+            orig_set(**kw)
+
+        canvas.set_video_transform = _spy
+        player.set_video_transform(zoom=1.0, pan_x=0.25, pan_y=-0.25)
+        assert len(calls) == 1
+        assert (player.video_zoom, player.video_pan_x, player.video_pan_y) == (pytest.approx(1.0), pytest.approx(0.25), pytest.approx(-0.25))
+        canvas.set_video_transform = orig_set
+
+        # Cropped zoomed paintEvent renders exact quadrant pixels (400x400 image with 4 solid quadrants)
+        img = QImage(400, 400, QImage.Format.Format_RGBA8888)
+        p = QPainter(img)
+        p.fillRect(0, 0, 200, 200, QColor(255, 0, 0))      # top-left: red
+        p.fillRect(200, 0, 200, 200, QColor(0, 255, 0))    # top-right: green
+        p.fillRect(0, 200, 200, 200, QColor(0, 0, 255))    # bottom-left: blue
+        p.fillRect(200, 200, 200, 200, QColor(255, 255, 0))  # bottom-right: yellow
+        p.end()
+        canvas.set_frame_image(img)
+
+        # At 2x zoom (viewport 400x400 on 200x200 widget), pan=(+0.25, +0.25) shifts viewport to (0,0,400,400) -> top-left red fills widget
+        player.set_video_transform(zoom=1.0, pan_x=0.25, pan_y=0.25)
+        grab_tl = canvas.grab().toImage()
+        c_tl = QColor(grab_tl.pixel(100, 100))
+        assert c_tl.red() > 200 and c_tl.green() < 20 and c_tl.blue() < 20
+
+        # Pan=(-0.25, -0.25) shifts viewport to (-200,-200,400,400) -> bottom-right yellow fills widget
+        player.set_video_transform(zoom=1.0, pan_x=-0.25, pan_y=-0.25)
+        grab_br = canvas.grab().toImage()
+        c_br = QColor(grab_br.pixel(100, 100))
+        assert c_br.red() > 200 and c_br.green() > 200 and c_br.blue() < 20
+
+        # Completely off-screen pan renders black safely
+        player.set_video_transform(zoom=1.0, pan_x=3.5, pan_y=3.5)
+        assert QColor(canvas.grab().toImage().pixel(100, 100)).black() == 255
+
+        # Zero-size video guard & zoom-limit non-drift in MainWindow.player_clicked
+        fake_player = SimpleNamespace(width=0, height=0, mouse_pos={"x": 100, "y": 50}, video_zoom=0.0, video_pan_x=0.1, video_pan_y=-0.2)
+        fake_vf = SimpleNamespace(size=lambda: QSize(400, 300))
+        updates: list[bool] = []
+        host = SimpleNamespace(
+            dw_player=[SimpleNamespace(player=fake_player, videoframe=fake_vf)],
+            current_player=0,
+            update_project_zoom_pan_values=lambda *, immediate=True: updates.append(immediate),
+        )
+        MainWindow.player_clicked(host, 0, "Ctrl+WHEEL_UP")
+        assert (fake_player.video_pan_x, fake_player.video_pan_y) == (pytest.approx(0.1), pytest.approx(-0.2))
+        assert fake_player.video_zoom == pytest.approx(1.0 / 3.0)
+        assert updates == [False]
+
+        # At max zoom, further Ctrl+WHEEL_UP does not drift pan
+        fake_player.width, fake_player.height = 640, 480
+        fake_player.video_zoom = media_backend.MAX_VIDEO_ZOOM
+        fake_player.video_pan_x, fake_player.video_pan_y = 0.2, -0.1
+        MainWindow.player_clicked(host, 0, "Ctrl+WHEEL_UP")
+        assert fake_player.video_zoom == pytest.approx(media_backend.MAX_VIDEO_ZOOM)
+        assert (fake_player.video_pan_x, fake_player.video_pan_y) == (pytest.approx(0.2), pytest.approx(-0.1))
+    finally:
+        player.terminate()
+        canvas.deleteLater()
+        qapp.processEvents()
+
+
+def test_debounced_zoom_pan_persistence_coalesces_wheel_storm_and_flushes(qapp, monkeypatch):
+    """7+ rapid debounced zoom updates coalesce into one project_changed() call and flush cleanly on demand."""
+    from boris import video_operations
+    from boris.core import MainWindow
+
+    monkeypatch.setattr(video_operations, "display_zoom_level", lambda _w: None)
+    changed_calls: list[int] = []
+    fake_player = SimpleNamespace(video_zoom=0.0, video_pan_x=0.0, video_pan_y=0.0)
+    host = SimpleNamespace(
+        dw_player=[SimpleNamespace(player=fake_player)],
+        current_player=0,
+        observationId="obs1",
+        pj={cfg.OBSERVATIONS: {"obs1": {cfg.MEDIA_INFO: {}}}},
+        _zoom_persist_timer=None,
+        _pending_zoom_pan_change=False,
+        project_changed=lambda: changed_calls.append(1),
+    )
+    host.flush_pending_zoom_pan_change = lambda: MainWindow.flush_pending_zoom_pan_change(host)
+
+    # 8 rapid wheel ticks -> in-memory metadata updated immediately, 0 project_changed calls yet
+    for step in range(1, 9):
+        fake_player.video_zoom = step * 0.25
+        fake_player.video_pan_x = step * 0.01
+        MainWindow.update_project_zoom_pan_values(host, immediate=False)
+
+    assert host.pj[cfg.OBSERVATIONS]["obs1"][cfg.MEDIA_INFO][cfg.ZOOM_LEVEL]["1"] == pytest.approx(2**2.0)
+    assert host.pj[cfg.OBSERVATIONS]["obs1"][cfg.MEDIA_INFO][cfg.PAN_X]["1"] == pytest.approx(0.08)
+    assert len(changed_calls) == 0
+
+    # Wait for 450 ms single-shot debounce timer -> exactly 1 project_changed call
+    assert _spin_until(qapp, lambda: len(changed_calls) == 1, timeout=1.5)
+    assert host._pending_zoom_pan_change is False
+
+    # Explicit flush fires immediately and prevents duplicate timer firing
+    fake_player.video_zoom = 0.5
+    MainWindow.update_project_zoom_pan_values(host, immediate=False)
+    assert len(changed_calls) == 1
+    MainWindow.flush_pending_zoom_pan_change(host)
+    assert len(changed_calls) == 2
+    assert host._zoom_persist_timer.isActive() is False
+
+    # immediate=True (default) persists immediately and cancels pending timer
+    MainWindow.update_project_zoom_pan_values(host, immediate=False)
+    MainWindow.update_project_zoom_pan_values(host)
+    assert len(changed_calls) == 3
+    assert host._zoom_persist_timer.isActive() is False
+
+
+def test_close_observation_flushes_pending_zoom_pan_change_on_real_mainwindow(qapp, tmp_path, monkeypatch):
+    """F2: close_observation flushes debounced zoom/pan changes before close_observation_tools resets playback sync."""
+    import copy
+
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    from boris import core, observation_operations
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path))
+    monkeypatch.setattr(observation_operations.time, "sleep", lambda _s: None)
+    pj = copy.deepcopy(cfg.EMPTY_PROJECT)
+    pj["project_format_version"] = cfg.project_format_version
+    pj[cfg.OBSERVATIONS]["obs1"] = {
+        cfg.FILE: {str(i): ([str(GEESE_MP4)] if i == 1 else []) for i in range(1, 9)},
+        cfg.TYPE: cfg.MEDIA,
+        "date": "2026-01-01T00:00:00",
+        cfg.DESCRIPTION: "",
+        cfg.TIME_OFFSET: dec("0.000"),
+        cfg.EVENTS: [],
+        cfg.OBSERVATION_TIME_INTERVAL: [0, 0],
+        cfg.INDEPENDENT_VARIABLES: {},
+        cfg.MEDIA_INFO: {
+            cfg.LENGTH: {str(GEESE_MP4): 61.92},
+            cfg.FPS: {str(GEESE_MP4): 25.0},
+            cfg.HAS_VIDEO: {str(GEESE_MP4): True},
+            cfg.HAS_AUDIO: {str(GEESE_MP4): True},
+            cfg.MEDIA_INFO_OFFSET: {"1": 0.0},
+            cfg.PLAYER_PLOT_DISPLAY: {str(GEESE_MP4): cfg.NOTHING},
+        },
+    }
+
+    win = core.MainWindow("")
+    try:
+        win.load_project(str(tmp_path / "zoom_flush.boris"), False, pj)
+        assert observation_operations.load_observation(win, "obs1", cfg.OBS_START) == ""
+        win.projectChanged = False
+        win.dw_player[0].player.set_video_transform(zoom=1.0, pan_x=0.1, pan_y=-0.1)
+        win.update_project_zoom_pan_values(immediate=False)
+        assert win.projectChanged is False
+        assert win._pending_zoom_pan_change is True
+
+        assert observation_operations.close_observation(win, check_unpaired=False) is True
+        assert win.projectChanged is True
+        assert win._pending_zoom_pan_change is False
+        assert win._zoom_persist_timer is not None and win._zoom_persist_timer.isActive() is False
+    finally:
+        for timer_name in ("automaticBackupTimer", "live_timer", "plot_timer", "_zoom_persist_timer"):
+            if (t := getattr(win, timer_name, None)) is not None:
+                t.stop()
+        if (stage := getattr(win, "studio_stage", None)) is not None:
+            stage._save_age_timer.stop()
+            stage.cancel_audio_loader()
+            stage.release_players()
+        if (cb := getattr(win, "_disconnect_theme_cb", None)) is not None:
+            cb()
+            win._disconnect_theme_cb = None
+        win.detach_event_store()
+        if getattr(win, "persistence", None) is not None:
+            win.persistence.shutdown()
+        win.hide()
+        win.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        qapp.processEvents()
+
+
+def test_confirm_no_focal_subject_suppresses_repeats_and_respects_dont_ask(monkeypatch):
+    """NO blocks and repeats; YES suppresses for current observation only; 'Yes, don't ask again' disables config."""
+    from boris import dialog
+    from boris.core import MainWindow
+
+    answers: list[str] = []
+    prompts: list[tuple] = []
+
+    def _fake_dialog(_title, text, buttons):
+        prompts.append((text, buttons))
+        return answers.pop(0)
+
+    monkeypatch.setattr(dialog, "MessageDialog", _fake_dialog)
+
+    paused = [False]
+    host = SimpleNamespace(
+        currentSubject="",
+        observationId="obs1",
+        playerType=cfg.MEDIA,
+        pj={cfg.OBSERVATIONS: {"obs1": {cfg.TYPE: cfg.MEDIA}, "obs2": {cfg.TYPE: cfg.MEDIA}}},
+        config_param={"alert_if_no_focal_subject": True},
+        _no_focal_confirmed_obs="",
+        is_playing=lambda: not paused[0],
+        pause_video=lambda: paused.__setitem__(0, True),
+        play_video=lambda: paused.__setitem__(0, False),
+    )
+
+    # NO, None, and "" return False and keep prompting on next call
+    answers.extend([cfg.NO, None, "", cfg.YES])
+    assert MainWindow._confirm_no_focal_subject(host) is False
+    assert paused[0] is False  # playback resumed
+    assert MainWindow._confirm_no_focal_subject(host) is False
+    assert MainWindow._confirm_no_focal_subject(host) is False
+    assert host._no_focal_confirmed_obs == ""
+    assert len(prompts) == 3
+
+    # YES returns True and suppresses further prompts in obs1
+    assert MainWindow._confirm_no_focal_subject(host) is True
+    assert MainWindow._confirm_no_focal_subject(host) is True
+    assert len(prompts) == 4
+
+    # Switching to obs2 prompts again; "Yes, don't ask again" disables preference globally
+    host.observationId = "obs2"
+    answers.append("Yes, don't ask again")
+    assert MainWindow._confirm_no_focal_subject(host) is True
+    assert host.config_param["alert_if_no_focal_subject"] is False
+    assert len(prompts) == 5
+
+    host.observationId = "obs1"
+    host._no_focal_confirmed_obs = ""
+    assert MainWindow._confirm_no_focal_subject(host) is True
+    assert len(prompts) == 5

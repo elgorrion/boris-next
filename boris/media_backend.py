@@ -4,9 +4,30 @@
 
 from __future__ import annotations
 
+import math
 import os
+import sys
 from pathlib import Path
 from typing import Any
+
+MIN_VIDEO_ZOOM = math.log2(0.1)
+MAX_VIDEO_ZOOM = math.log2(12.0)
+MAX_VIDEO_PAN = 4.0
+
+
+def clamp_video_zoom(value: float) -> float:
+    return max(MIN_VIDEO_ZOOM, min(MAX_VIDEO_ZOOM, float(value)))
+
+
+def clamp_video_pan(value: float) -> float:
+    return max(-MAX_VIDEO_PAN, min(MAX_VIDEO_PAN, float(value)))
+
+
+def configure_qt_multimedia_env() -> None:
+    """Disable Windows D3D11va hwdec by default so QVideoSink.toImage() avoids GPU->CPU readback stalls."""
+    if sys.platform.startswith("win"):
+        # On Windows, setting an env var to "" unsets it; "," yields an empty HW decoder list without warnings.
+        os.environ.setdefault("QT_FFMPEG_DECODING_HW_DEVICE_TYPES", ",")
 
 
 def ensure_misc_on_path() -> Path:

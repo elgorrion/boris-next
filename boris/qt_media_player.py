@@ -19,6 +19,7 @@ from PySide6.QtMultimedia import QAudioOutput, QMediaMetaData, QMediaPlayer, QVi
 from PySide6.QtWidgets import QWidget
 
 from . import config as cfg
+from . import media_backend
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +27,8 @@ WHEEL_STEP = 120
 GEOMETRIC_POINT_RADIUS = 6.0
 DEFAULT_FPS = 25.0
 RING_BUFFER_SIZE = 24
+FAST_PLAYBACK_SPEED = 1.25
+FAST_FRAME_INTERVAL_S = 1.0 / 30.0
 
 
 def compute_video_viewport(
@@ -247,11 +250,11 @@ class QtVideoCanvas(QWidget):
         self, *, zoom: float | None = None, pan_x: float | None = None, pan_y: float | None = None, rotate: int | None = None
     ) -> None:
         if zoom is not None:
-            self._video_zoom = float(zoom)
+            self._video_zoom = media_backend.clamp_video_zoom(zoom)
         if pan_x is not None:
-            self._video_pan_x = float(pan_x)
+            self._video_pan_x = media_backend.clamp_video_pan(pan_x)
         if pan_y is not None:
-            self._video_pan_y = float(pan_y)
+            self._video_pan_y = media_backend.clamp_video_pan(pan_y)
         if rotate is not None:
             self._video_rotate = int(rotate) % 360
         self.update()
@@ -326,7 +329,8 @@ class QtVideoCanvas(QWidget):
                 viewport, _, _ = self.video_viewport()
                 if viewport.width() > 0 and viewport.height() > 0:
                     painter.save()
-                    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                    if bool(self._player_prop("pause", True)) or float(self._player_prop("speed", 1.0)) <= FAST_PLAYBACK_SPEED:
+                        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
                     rot = int(self._player_prop("video_rotate", self._video_rotate) or 0) % 360
                     if rot:
                         painter.translate(viewport.center())
@@ -334,7 +338,13 @@ class QtVideoCanvas(QWidget):
                         dw, dh = (viewport.height(), viewport.width()) if rot in (90, 270) else (viewport.width(), viewport.height())
                         painter.drawImage(QRectF(-dw / 2.0, -dh / 2.0, dw, dh), self._image)
                     else:
-                        painter.drawImage(viewport, self._image)
+                        widget_rect = QRectF(self.rect())
+                        if widget_rect.contains(viewport):
+                            painter.drawImage(viewport, self._image)
+                        elif not (clip := viewport.intersected(widget_rect)).isEmpty():
+                            sx, sy = self._image.width() / viewport.width(), self._image.height() / viewport.height()
+                            src = QRectF((clip.x() - viewport.x()) * sx, (clip.y() - viewport.y()) * sy, clip.width() * sx, clip.height() * sy)
+                            painter.drawImage(clip, self._image, src)
                     painter.restore()
 
             if self._image_overlays:
@@ -452,9 +462,9 @@ def _transform_prop(attr: str, kwarg: str, coerce: Callable[[Any], Any]) -> prop
 class QtMediaPlayerAdapter(QObject):
     """QtMultimedia QMediaPlayer adapter implementing BORIS's complete playback contract."""
 
-    video_zoom = _transform_prop("_video_zoom", "zoom", float)
-    video_pan_x = _transform_prop("_video_pan_x", "pan_x", float)
-    video_pan_y = _transform_prop("_video_pan_y", "pan_y", float)
+    video_zoom = _transform_prop("_video_zoom", "zoom", media_backend.clamp_video_zoom)
+    video_pan_x = _transform_prop("_video_pan_x", "pan_x", media_backend.clamp_video_pan)
+    video_pan_y = _transform_prop("_video_pan_y", "pan_y", media_backend.clamp_video_pan)
     video_rotate = _transform_prop("_video_rotate", "rotate", lambda v: int(v) % 360)
 
     def __init__(self, canvas: QtVideoCanvas | None = None, parent: QObject | None = None) -> None:
@@ -463,6 +473,7 @@ class QtMediaPlayerAdapter(QObject):
         if canvas is not None:
             canvas.player = self
 
+        media_backend.configure_qt_multimedia_env()
         self._player = QMediaPlayer(self)
         self._video_sink = QVideoSink(self)
         self._player.setVideoSink(self._video_sink)
@@ -511,6 +522,8 @@ class QtMediaPlayerAdapter(QObject):
         self._frame_ring: deque[tuple[float, QImage]] = deque(maxlen=RING_BUFFER_SIZE)
         self._ring_cursor: int | None = None
         self._ring_suppress_pts: float | None = None
+        self._pending_frame: QVideoFrame | None = None
+        self._last_frame_convert_ts: float = 0.0
 
         self._video_sink.videoFrameChanged.connect(self._on_video_frame)
         self._player.positionChanged.connect(self._on_position_changed)
@@ -520,6 +533,21 @@ class QtMediaPlayerAdapter(QObject):
         self._player.playbackRateChanged.connect(self._on_playback_rate_changed)
         self._player.metaDataChanged.connect(self._refresh_metadata)
         self._player.errorOccurred.connect(self._on_error)
+
+    def set_video_transform(
+        self, *, zoom: float | None = None, pan_x: float | None = None, pan_y: float | None = None, rotate: int | None = None
+    ) -> None:
+        kwargs: dict[str, Any] = {}
+        if zoom is not None:
+            self._video_zoom = kwargs["zoom"] = media_backend.clamp_video_zoom(zoom)
+        if pan_x is not None:
+            self._video_pan_x = kwargs["pan_x"] = media_backend.clamp_video_pan(pan_x)
+        if pan_y is not None:
+            self._video_pan_y = kwargs["pan_y"] = media_backend.clamp_video_pan(pan_y)
+        if rotate is not None:
+            self._video_rotate = kwargs["rotate"] = int(rotate) % 360
+        if self._canvas is not None and kwargs:
+            self._canvas.set_video_transform(**kwargs)
 
     # --- Observer & key binding API ---
 
@@ -566,7 +594,8 @@ class QtMediaPlayerAdapter(QObject):
     def _clear_media_state(self, *, clear_pending_seek: bool = True) -> None:
         self._media_loaded = self._has_current_frame = False
         self._frame_ring.clear()
-        self._ring_cursor = self._ring_suppress_pts = None
+        self._ring_cursor = self._ring_suppress_pts = self._pending_frame = None
+        self._last_frame_convert_ts = 0.0
         self._displayed_pts_s = self._back_step_ceiling = None
         self._duration = self._fps = self._video_format = self._audio_bitrate = None
         self._width = self._height = 0
@@ -618,6 +647,32 @@ class QtMediaPlayerAdapter(QObject):
             or self._player.error() != QMediaPlayer.Error.NoError
         ):
             return
+        now = time.monotonic()
+        if (
+            not self._paused
+            and self._speed > FAST_PLAYBACK_SPEED
+            and self._has_current_frame
+            and self._back_step_ceiling is None
+            and now - self._last_frame_convert_ts < FAST_FRAME_INTERVAL_S
+        ):
+            self._pending_frame = frame
+            return
+        self._pending_frame = None
+        self._last_frame_convert_ts = now
+        self._consume_video_frame(frame)
+
+    def _flush_pending_frame(self) -> None:
+        frame = self._pending_frame
+        self._pending_frame = None
+        if frame is None or self._terminated or not frame.isValid():
+            return
+        start_us = frame.startTime()
+        if start_us >= 0 and self._displayed_pts_s is not None and (start_us / 1_000_000.0) <= self._displayed_pts_s + 1e-6:
+            return
+        self._last_frame_convert_ts = time.monotonic()
+        self._consume_video_frame(frame)
+
+    def _consume_video_frame(self, frame: QVideoFrame) -> None:
         img = frame.toImage()
         if img.isNull():
             return
@@ -642,17 +697,18 @@ class QtMediaPlayerAdapter(QObject):
 
         self._width, self._height = img.width(), img.height()
         self._video_format = self._video_format or "video"
-        max_gap = max(0.25, 3.0 * self._frame_duration_s())
-        if self._frame_ring:
-            last_pts = self._frame_ring[-1][0]
-            if abs(pts_s - last_pts) <= 1e-4:
-                self._frame_ring[-1] = (pts_s, img)
+        if self._speed <= FAST_PLAYBACK_SPEED:
+            max_gap = max(0.25, 3.0 * self._frame_duration_s())
+            if self._frame_ring:
+                last_pts = self._frame_ring[-1][0]
+                if abs(pts_s - last_pts) <= 1e-4:
+                    self._frame_ring[-1] = (pts_s, img)
+                else:
+                    if abs(pts_s - last_pts) > max_gap or pts_s < last_pts:
+                        self._frame_ring.clear()
+                    self._frame_ring.append((pts_s, img))
             else:
-                if abs(pts_s - last_pts) > max_gap or pts_s < last_pts:
-                    self._frame_ring.clear()
                 self._frame_ring.append((pts_s, img))
-        else:
-            self._frame_ring.append((pts_s, img))
 
         self._has_current_frame = True
         self._displayed_pts_s = pts_s
@@ -715,6 +771,7 @@ class QtMediaPlayerAdapter(QObject):
                 self._load_playlist_index(self._playlist_pos + 1, auto_play=True)
                 return
             self._eof_reached = self._core_idle = self._paused = True
+            self._flush_pending_frame()
             self._notify("eof-reached", True)
             self._notify("core-idle", True)
             self._notify("pause", True)
@@ -722,6 +779,9 @@ class QtMediaPlayerAdapter(QObject):
     def _on_playback_rate_changed(self, rate: float) -> None:
         if not self._terminated:
             self._speed = float(rate)
+            if self._speed > FAST_PLAYBACK_SPEED:
+                self._frame_ring.clear()
+                self._ring_cursor = self._ring_suppress_pts = None
             self._notify("speed", self._speed)
 
     # --- Properties ---
@@ -736,6 +796,9 @@ class QtMediaPlayerAdapter(QObject):
             self._paused = True
             if self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
                 self._player.pause()
+            self._flush_pending_frame()
+            if self._canvas is not None:
+                self._canvas.update()
             self._notify("pause", True)
             return
         self._paused = self._eof_reached = self._core_idle = False
@@ -775,6 +838,9 @@ class QtMediaPlayerAdapter(QObject):
     @speed.setter
     def speed(self, value: float) -> None:
         self._speed = max(0.05, float(value))
+        if self._speed > FAST_PLAYBACK_SPEED:
+            self._frame_ring.clear()
+            self._ring_cursor = self._ring_suppress_pts = None
         self._player.setPlaybackRate(self._speed)
         self._notify("speed", self._speed)
 
@@ -926,9 +992,8 @@ class QtMediaPlayerAdapter(QObject):
 
     def seek(self, seconds: float, reference: str = "absolute", precision: str = "exact") -> None:
         self._frame_ring.clear()
-        self._ring_cursor = self._ring_suppress_pts = None
-        self._back_step_ceiling = None
-        self._displayed_pts_s = None
+        self._ring_cursor = self._ring_suppress_pts = self._pending_frame = self._back_step_ceiling = self._displayed_pts_s = None
+        self._last_frame_convert_ts = 0.0
         self._eof_reached = self._core_idle = False
         status = self._player.mediaStatus()
         is_loaded = self._media_loaded and status in (
@@ -1086,7 +1151,7 @@ class QtMediaPlayerAdapter(QObject):
             self._player.stop()
             self._paused = self._core_idle = True
             self._eof_reached = False
-            self._last_seek_s = self._pending_seek_ms = self._back_step_ceiling = None
+            self._last_seek_s = self._pending_seek_ms = self._back_step_ceiling = self._pending_frame = None
 
     def terminate(self) -> None:
         if self._terminated:
@@ -1109,6 +1174,7 @@ class QtMediaPlayerAdapter(QObject):
             self._player.setSource(QUrl())
             self._player.setVideoSink(None)
             self._player.setAudioOutput(None)
+        self._pending_frame = None
         self._frame_ring.clear()
         self._observers.clear()
         self._key_bindings.clear()

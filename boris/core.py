@@ -183,6 +183,7 @@ def bootstrap(argv=None):
         sys.exit(0)
 
     media_backend.ensure_misc_on_path()
+    media_backend.configure_qt_multimedia_env()
     package_dir = str(Path(__file__).resolve().parent)
     if package_dir not in sys.path:
         sys.path.insert(0, package_dir)
@@ -371,6 +372,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._in_mpv_timer_out: bool = False
         self._last_geom_frame: tuple | None = None
         self._async_task_id: int = 0
+        self._zoom_persist_timer: QTimer | None = None
+        self._pending_zoom_pan_change: bool = False
+        self._no_focal_confirmed_obs: str = ""
 
         self.tv_events.setItemDelegate(events_cursor.StyledItemDelegateTriangle(self.events_current_row, self.tv_events))
 
@@ -1189,6 +1193,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._pending_seek_retry_scheduled.clear()
         self._applied_master_seek = None
         self._last_geom_frame = None
+        if (timer := getattr(self, "_zoom_persist_timer", None)) is not None:
+            timer.stop()
+        self._pending_zoom_pan_change = False
 
     def _apply_pending_playlist_seek(self, player: int, *, from_retry: bool = False) -> float | None:
         pending = self._pending_playlist_seek.get(player)
@@ -1897,97 +1904,53 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """
 
         def get_pan_for_zoom_in_clicked_coordinates(player, videoframe, zoom, pan_x, pan_y, new_zoom):
-            """
-            returns the pan (pan_x, pan_y) necessary to zoom in or zoom out in the clicked coordinates
-            actual zoom is 2**zoom
-            """
-            # video width and height
-            vw = player.width
-            vh = player.height
-
-            # dockable window width and height
-            dw = videoframe.size().width()
-            dh = videoframe.size().height()
-
-            # click coordinates in dialog reference frame
-            dx = self.dw_player[player_id].player.mouse_pos["x"]
-            dy = self.dw_player[player_id].player.mouse_pos["y"]
-
-            # convert to float for operations
-            vw = float(vw)
-            vh = float(vh)
-            dw = float(dw)
-            dh = float(dh)
-            dx = float(dx)
-            dy = float(dy)
-
-            if dw / dh >= vw / vh:  # vertical black lanes
-                dialog_to_video_ratio = dh / vh
-            else:  # horizontal black lanes
-                dialog_to_video_ratio = dw / vw
-
-            # clicked coordinates in video reference frame for the current zoom/pan
+            """Return pan (pan_x, pan_y) keeping the clicked video point fixed across zoom changes."""
+            vw, vh = float(player.width or 0), float(player.height or 0)
+            dw, dh = float(videoframe.size().width()), float(videoframe.size().height())
+            if vw <= 0 or vh <= 0 or dw <= 0 or dh <= 0:
+                return pan_x, pan_y
+            dx = float(self.dw_player[player_id].player.mouse_pos["x"])
+            dy = float(self.dw_player[player_id].player.mouse_pos["y"])
+            ratio = (dh / vh) if (dw / dh >= vw / vh) else (dw / vw)
             actual_zoom = 2**zoom
-            vx = (dx - dw / 2) / dialog_to_video_ratio / actual_zoom - pan_x * vw + vw / 2
-            vy = (dy - dh / 2) / dialog_to_video_ratio / actual_zoom - pan_y * vh + vh / 2
-
-            # new pan to zoom in or out in the clicked coordinates
+            vx = (dx - dw / 2) / ratio / actual_zoom - pan_x * vw + vw / 2
+            vy = (dy - dh / 2) / ratio / actual_zoom - pan_y * vh + vh / 2
             actual_zoom = 2**new_zoom
-            pan_x = ((dx - dw / 2) / dialog_to_video_ratio / actual_zoom - vx + vw / 2) / vw
-            pan_y = ((dy - dh / 2) / dialog_to_video_ratio / actual_zoom - vy + vh / 2) / vh
-
-            return pan_x, pan_y
+            return (
+                ((dx - dw / 2) / ratio / actual_zoom - vx + vw / 2) / vw,
+                ((dy - dh / 2) / ratio / actual_zoom - vy + vh / 2) / vh,
+            )
 
         def get_current_pan_and_zoom():
-            # CURRENT PAN/ZOOM
-            pan_x = self.dw_player[player_id].player.video_pan_x
-            pan_y = self.dw_player[player_id].player.video_pan_y
-            zoom = self.dw_player[player_id].player.video_zoom
-            return pan_x, pan_y, zoom
+            player = self.dw_player[player_id].player
+            return player.video_pan_x, player.video_pan_y, player.video_zoom
 
         def set_and_update_pan_and_zoom(pan_x, pan_y, zoom):
-            # SET
-            self.dw_player[player_id].player.video_pan_x = pan_x
-            self.dw_player[player_id].player.video_pan_y = pan_y
-            self.dw_player[player_id].player.video_zoom = zoom
-            # UPDATE
-            self.update_project_zoom_pan_values()
+            player = self.dw_player[player_id].player
+            zoom = media_backend.clamp_video_zoom(zoom)
+            pan_x = media_backend.clamp_video_pan(pan_x)
+            pan_y = media_backend.clamp_video_pan(pan_y)
+            if hasattr(player, "set_video_transform"):
+                player.set_video_transform(zoom=zoom, pan_x=pan_x, pan_y=pan_y)
+            else:
+                player.video_pan_x = pan_x
+                player.video_pan_y = pan_y
+                player.video_zoom = zoom
+            self.update_project_zoom_pan_values(immediate=False)
 
         def do_zoom_in_clicked_coords(zoom_increment):
-            """
-            The video is zoomed at the clicked coords X 2**zoom_increment
-            eg.
-                zoom_increment=+1 -> zoom in,  x 2
-                zoom_increment=-1 -> zoom out,  x (1/2)
-
-            """
-            # CURRENT PAN/ZOOM
             pan_x, pan_y, zoom = get_current_pan_and_zoom()
-            # NEW ZOOM (ZOOM IN by a factor of 2)
-            new_zoom = zoom + zoom_increment
-            # COMPUTE NEW PAN
+            new_zoom = media_backend.clamp_video_zoom(zoom + zoom_increment)
+            if new_zoom == zoom:
+                return
             new_pan_x, new_pan_y = get_pan_for_zoom_in_clicked_coordinates(
                 self.dw_player[player_id].player, self.dw_player[player_id].videoframe, zoom, pan_x, pan_y, new_zoom
             )
-            # SET NEW VALUES AND UPDATE
             set_and_update_pan_and_zoom(new_pan_x, new_pan_y, new_zoom)
 
         def do_pan_in_clicked_coords(pan_x_increment, pan_y_increment):
-            """
-            The video is panned at the clicked coords
-            pan_x and pan_y are relative to width and height
-            eg.
-                pan_x_increment=0.01 -> pan to the right 1% of video_width
-            """
-            # CURRENT PAN/ZOOM
             pan_x, pan_y, zoom = get_current_pan_and_zoom()
-
-            new_pan_x = pan_x + pan_x_increment
-            new_pan_y = pan_y + pan_y_increment
-            new_zoom = zoom
-
-            # SET NEW VALUES AND UPDATE
-            set_and_update_pan_and_zoom(new_pan_x, new_pan_y, new_zoom)
+            set_and_update_pan_and_zoom(pan_x + pan_x_increment, pan_y + pan_y_increment, zoom)
 
         if cmd == "MBTN_LEFT":
             logger.debug(f"set player #{player_id} active")
@@ -2685,6 +2648,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self._active_probe_queues.clear()
 
     def _flush_or_confirm_unsaved(self, prompt: str = "What to do about the current unsaved project?") -> bool:
+        self.flush_pending_zoom_pan_change()
         if self.projectChanged:
             response = dialog.MessageDialog(cfg.programName, prompt, (cfg.SAVE, cfg.DISCARD, cfg.CANCEL))
             if response == cfg.SAVE:
@@ -3019,6 +2983,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         Save project to JSON/.boris.gz file via revision-tracked background atomic QSaveFile.
         """
         logger.debug(f"init save_project_json function {project_file_name}")
+        self.flush_pending_zoom_pan_change()
 
         if self.save_project_json_started:
             logger.warning("Function save_project_json already launched")
@@ -3388,6 +3353,31 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     def no_observation(self):
         QMessageBox.warning(self, cfg.programName, "There is no current observation")
 
+    def _confirm_no_focal_subject(self) -> bool:
+        if (
+            self.currentSubject
+            or not self.config_param.get("alert_if_no_focal_subject", False)
+            or getattr(self, "_no_focal_confirmed_obs", "") == self.observationId
+        ):
+            return True
+        is_media = self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.MEDIA and self.playerType == cfg.MEDIA
+        was_playing = is_media and self.is_playing()
+        if was_playing:
+            self.pause_video()
+        response = dialog.MessageDialog(
+            cfg.programName,
+            "The focal subject is not defined. Do you want to continue?\nUse Preferences menu option to modify this behaviour.",
+            (cfg.YES, "Yes, don't ask again", cfg.NO),
+        )
+        if was_playing:
+            self.play_video()
+        if response not in (cfg.YES, "Yes, don't ask again"):
+            return False
+        if response == "Yes, don't ask again":
+            self.config_param["alert_if_no_focal_subject"] = False
+        self._no_focal_confirmed_obs = self.observationId
+        return True
+
     def twEthogram_doubleClicked(self):
         """
         add event by double-clicking the ethogram list
@@ -3404,20 +3394,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             return
 
         if self.twEthogram.selectedIndexes():
-            if not self.currentSubject and self.config_param.get("alert_if_no_focal_subject", False):
-                was_playing = False
-                if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.MEDIA and self.playerType == cfg.MEDIA and self.is_playing():
-                    was_playing = True
-                    self.pause_video()
-                response = dialog.MessageDialog(
-                    cfg.programName,
-                    ("The focal subject is not defined. Do you want to continue?\nUse Preferences menu option to modify this behaviour."),
-                    (cfg.YES, cfg.NO),
-                )
-                if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.MEDIA and was_playing:
-                    self.play_video()
-                if response == cfg.NO:
-                    return
+            if not self._confirm_no_focal_subject():
+                return
 
             ethogram_row = self.twEthogram.selectedIndexes()[0].row()
             code = self.twEthogram.item(ethogram_row, 1).text()
@@ -3852,17 +3830,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             current_media_duration = player0.duration
             self.mediaTotalLength = current_media_duration
 
-            subject_idx = self.subject_name_index[self.currentSubject] if self.currentSubject else ""
-            self.currentStates = util.get_current_states_modifiers_by_subject(
-                self.state_behaviors_codes,
-                obs[cfg.EVENTS],
-                dict(self.pj[cfg.SUBJECTS], **{"": {"name": ""}}),
-                currentTimeOffset,
-                include_modifiers=True,
-            )
-            self.lbCurrentStates.setText(theme.format_state_badges_html(self.currentStates[subject_idx], getattr(self, "_active_theme", None)))
-            self.show_current_states_in_subjects_table()
-
             current_playlist_index, current_media_path_ = self.current_media_path(player=0)
             current_media_name = Path(current_media_path_).name if current_media_path_ else ""
             prev_playlist_index = self.mem_playlist_index
@@ -3894,6 +3861,16 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 self.video_slider.setValue(round(current_media_time_pos / current_media_duration * (cfg.SLIDER_MAXIMUM - 1)))
 
             if self._observer_coalescer.should_update_status(now, force=force or paused_pos_changed):
+                subject_idx = self.subject_name_index[self.currentSubject] if self.currentSubject else ""
+                self.currentStates = util.get_current_states_modifiers_by_subject(
+                    self.state_behaviors_codes,
+                    obs[cfg.EVENTS],
+                    dict(self.pj[cfg.SUBJECTS], **{"": {"name": ""}}),
+                    currentTimeOffset,
+                    include_modifiers=True,
+                )
+                self.lbCurrentStates.setText(theme.format_state_badges_html(self.currentStates[subject_idx], getattr(self, "_active_theme", None)))
+                self.show_current_states_in_subjects_table()
                 display_media = "Masked" if getattr(self, "blind_mode_enabled", False) else current_media_name
                 self.dw_player[0].setWindowTitle(f"Player #{1} ({display_media})")
                 frame_idx = self.get_frame_index()
@@ -4341,29 +4318,42 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         else:
             return False
 
-    def update_project_zoom_pan_values(self):
-        """
-        update values of video zoom and video pan in project
-        """
-        if not self.dw_player:
+    def flush_pending_zoom_pan_change(self) -> None:
+        if (timer := getattr(self, "_zoom_persist_timer", None)) is not None:
+            timer.stop()
+        if getattr(self, "_pending_zoom_pan_change", False):
+            self._pending_zoom_pan_change = False
+            self.project_changed()
+
+    def update_project_zoom_pan_values(self, *, immediate: bool = True):
+        """Update video zoom/pan in project memory and persist immediately or after 450 ms debounce."""
+        if not self.dw_player or not self.observationId:
             return
         self.current_player = min(max(0, int(getattr(self, "current_player", 0))), len(self.dw_player) - 1)
+        mi = self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO]
         for k in (cfg.ZOOM_LEVEL, cfg.PAN_X, cfg.PAN_Y):
-            if k not in self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO]:
-                self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO][k] = {}
-
-        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO][cfg.ZOOM_LEVEL][str(self.current_player + 1)] = (
-            2 ** self.dw_player[self.current_player].player.video_zoom
-        )
-        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO][cfg.PAN_X][str(self.current_player + 1)] = self.dw_player[
-            self.current_player
-        ].player.video_pan_x
-        self.pj[cfg.OBSERVATIONS][self.observationId][cfg.MEDIA_INFO][cfg.PAN_Y][str(self.current_player + 1)] = self.dw_player[
-            self.current_player
-        ].player.video_pan_y
-
-        self.project_changed()
+            mi.setdefault(k, {})
+        player = self.dw_player[self.current_player].player
+        key = str(self.current_player + 1)
+        mi[cfg.ZOOM_LEVEL][key] = 2**player.video_zoom
+        mi[cfg.PAN_X][key] = player.video_pan_x
+        mi[cfg.PAN_Y][key] = player.video_pan_y
         video_operations.display_zoom_level(self)
+
+        if immediate:
+            if (timer := getattr(self, "_zoom_persist_timer", None)) is not None:
+                timer.stop()
+            self._pending_zoom_pan_change = False
+            self.project_changed()
+            return
+        self._pending_zoom_pan_change = True
+        timer = getattr(self, "_zoom_persist_timer", None)
+        if timer is None:
+            timer = QTimer(self if isinstance(self, QWidget) else None)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self.flush_pending_zoom_pan_change)
+            self._zoom_persist_timer = timer
+        timer.start(450)
 
     def keyPressEvent(self, event):
         """
@@ -4509,38 +4499,38 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.KeypadModifier,
             ):
                 self.current_player = min(max(0, int(getattr(self, "current_player", 0))), len(self.dw_player) - 1)
-                # video zoom
+                player = self.dw_player[self.current_player].player
                 if ek == Qt.Key.Key_0:  # no zoom Ctrl + 0
-                    self.dw_player[self.current_player].player.video_zoom = 0
-                    self.dw_player[self.current_player].player.video_pan_x = 0
-                    self.dw_player[self.current_player].player.video_pan_y = 0
+                    if hasattr(player, "set_video_transform"):
+                        player.set_video_transform(zoom=0.0, pan_x=0.0, pan_y=0.0)
+                    else:
+                        player.video_zoom = player.video_pan_x = player.video_pan_y = 0
                 zoom_step = 0.1
-                if ek == Qt.Key.Key_Plus or ek == Qt.Key.Key_PageUp:  # zoom in with minus key or PageUp key for Windows
-                    self.dw_player[self.current_player].player.video_zoom += zoom_step
-                if ek == Qt.Key.Key_Minus or ek == Qt.Key.Key_PageDown:  # zoom out with plus key or PageDown key for Windows
-                    self.dw_player[self.current_player].player.video_zoom -= zoom_step
-
-                # video pan
+                if ek in (Qt.Key.Key_Plus, Qt.Key.Key_PageUp):
+                    player.video_zoom = media_backend.clamp_video_zoom(player.video_zoom + zoom_step)
+                if ek in (Qt.Key.Key_Minus, Qt.Key.Key_PageDown):
+                    player.video_zoom = media_backend.clamp_video_zoom(player.video_zoom - zoom_step)
                 pan_step = 0.05
                 if ek == Qt.Key.Key_Left:
-                    self.dw_player[self.current_player].player.video_pan_x -= pan_step
+                    player.video_pan_x = media_backend.clamp_video_pan(player.video_pan_x - pan_step)
                 if ek == Qt.Key.Key_Right:
-                    self.dw_player[self.current_player].player.video_pan_x += pan_step
+                    player.video_pan_x = media_backend.clamp_video_pan(player.video_pan_x + pan_step)
                 if ek == Qt.Key.Key_Up:
-                    self.dw_player[self.current_player].player.video_pan_y -= pan_step
+                    player.video_pan_y = media_backend.clamp_video_pan(player.video_pan_y - pan_step)
                 if ek == Qt.Key.Key_Down:
-                    self.dw_player[self.current_player].player.video_pan_y += pan_step
-
+                    player.video_pan_y = media_backend.clamp_video_pan(player.video_pan_y + pan_step)
                 if ek in (
                     Qt.Key.Key_0,
                     Qt.Key.Key_Plus,
                     Qt.Key.Key_Minus,
+                    Qt.Key.Key_PageUp,
+                    Qt.Key.Key_PageDown,
                     Qt.Key.Key_Left,
                     Qt.Key.Key_Right,
                     Qt.Key.Key_Up,
                     Qt.Key.Key_Down,
                 ):
-                    self.update_project_zoom_pan_values()
+                    self.update_project_zoom_pan_values(immediate=False)
 
         if self.playerType in (cfg.MEDIA, cfg.IMAGES):
             no_mod = not has_non_shift_modifier and not (modifiers & Qt.KeyboardModifier.ShiftModifier)
@@ -4759,25 +4749,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.play_video()
 
         if behavior_idx is not None:
-            # check if focal subject is defined
-            if not self.currentSubject and self.config_param["alert_if_no_focal_subject"]:
-                if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.MEDIA:
-                    if self.playerType == cfg.MEDIA:
-                        if self.is_playing():
-                            flagPlayerPlaying = True
-                            self.pause_video()
-
-                response = dialog.MessageDialog(
-                    cfg.programName,
-                    ("The focal subject is not defined. Do you want to continue?\nUse Preferences menu option to modify this behaviour."),
-                    (cfg.YES, cfg.NO),
-                )
-
-                if self.pj[cfg.OBSERVATIONS][self.observationId][cfg.TYPE] == cfg.MEDIA and flagPlayerPlaying:
-                    self.play_video()
-
-                if response == cfg.NO:
-                    return
+            if not self._confirm_no_focal_subject():
+                return
 
             event = self.full_event(behavior_idx)
 
@@ -5174,6 +5147,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         if self.observationId:
             observation_operations.close_observation(self, check_unpaired=False)
+        if (timer := getattr(self, "_zoom_persist_timer", None)) is not None:
+            timer.stop()
+        self._pending_zoom_pan_change = False
 
         self.persistence.shutdown()
 

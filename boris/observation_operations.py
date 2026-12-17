@@ -345,11 +345,15 @@ def close_observation(self, *, check_unpaired: bool = True) -> bool:
 
     logger.info("close tool window")
 
+    if hasattr(self, "flush_pending_zoom_pan_change"):
+        self.flush_pending_zoom_pan_change()
+
     self.close_observation_tools()
 
     if hasattr(self, "detach_event_store"):
         self.detach_event_store()
     self.observationId = ""
+    self._no_focal_confirmed_obs = ""
 
     # clear undo/redo history
     event_undo.reset_undo_stack(self)

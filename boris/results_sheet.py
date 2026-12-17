@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 ElGorrion
-"""Single-sheet 4-tab Results window: Check, Time budget, Reliability, and Tidy Long-Format Export."""
+"""Single-sheet 4-tab Results window: Check, Time budget, Reliability, and BORIS-standard Export."""
 
 from __future__ import annotations
 
@@ -42,6 +42,7 @@ from . import config as cfg
 from . import (
     db_functions,
     event_undo,
+    export_events,
     export_observation,
     irr,
     project_functions,
@@ -218,14 +219,7 @@ def diagnose_observations(
                 blocking.append({"severity": "Blocking", "obs_id": oid, "issue": "Unpaired state event(s)", "details": clean_msg})
             undef = sorted({ev[cfg.EVENT_BEHAVIOR_FIELD_IDX] for ev in events if ev[cfg.EVENT_BEHAVIOR_FIELD_IDX] not in defined_codes})
             if undef:
-                blocking.append(
-                    {
-                        "severity": "Blocking",
-                        "obs_id": oid,
-                        "issue": "Undefined behavior code(s)",
-                        "details": f"Referenced in events but missing from ethogram: {', '.join(undef)}",
-                    }
-                )
+                blocking.append({"severity": "Blocking", "obs_id": oid, "issue": "Undefined behavior code(s)", "details": f"Referenced in events but missing from ethogram: {', '.join(undef)}"})
             coded_codes.update(ev[cfg.EVENT_BEHAVIOR_FIELD_IDX] for ev in events)
 
         if obs.get(cfg.TYPE) == cfg.MEDIA:
@@ -233,26 +227,12 @@ def diagnose_observations(
                 for mp in flist or ():
                     resolved = project_functions.full_path(mp, project_file_name) if project_file_name else mp
                     if not (resolved and Path(resolved).is_file()) and not Path(mp).is_file():
-                        advisories.append(
-                            {
-                                "severity": "Advisory",
-                                "obs_id": oid,
-                                "issue": "Missing media file",
-                                "details": str(mp),
-                            }
-                        )
+                        advisories.append({"severity": "Advisory", "obs_id": oid, "issue": "Missing media file", "details": str(mp)})
 
     if obs_ids and defined_codes:
         never_coded = sorted(defined_codes - coded_codes)
         if never_coded:
-            advisories.append(
-                {
-                    "severity": "Advisory",
-                    "obs_id": "(All selected)",
-                    "issue": "Behaviors never coded",
-                    "details": ", ".join(never_coded),
-                }
-            )
+            advisories.append({"severity": "Advisory", "obs_id": "(All selected)", "issue": "Behaviors never coded", "details": ", ".join(never_coded)})
     return blocking, advisories
 
 
@@ -350,19 +330,7 @@ def compute_time_budget_table(
                 else:
                     pct = "-"
                 fmt = lambda v: f"{v:.3f}" if isinstance(v, float) else str(v).replace(" ()", "")
-                rows.append(
-                    prefix
-                    + [
-                        row["subject"],
-                        row["behavior"],
-                        fmt(row["modifiers"]),
-                        str(row["number"]),
-                        fmt(dur),
-                        fmt(row["duration_mean"]),
-                        fmt(row["duration_stdev"]),
-                        pct,
-                    ]
-                )
+                rows.append(prefix + [row["subject"], row["behavior"], fmt(row["modifiers"]), str(row["number"]), fmt(dur), fmt(row["duration_mean"]), fmt(row["duration_stdev"]), pct])
     return headers, rows, total_all
 
 
@@ -439,15 +407,7 @@ def compute_reliability_report(
                 p_b = (n11 + n01) / total if total else 0.0
                 p_e = p_a * p_b + (1.0 - p_a) * (1.0 - p_b)
                 bk = None if abs(1.0 - p_e) < 1e-12 else round((p_o - p_e) / (1.0 - p_e), 3)
-                per_behavior.append(
-                    {
-                        "behavior": b,
-                        "obs_a_bins": n11 + n10,
-                        "obs_b_bins": n11 + n01,
-                        "agreement_pct": round(p_o * 100.0, 1),
-                        "kappa": bk,
-                    }
-                )
+                per_behavior.append({"behavior": b, "obs_a_bins": n11 + n10, "obs_b_bins": n11 + n01, "agreement_pct": round(p_o * 100.0, 1), "kappa": bk})
     finally:
         db_conn.close()
 
@@ -466,16 +426,62 @@ def compute_reliability_report(
         f"across {len(subjects)} subject(s) ({', '.join(subjects)}) and {len(behaviors)} ethogram behavior(s), "
         f"{mod_phrase}. Overall time-unit Cohen's κ was {k_str} and Needleman-Wunsch sequence alignment identity was {nw_str}."
     )
-    return {
-        "kappa": kappa,
-        "kappa_text": _mask(kappa_txt),
-        "nw_identity": nw_id,
-        "nw_text": _mask(nw_txt),
-        "per_behavior": per_behavior,
-        "semantics": semantics,
-        "methods_text": methods_text,
-        "n_bins": n_bins,
-    }
+    return {"kappa": kappa, "kappa_text": _mask(kappa_txt), "nw_identity": nw_id, "nw_text": _mask(nw_txt), "per_behavior": per_behavior, "semantics": semantics, "methods_text": methods_text, "n_bins": n_bins}
+
+
+EXPORT_FMT_AGGREGATED = "aggregated"
+EXPORT_FMT_TIDY_LONG = "tidy_long"
+
+
+def build_boris_aggregated_export(
+    pj: dict[str, Any], obs_ids: list[str], *, obs_label_fn: Callable[[str], str] | None = None, mask_blind: bool = False
+) -> tuple[list[str], list[list[Any]], list[str]]:
+    """Build standard BORIS Aggregated events table matching upstream BORIS headers, order, and types."""
+    ethogram, observations = pj.get(cfg.ETHOGRAM) or {}, pj.get(cfg.OBSERVATIONS) or {}
+    label_fn = obs_label_fn or (lambda oid: oid)
+
+    valid_ids, skipped_unpaired = [], []
+    for oid in obs_ids:
+        if (obs := observations.get(oid)) is None:
+            continue
+        if _obs_has_unpaired(ethogram, obs):
+            skipped_unpaired.append(label_fn(oid))
+        else:
+            valid_ids.append(oid)
+
+    parameters = {cfg.SELECTED_SUBJECTS: _all_project_subjects(pj, valid_ids), cfg.SELECTED_BEHAVIORS: _all_project_behaviors(pj), "time": cfg.TIME_EVENTS}
+    tot_max_modifiers = max((export_observation.export_aggregated_events(pj, parameters, oid)[1] for oid in valid_ids), default=0)
+    headers = list(export_events._aggregated_fields_type(pj, tot_max_modifiers).keys())
+    if not valid_ids:
+        return headers, [], skipped_unpaired
+
+    start_idx, img_start_idx = headers.index("Start (s)"), headers.index("Image index start")
+    indep_labels = {str((iv or {}).get("label") or "") for iv in (pj.get(cfg.INDEPENDENT_VARIABLES) or {}).values() if (iv or {}).get("label")}
+    mask_always_cols = [i for i, h in enumerate(headers) if h in indep_labels]
+    mask_nonempty_cols = [i for i, h in enumerate(headers) if h in {"Description", "Source", "Media file name", "Image file path start", "Image file path stop"}]
+
+    rows: list[list[Any]] = []
+    for oid in valid_ids:
+        ds, _ = export_observation.export_aggregated_events(pj, parameters, oid, force_number_modifiers=tot_max_modifiers)
+        obs_rows = [list(r) for r in ds]
+        try:
+            sort_idx = start_idx if cfg.NA not in [r[start_idx] for r in obs_rows] else img_start_idx
+            obs_rows.sort(key=lambda r: float(r[sort_idx]))
+        except (ValueError, TypeError, IndexError):
+            pass
+
+        disp_oid = label_fn(oid)
+        for row in obs_rows:
+            row[0] = disp_oid
+            if mask_blind:
+                for idx in mask_always_cols:
+                    row[idx] = "Masked"
+                for idx in mask_nonempty_cols:
+                    if row[idx] not in ("", None, cfg.NA):
+                        row[idx] = "Masked"
+            rows.append(row)
+
+    return headers, rows, skipped_unpaired
 
 
 def build_tidy_long_export(
@@ -623,7 +629,7 @@ def build_tidy_long_export(
 
 
 def _copy_table_tsv(headers: list[str], rows: list[list[Any]]) -> str:
-    lines = ["\t".join(str(h) for h in headers)] + ["\t".join(str(c) for c in r) for r in rows]
+    lines = ["\t".join(str(h) for h in headers)] + ["\t".join("" if c is None else str(c) for c in r) for r in rows]
     tsv = "\n".join(lines)
     if (cb := QApplication.clipboard()) is not None:
         cb.setText(tsv)
@@ -633,33 +639,21 @@ def _copy_table_tsv(headers: list[str], rows: list[list[Any]]) -> str:
 class ResultsSheetDialog(QDialog):
     """Single-sheet 4-tab Results window (Check | Time budget | Reliability | Export)."""
 
-    def __init__(
-        self,
-        window,
-        *,
-        initial_tab: str = "time_budget",
-        by_category: bool = False,
-        current_only: bool = False,
-        parent: QWidget | None = None,
-    ) -> None:
+    def __init__(self, window, *, initial_tab: str = "time_budget", by_category: bool = False, current_only: bool = False, parent: QWidget | None = None) -> None:
         super().__init__(parent or window)
-        self._win = window
-        self.pj: dict[str, Any] = window.pj
-        self._by_category_init = by_category
-        self._current_only = current_only
+        self._win, self.pj = window, window.pj
+        self._by_category_init, self._current_only = by_category, current_only
         self._excluded_behaviors: set[str] = set()
         self._last_check_data: tuple[list[str], list[list[str]]] = ([], [])
         self._last_tb_data: tuple[list[str], list[list[str]]] = ([], [])
         self._last_irr_report: dict[str, Any] = {}
         self._last_export_data: tuple[list[str], list[list[Any]]] = ([], [])
-        self._last_fix_unpaired_added = 0
-        self._last_fix_unpaired_skipped = 0
+        self._last_export_skipped_unpaired: list[str] = []
+        self._last_fix_unpaired_added = self._last_fix_unpaired_skipped = 0
         self._refreshing_obs = False
 
         self.setWindowTitle("Results")
-        self.setWindowFlags(
-            self.windowFlags() | Qt.WindowType.WindowMaximizeButtonHint | Qt.WindowType.WindowMinimizeButtonHint
-        )
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowMaximizeButtonHint | Qt.WindowType.WindowMinimizeButtonHint)
         self.resize(1180, 720)
         self.setMinimumSize(900, 560)
 
@@ -739,6 +733,17 @@ class ResultsSheetDialog(QDialog):
         foot.addWidget(btn_close)
         root.addLayout(foot)
 
+    @staticmethod
+    def _make_readonly_table(parent: QWidget, cols: int, headers: list[str] | None = None, *, stretch_last: bool = True) -> QTableWidget:
+        tbl = QTableWidget(0, cols, parent)
+        if headers:
+            tbl.setHorizontalHeaderLabels(headers)
+        tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        if stretch_last:
+            tbl.horizontalHeader().setStretchLastSection(True)
+        return tbl
+
     # ---- Tab 0: Check ----
     def _build_check_tab(self) -> None:
         tab = QWidget(self)
@@ -755,12 +760,7 @@ class ResultsSheetDialog(QDialog):
         for b in (self.btn_recheck, self.btn_fix_unpaired, self.btn_check_copy):
             bar.addWidget(b)
         lay.addLayout(bar)
-
-        self.tw_check = QTableWidget(0, 4, tab)
-        self.tw_check.setHorizontalHeaderLabels(["Severity", "Observation", "Issue", "Details"])
-        self.tw_check.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.tw_check.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.tw_check.horizontalHeader().setStretchLastSection(True)
+        self.tw_check = self._make_readonly_table(tab, 4, ["Severity", "Observation", "Issue", "Details"])
         lay.addWidget(self.tw_check, 1)
         self.tabs.addTab(tab, "Check")
 
@@ -811,10 +811,7 @@ class ResultsSheetDialog(QDialog):
 
         self.lb_tb_summary = QLabel("", tab)
         lay.addWidget(self.lb_tb_summary)
-        self.tw_time_budget = QTableWidget(0, 8, tab)
-        self.tw_time_budget.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.tw_time_budget.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.tw_time_budget.horizontalHeader().setStretchLastSection(True)
+        self.tw_time_budget = self._make_readonly_table(tab, 8)
         lay.addWidget(self.tw_time_budget, 1)
         self.tabs.addTab(tab, "Time budget")
 
@@ -855,11 +852,7 @@ class ResultsSheetDialog(QDialog):
         self.lb_irr_semantics.setWordWrap(True)
         lay.addWidget(self.lb_irr_semantics)
 
-        self.tw_irr_breakdown = QTableWidget(0, 5, tab)
-        self.tw_irr_breakdown.setHorizontalHeaderLabels(["Behavior", "Obs A bins", "Obs B bins", "Agreement %", "Binary κ"])
-        self.tw_irr_breakdown.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.tw_irr_breakdown.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.tw_irr_breakdown.horizontalHeader().setStretchLastSection(True)
+        self.tw_irr_breakdown = self._make_readonly_table(tab, 5, ["Behavior", "Obs A bins", "Obs B bins", "Agreement %", "Binary κ"])
         lay.addWidget(self.tw_irr_breakdown, 1)
         self.tabs.addTab(tab, "Reliability")
 
@@ -868,6 +861,13 @@ class ResultsSheetDialog(QDialog):
         tab = QWidget(self)
         lay = QVBoxLayout(tab)
         bar = QHBoxLayout()
+        bar.addWidget(QLabel("Format:", tab))
+        self.cb_exp_format = QComboBox(tab)
+        self.cb_exp_format.addItem("Aggregated events (BORIS standard)", EXPORT_FMT_AGGREGATED)
+        self.cb_exp_format.addItem("Tidy long (experimental — START/STOP)", EXPORT_FMT_TIDY_LONG)
+        self.cb_exp_format.currentIndexChanged.connect(self.refresh_export_tab)
+        bar.addWidget(self.cb_exp_format)
+
         self.cb_exp_indep = QCheckBox("Include independent variables", tab)
         self.cb_exp_indep.setChecked(True)
         self.cb_exp_indep.toggled.connect(self.refresh_export_tab)
@@ -878,7 +878,7 @@ class ResultsSheetDialog(QDialog):
         self.btn_exp_copy = QPushButton("Copy Table", tab)
         self.btn_exp_copy.clicked.connect(lambda: _copy_table_tsv(*self._last_export_data))
         self.btn_exp_save = QPushButton("Export CSV / XLSX…", tab)
-        self.btn_exp_save.clicked.connect(lambda: self._export_dataset("Events", *self._last_export_data))
+        self.btn_exp_save.clicked.connect(self._export_events_clicked)
         for w in (self.cb_exp_indep, self.cb_exp_frame):
             bar.addWidget(w)
         bar.addWidget(self.lb_export_count, 1)
@@ -886,9 +886,11 @@ class ResultsSheetDialog(QDialog):
         bar.addWidget(self.btn_exp_save)
         lay.addLayout(bar)
 
-        self.tw_export_preview = QTableWidget(0, 0, tab)
-        self.tw_export_preview.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.tw_export_preview.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.lb_exp_note = QLabel("", tab)
+        self.lb_exp_note.setWordWrap(True)
+        lay.addWidget(self.lb_exp_note)
+
+        self.tw_export_preview = self._make_readonly_table(tab, 0, stretch_last=False)
         lay.addWidget(self.tw_export_preview, 1)
         self.tabs.addTab(tab, "Export")
 
@@ -1071,7 +1073,7 @@ class ResultsSheetDialog(QDialog):
         table.setRowCount(len(rows))
         for r, vals in enumerate(rows):
             for c, v in enumerate(vals):
-                table.setItem(r, c, QTableWidgetItem(str(v)))
+                table.setItem(r, c, QTableWidgetItem("" if v is None else str(v)))
         table.resizeColumnsToContents()
 
     def refresh_all_tabs(self) -> None:
@@ -1149,11 +1151,7 @@ class ResultsSheetDialog(QDialog):
                 normalized.append(row)
 
             if oid == active_oid:
-                store = (
-                    self._win.get_event_store(oid)
-                    if hasattr(self._win, "get_event_store")
-                    else event_store_mod.for_window(self._win, oid)
-                )
+                store = self._win.get_event_store(oid) if hasattr(self._win, "get_event_store") else event_store_mod.for_window(self._win, oid)
                 with event_undo.capture_deltas(self._win, store, "Fix unpaired states"):
                     for row in normalized:
                         store.insert(row, keep_sorted=True)
@@ -1219,52 +1217,45 @@ class ResultsSheetDialog(QDialog):
         obs_ids = self.checked_observation_ids()
         subj = self.cb_tb_subject.currentData() or ""
         headers, rows, total_s = compute_time_budget_table(
-            self.pj,
-            obs_ids,
-            group_observations=self.cb_tb_group.isChecked(),
-            include_modifiers=self.cb_tb_modifiers.isChecked(),
-            by_category=self.cb_tb_category.isChecked(),
-            excluded_behaviors=sorted(self._excluded_behaviors),
-            selected_subjects=[subj] if subj else None,
-            obs_label_fn=self._display_obs_id,
+            self.pj, obs_ids,
+            group_observations=self.cb_tb_group.isChecked(), include_modifiers=self.cb_tb_modifiers.isChecked(),
+            by_category=self.cb_tb_category.isChecked(), excluded_behaviors=sorted(self._excluded_behaviors),
+            selected_subjects=[subj] if subj else None, obs_label_fn=self._display_obs_id,
         )
         self._last_tb_data = (headers, rows)
         self._fill_table(self.tw_time_budget, headers, rows)
         excl_note = f"  ·  Excluded from denominator: {', '.join(sorted(self._excluded_behaviors))}" if self._excluded_behaviors else ""
         self.lb_tb_summary.setText(f"{len(obs_ids)} observation(s)  ·  Total duration: {total_s:.3f} s{excl_note}")
 
+    @staticmethod
+    def _irr_breakdown_rows(rep: dict[str, Any]) -> list[list[str]]:
+        return [
+            [b["behavior"], str(b["obs_a_bins"]), str(b["obs_b_bins"]), f"{b['agreement_pct']:.1f}%", _fmt_binary_kappa(b["kappa"])]
+            for b in rep.get("per_behavior", ())
+        ]
+
     def refresh_reliability_tab(self) -> dict[str, Any]:
         if len(self.checked_observation_ids()) < 2:
             self._clear_reliability_view("Select at least 2 observations in the left list to compute reliability.")
             return {}
-        obs_a = self.cb_irr_obs_a.currentData() or ""
-        obs_b = self.cb_irr_obs_b.currentData() or ""
+        obs_a, obs_b = self.cb_irr_obs_a.currentData() or "", self.cb_irr_obs_b.currentData() or ""
         if not obs_a or not obs_b or obs_a == obs_b:
             self._clear_reliability_view("Select two different observations to compute reliability.")
             return {}
         rep = compute_reliability_report(
-            self.pj,
-            obs_a,
-            obs_b,
-            interval=dec(f"{self.sb_irr_interval.value():.3f}"),
-            include_modifiers=self.cb_irr_modifiers.isChecked(),
-            obs_label_fn=self._display_obs_id,
+            self.pj, obs_a, obs_b, interval=dec(f"{self.sb_irr_interval.value():.3f}"),
+            include_modifiers=self.cb_irr_modifiers.isChecked(), obs_label_fn=self._display_obs_id,
         )
         self._last_irr_report = rep
         if "error" in rep:
             self.lb_irr_headline.setText(f"Reliability error: {rep['error']}")
             return rep
-        k_val = rep["kappa"]
-        nw_val = rep["nw_identity"]
+        k_val, nw_val = rep["kappa"], rep["nw_identity"]
         k_str = f"{k_val:.3f}" if isinstance(k_val, (int, float)) and k_val != -100 and not math.isnan(float(k_val)) else "NA"
         nw_str = f"{nw_val:.1f}%" if isinstance(nw_val, (int, float)) and nw_val != -100 and not math.isnan(float(nw_val)) else "NA"
         self.lb_irr_headline.setText(f"<b>Cohen's κ:</b> {k_str}    ·    <b>Needleman-Wunsch identity:</b> {nw_str}")
         self.lb_irr_semantics.setText(rep["semantics"])
-        rows = [
-            [b["behavior"], str(b["obs_a_bins"]), str(b["obs_b_bins"]), f"{b['agreement_pct']:.1f}%", _fmt_binary_kappa(b["kappa"])]
-            for b in rep["per_behavior"]
-        ]
-        self._fill_table(self.tw_irr_breakdown, ["Behavior", "Obs A bins", "Obs B bins", "Agreement %", "Binary κ"], rows)
+        self._fill_table(self.tw_irr_breakdown, ["Behavior", "Obs A bins", "Obs B bins", "Agreement %", "Binary κ"], self._irr_breakdown_rows(rep))
         return rep
 
     def copy_methods_text(self) -> str:
@@ -1274,28 +1265,46 @@ class ResultsSheetDialog(QDialog):
         return txt
 
     def _copy_irr_table(self) -> str:
-        rep = self._last_irr_report
-        rows = [
-            [b["behavior"], str(b["obs_a_bins"]), str(b["obs_b_bins"]), f"{b['agreement_pct']:.1f}%", _fmt_binary_kappa(b["kappa"])]
-            for b in rep.get("per_behavior", ())
-        ]
-        return _copy_table_tsv(["Behavior", "Obs A bins", "Obs B bins", "Agreement %", "Binary κ"], rows)
+        return _copy_table_tsv(["Behavior", "Obs A bins", "Obs B bins", "Agreement %", "Binary κ"], self._irr_breakdown_rows(self._last_irr_report))
+
+    def export_format(self) -> str:
+        return str(self.cb_exp_format.currentData() or EXPORT_FMT_AGGREGATED)
 
     def refresh_export_tab(self) -> None:
         obs_ids = self.checked_observation_ids()
-        headers, rows = build_tidy_long_export(
-            self.pj,
-            obs_ids,
-            include_indep_vars=self.cb_exp_indep.isChecked(),
-            include_frame_index=self.cb_exp_frame.isChecked(),
-            obs_label_fn=self._display_obs_id,
-            mask_indep_vars=self._is_blind_mode(),
-        )
-        self._last_export_data = (headers, rows)
+        is_tidy = self.export_format() == EXPORT_FMT_TIDY_LONG
+        self.cb_exp_indep.setVisible(is_tidy)
+        self.cb_exp_frame.setVisible(is_tidy)
+
+        if is_tidy:
+            headers, rows = build_tidy_long_export(
+                self.pj, obs_ids, include_indep_vars=self.cb_exp_indep.isChecked(),
+                include_frame_index=self.cb_exp_frame.isChecked(), obs_label_fn=self._display_obs_id, mask_indep_vars=self._is_blind_mode(),
+            )
+            skipped_unpaired: list[str] = []
+            self.lb_exp_note.setText("Experimental boris-next format (separate START/STOP rows and named modifier columns — differs from upstream BORIS).")
+        else:
+            headers, rows, skipped_unpaired = build_boris_aggregated_export(
+                self.pj, obs_ids, obs_label_fn=self._display_obs_id, mask_blind=self._is_blind_mode()
+            )
+            note = "Standard BORIS Aggregated events format (1 row per state interval, compatible with upstream BORIS)."
+            if skipped_unpaired:
+                note += f"  ·  Skipped {len(skipped_unpaired)} observation(s) with unpaired states (fix in Check tab)."
+            self.lb_exp_note.setText(note)
+
+        self._last_export_data, self._last_export_skipped_unpaired = (headers, rows), skipped_unpaired
         preview = rows[:200]
         self._fill_table(self.tw_export_preview, headers, preview)
         extra = f" (showing first {len(preview)})" if len(rows) > len(preview) else ""
         self.lb_export_count.setText(f"{len(rows)} row(s){extra}")
+
+    def _export_events_clicked(self) -> bool:
+        headers, rows = self._last_export_data
+        if not rows and self._last_export_skipped_unpaired:
+            QMessageBox.warning(self, cfg.programName, "All selected observations have unpaired state events. Fix them in the Check tab before exporting Aggregated events.")
+            return False
+        title = "Events" if self.export_format() == EXPORT_FMT_TIDY_LONG else "Aggregated events"
+        return self._export_dataset(title, headers, rows)
 
     def _export_dataset(self, title: str, headers: list[str], rows: list[list[Any]]) -> bool:
         filters = "Comma Separated Values (*.csv);;Tab Separated Values (*.tsv);;Microsoft Excel (*.xlsx);;OpenDocument Spreadsheet (*.ods)"
@@ -1307,8 +1316,7 @@ class ResultsSheetDialog(QDialog):
         if suffix not in ext_map:
             for key in ("csv", "tsv", "xlsx", "ods"):
                 if f"*.{key}" in selected_filter:
-                    suffix = key
-                    file_name = f"{file_name}.{key}"
+                    suffix, file_name = key, f"{file_name}.{key}"
                     break
         ds = tablib.Dataset(title=title[:31])
         ds.headers = list(headers)
@@ -1320,13 +1328,7 @@ class ResultsSheetDialog(QDialog):
         return bool(ok)
 
 
-def open_results_sheet(
-    window,
-    *,
-    initial_tab: str = "time_budget",
-    by_category: bool = False,
-    current_only: bool = False,
-) -> ResultsSheetDialog | None:
+def open_results_sheet(window, *, initial_tab: str = "time_budget", by_category: bool = False, current_only: bool = False) -> ResultsSheetDialog | None:
     if not getattr(window, "pj", None) or not window.pj.get(cfg.OBSERVATIONS):
         QMessageBox.information(window, cfg.programName, "No observations available in the current project.")
         return None

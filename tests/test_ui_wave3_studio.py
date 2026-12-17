@@ -828,16 +828,20 @@ def test_f4_f5_blind_mode_masking_and_reliability_selection_gate(qapp, tmp_path:
             assert "coder_A" not in methods_txt and "coder_B" not in methods_txt
             assert aliases["coder_A"] in methods_txt and aliases["coder_B"] in methods_txt
 
-            # Export preview table & Copy Table mask observation IDs AND independent-variable values
-            dlg.btn_exp_copy.click()
-            exp_tsv = QApplication.clipboard().text()
-            for oid in aliases:
-                if len(oid) > 1:
-                    assert oid not in exp_tsv
-            assert "Treatment" not in exp_tsv and "Control" not in exp_tsv
-            assert "Masked" in exp_tsv
-            assert aliases["obs_01_ctrl"] in exp_tsv
-            assert dlg.tw_export_preview.item(0, 0).text() in set(aliases.values())
+            # Export preview table & Copy Table mask observation IDs, descriptions, media paths, AND independent variables
+            # in BOTH default BORIS standard Aggregated mode and optional experimental Tidy long mode
+            for fmt in (results_sheet.EXPORT_FMT_AGGREGATED, results_sheet.EXPORT_FMT_TIDY_LONG):
+                dlg.cb_exp_format.setCurrentIndex(dlg.cb_exp_format.findData(fmt))
+                dlg.btn_exp_copy.click()
+                exp_tsv = QApplication.clipboard().text()
+                for oid in aliases:
+                    if len(oid) > 1:
+                        assert oid not in exp_tsv
+                assert "Treatment" not in exp_tsv and "Control" not in exp_tsv
+                assert "Masked" in exp_tsv
+                assert aliases["obs_01_ctrl"] in exp_tsv
+                assert dlg.tw_export_preview.item(0, 0).text() in set(aliases.values())
+            dlg.cb_exp_format.setCurrentIndex(dlg.cb_exp_format.findData(results_sheet.EXPORT_FMT_AGGREGATED))
 
             # F5: Clicking None leaves 0 checked -> Reliability selectors empty & disabled, Compute disabled
             dlg._bulk_check_obs("none")
@@ -1058,3 +1062,103 @@ def test_f10_tidy_export_disambiguates_colliding_headers(tmp_path: Path):
     assert play_dict["Modifier: Group"] == "Alice"
     assert play_dict["Comment"] == "fetch"
     assert play_dict["Var: Comment"] == "meta"
+
+
+def test_results_export_defaults_to_boris_aggregated_and_experimental_tidy_opt_in(qapp, tmp_path: Path, monkeypatch):
+    import openpyxl
+
+    from boris import export_events
+
+    win = _make_window(qapp, tmp_path, monkeypatch)
+    try:
+        media = tmp_path / "clip.mp4"
+        media.write_bytes(b"mp4")
+        pj = _multi_obs_project(str(media), str(tmp_path / "missing.mp4"))
+        win.load_project(str(tmp_path / "study.boris"), False, pj)
+
+        dlg = results_sheet.ResultsSheetDialog(win, initial_tab="export")
+        try:
+            # Default export format is BORIS standard Aggregated events; tidy-only toggles are hidden
+            assert dlg.export_format() == results_sheet.EXPORT_FMT_AGGREGATED
+            assert "BORIS standard" in dlg.cb_exp_format.currentText()
+            assert not dlg.cb_exp_indep.isVisibleTo(dlg)
+            assert not dlg.cb_exp_frame.isVisibleTo(dlg)
+            assert "Standard BORIS Aggregated events" in dlg.lb_exp_note.text()
+            # Fixture includes obs_02_treat_unpaired -> cleanly skipped with Check-tab hint
+            assert "unpaired" in dlg.lb_exp_note.text().lower()
+            assert "Check" in dlg.lb_exp_note.text()
+
+            # Headers match classic BORIS export_events._aggregated_fields_type exactly
+            headers, rows = dlg._last_export_data
+            expected_headers = list(export_events._aggregated_fields_type(win.pj, 2).keys())
+            assert headers == expected_headers
+            assert "Start (s)" in headers and "Stop (s)" in headers and "Duration (s)" in headers
+            assert "Modifier #1" in headers and "Modifier #2" in headers
+            assert "Owner" not in headers and "Toy" not in headers
+            play_row = next(r for r in rows if r[headers.index("Behavior")] == "Play")
+            assert play_row[headers.index("Behavior type")] == cfg.STATE
+            assert play_row[headers.index("Modifier #1")] == "Alice"
+            assert play_row[headers.index("Modifier #2")] == "Ball"
+            assert play_row[headers.index("Duration (s)")] == "10.000"
+
+            # Verify exact 24-column schema when an observation has zero modifiers & no independent variables
+            pj_nomod = copy.deepcopy(win.pj)
+            pj_nomod[cfg.INDEPENDENT_VARIABLES] = {}
+            pj_nomod[cfg.OBSERVATIONS]["obs_01_ctrl"][cfg.INDEPENDENT_VARIABLES] = {}
+            pj_nomod[cfg.OBSERVATIONS]["obs_01_ctrl"][cfg.EVENTS] = [
+                [dec("10.000"), "", "Walk", "", "", 250],
+                [dec("30.000"), "", "Walk", "", "", 750],
+                [dec("35.000"), "", "Bark", "", "", 875],
+            ]
+            h24, r24, skipped24 = results_sheet.build_boris_aggregated_export(pj_nomod, ["obs_01_ctrl"])
+            assert skipped24 == []
+            assert h24 == list(export_events._aggregated_fields_type(pj_nomod, 0).keys())
+            assert len(h24) == 24
+            assert r24[0][h24.index("Subject")] == cfg.NO_FOCAL_SUBJECT
+            assert r24[0][h24.index("Behavior type")] == cfg.STATE
+            assert r24[0][h24.index("Duration (s)")] == "20.000"
+            assert r24[0][h24.index("Image index start")] == 250
+            assert r24[1][h24.index("Behavior type")] == cfg.POINT
+            assert r24[1][h24.index("Duration (s)")] == cfg.NA
+
+            # Saving XLSX in default mode produces sheet "Aggregated events" with classic headers
+            out_agg = tmp_path / "agg_out.xlsx"
+            monkeypatch.setattr(
+                results_sheet.QFileDialog,
+                "getSaveFileName",
+                lambda *a, **kw: (str(out_agg), "Microsoft Excel (*.xlsx)"),
+            )
+            assert dlg._export_events_clicked() is True
+            wb = openpyxl.load_workbook(out_agg)
+            assert wb.sheetnames == ["Aggregated events"]
+            ws = wb["Aggregated events"]
+            assert [ws.cell(1, c).value for c in range(1, ws.max_column + 1)] == expected_headers
+
+            # Selecting ONLY an unpaired observation warns instead of writing an empty BORIS file
+            for i in range(dlg.lw_observations.count()):
+                it = dlg.lw_observations.item(i)
+                it.setCheckState(
+                    Qt.CheckState.Checked
+                    if it.data(Qt.ItemDataRole.UserRole) == "obs_02_treat_unpaired"
+                    else Qt.CheckState.Unchecked
+                )
+            warned = Mock()
+            monkeypatch.setattr(results_sheet.QMessageBox, "warning", warned)
+            assert dlg._export_events_clicked() is False
+            warned.assert_called_once()
+
+            # Switching to opt-in experimental Tidy long format shows experimental notice & toggles
+            dlg._bulk_check_obs("coded")
+            tidy_idx = dlg.cb_exp_format.findData(results_sheet.EXPORT_FMT_TIDY_LONG)
+            assert "experimental" in dlg.cb_exp_format.itemText(tidy_idx).lower()
+            dlg.cb_exp_format.setCurrentIndex(tidy_idx)
+            assert dlg.export_format() == results_sheet.EXPORT_FMT_TIDY_LONG
+            assert dlg.cb_exp_indep.isVisibleTo(dlg)
+            assert dlg.cb_exp_frame.isVisibleTo(dlg)
+            assert "experimental" in dlg.lb_exp_note.text().lower()
+            tidy_headers, _ = dlg._last_export_data
+            assert "Owner" in tidy_headers and "Toy" in tidy_headers and "Frame index" in tidy_headers
+        finally:
+            dlg.deleteLater()
+    finally:
+        _teardown(qapp, win)

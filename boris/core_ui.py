@@ -1040,7 +1040,7 @@ class Ui_MainWindow(object):
         self.action_remove_data_files_path.setText(QCoreApplication.translate("MainWindow", u"for data files", None))
         self.actionPlot_current_time_budget.setText(QCoreApplication.translate("MainWindow", u"Plot current time budget", None))
         self.actionMerge_media_files.setText(QCoreApplication.translate("MainWindow", u"Merge media files", None))
-        self.actionExport_project.setText(QCoreApplication.translate("MainWindow", u"Export project", None))
+        self.actionExport_project.setText(QCoreApplication.translate("MainWindow", u"Export project as pickle (.pkl)", None))
         self.actionConfigure_twEvents_columns.setText(QCoreApplication.translate("MainWindow", u"Configure columns", None))
         self.actionRotate_current_video.setText(QCoreApplication.translate("MainWindow", u"Rotate video", None))
         self.action_deinterlace.setText(QCoreApplication.translate("MainWindow", u"Deinterlace", None))

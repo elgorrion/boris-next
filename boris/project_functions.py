@@ -20,10 +20,12 @@ Copyright 2012-2026 Olivier Friard
 """
 
 import gzip
+import io
 import json
 import logging
 import math
 import os
+import pickle
 import sys
 import unicodedata
 from collections.abc import Sequence
@@ -1334,9 +1336,18 @@ def write_project_json(project_file_name: str, project: dict, indentation: int |
         raise OSError(output.errorString())
 
 
+class _ProjectUnpickler(pickle.Unpickler):
+    """Read an exported project. Other types are refused because loading them can execute code."""
+
+    def find_class(self, module: str, name: str) -> Any:
+        if (module, name) != ("decimal", "Decimal"):
+            raise pickle.UnpicklingError(f"this pickle file is not a BORIS project (it contains {module}.{name})")
+        return dec
+
+
 def open_project_json(project_file_name: str) -> tuple:
     """
-    open BORIS project file in json format or GZ compressed json format
+    open BORIS project file in json format, GZ compressed json format or pickle format (Export project as pickle)
 
     Args:
         projectFileName (str): path of project
@@ -1362,11 +1373,12 @@ def open_project_json(project_file_name: str) -> tuple:
         )
 
     try:
-        if project_file_name.endswith(".boris.gz"):
-            file_in = gzip.open(project_file_name, mode="rt", encoding="utf-8")
+        contents = Path(project_file_name).read_bytes()
+        if is_pickle := contents.startswith(pickle.PROTO):
+            file_content = json.dumps(_ProjectUnpickler(io.BytesIO(contents)).load(), default=util.decimal_default)
         else:
-            file_in = open(project_file_name, "r")
-        file_content = file_in.read()
+            file_content = (gzip.decompress(contents) if project_file_name.endswith(".boris.gz") else contents).decode("utf-8")
+        pj = json.loads(file_content)
     except PermissionError:
         return (
             project_file_name,
@@ -1374,16 +1386,6 @@ def open_project_json(project_file_name: str) -> tuple:
             {"error": f"File {project_file_name}: Permission denied"},
             msg,
         )
-    except Exception:
-        return (
-            project_file_name,
-            projectChanged,
-            {"error": f"Error on file {project_file_name}: {sys.exc_info()[1]}"},
-            msg,
-        )
-
-    try:
-        pj = json.loads(file_content)
     except json.JSONDecodeError:
         return (
             project_file_name,
@@ -1628,6 +1630,11 @@ def open_project_json(project_file_name: str) -> tuple:
         if pj[cfg.OBSERVATIONS][obs_id][cfg.TYPE] in (cfg.LIVE, cfg.MEDIA):
             # sort events list using the first 3 items (time, subject, behavior)
             pj[cfg.OBSERVATIONS][obs_id][cfg.EVENTS].sort(key=lambda x: x[:3])
+
+    if is_pickle:
+        # no file name: saving must not replace the opened file
+        msg = f"This file is a project exported in pickle format. The project was recovered from it.<br>Choose a new file name for saving it.<br>{msg}"
+        return "", True, pj, msg
 
     return project_file_name, projectChanged, pj, msg
 

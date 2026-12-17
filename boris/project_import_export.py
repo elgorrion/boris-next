@@ -52,9 +52,16 @@ def export_project_as_pickle_object(pj: dict) -> None:
     """
     export the project dictionary as a pickle file
     """
-    file_name, _ = QFileDialog().getSaveFileName(None, "Export project as pickle file", "", "All files (*)")
+    file_name, _ = QFileDialog().getSaveFileName(None, "Export project as pickle file", "", "Pickle files (*.pkl)")
     if not file_name:
         return
+    if pl.Path(file_name).suffix != ".pkl":
+        file_name += ".pkl"
+        if (
+            pl.Path(file_name).exists()
+            and dialog.MessageDialog(cfg.programName, f"The file {file_name} already exists.", (cfg.CANCEL, cfg.OVERWRITE)) == cfg.CANCEL
+        ):
+            return
     try:
         with open(file_name, "wb") as f_out:
             pickle.dump(pj, f_out)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import gc
+import pickle
 import sys
 import tracemalloc
 from decimal import Decimal as dec
@@ -150,6 +151,54 @@ def _assert_undo_redo_roundtrip(win: core.MainWindow, before: list[list], after:
     event_operations.redo_event_operation(win)
     assert _snapshot(win) == after
     assert win.tv_events.model().rowCount() == len(after)
+
+
+def test_pickle_export_of_running_observation_reopens_in_window(monkeypatch, qapp, tmp_path: Path):
+    exported = tmp_path / "exported.boris"
+    shown: list[str] = []
+    win = _build_window(qapp, [[dec("1.000"), "Alice", "Call", "", "a"]], project_path=str(tmp_path / "source.boris"))
+    try:
+        ev_ins = {cfg.TYPE: cfg.POINT_EVENT, cfg.BEHAVIOR_CODE: "Call", cfg.SUBJECT: "Alice", cfg.MODIFIERS: {}, cfg.EXCLUDED: "", cfg.COMMENT: "b"}
+        assert write_event.write_event(win, ev_ins, dec("2.000")) == 0
+        events = _snapshot(win)
+        exported.write_bytes(pickle.dumps(win.pj))
+        before = exported.read_bytes()
+
+        win.liveObservationStarted = False
+        monkeypatch.setattr(core.QMessageBox, "information", lambda *args, **_kw: shown.append(args[2]))
+        assert win.open_project_file(str(exported), confirm_close=False)
+        assert len(shown) == 1 and "pickle" in shown[0]
+        assert _snapshot(win) == events
+        assert win.projectFileName == "" and win.projectChanged
+
+        saved = tmp_path / "saved.boris"
+        monkeypatch.setattr(win, "_resolve_save_path", lambda *_a: str(saved))
+        monkeypatch.chdir(tmp_path)  # the first save changes the current directory
+        win.save_project_activated()
+        assert win.persistence.flush_and_wait()[0]
+        assert exported.read_bytes() == before
+        assert project_functions.open_project_json(str(saved))[2][cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS] == events
+    finally:
+        _teardown_window(qapp, win)
+
+
+def test_import_observations_reads_pickle_and_reports_unreadable_file(monkeypatch, tmp_path: Path):
+    source = tmp_path / "source.boris"
+    source.write_bytes(pickle.dumps(_make_project([[dec("1.000"), "Alice", "Call", "", "a"]])))
+    target = _make_project([])
+    target[cfg.OBSERVATIONS] = {}
+    win = SimpleNamespace(projectFileName="", pj=target, project_changed=lambda: None)
+    chooser = SimpleNamespace(exec_=lambda: True, get_selected_observations=lambda: [OBS_ID])
+    monkeypatch.setattr(import_observations.dialog, "ChooseObservationsToImport", lambda *_a: chooser)
+    monkeypatch.setattr(import_observations.QMessageBox, "information", lambda *_a: None)
+    import_observations.load_observations_from_boris_project(win, str(source))
+    assert target[cfg.OBSERVATIONS][OBS_ID][cfg.EVENTS] == [[dec("1.000"), "Alice", "Call", "", "a"]]
+
+    errors: list[str] = []
+    monkeypatch.setattr(import_observations.QMessageBox, "critical", lambda *args: errors.append(args[2]))
+    source.write_bytes(b"\xff\xfe binary")
+    import_observations.load_observations_from_boris_project(win, str(source))
+    assert len(errors) == 1 and str(source) in errors[0]
 
 
 def test_undo_redo_roundtrip_all_operations_and_boris_interchange(monkeypatch, qapp, tmp_path: Path):

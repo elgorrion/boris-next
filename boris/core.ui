@@ -1560,7 +1560,7 @@
   </action>
   <action name="actionExport_project">
    <property name="text">
-    <string>Export project</string>
+    <string>Export project as pickle (.pkl)</string>
    </property>
   </action>
   <action name="actionConfigure_twEvents_columns">

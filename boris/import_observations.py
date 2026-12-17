@@ -20,8 +20,6 @@ Copyright 2012-2026 Olivier Friard
 """
 
 import datetime
-import gzip
-import json
 from pathlib import Path
 
 from PySide6.QtWidgets import (
@@ -30,7 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import config as cfg
-from . import dialog, event_store, event_undo
+from . import dialog, event_store, event_undo, project_functions
 from . import utilities as util
 
 
@@ -49,20 +47,10 @@ def load_observations_from_boris_project(self, project_file_path: str):
         )
         return
 
-    if project_file_path.endswith(".boris.gz"):
-        file_in = gzip.open(project_file_path, mode="rt", encoding="utf-8")
-    else:
-        file_in = open(project_file_path, "r")
-    file_content = file_in.read()
-
-    try:
-        fromProject = json.loads(file_content)
-    except Exception:
-        QMessageBox.critical(self, cfg.programName, "This project file seems corrupted")
+    _, _, fromProject, _ = project_functions.open_project_json(project_file_path)
+    if "error" in fromProject:
+        QMessageBox.critical(self, cfg.programName, fromProject["error"])
         return
-
-    # transform time to decimal
-    fromProject = util.convert_time_to_decimal(fromProject)  # function in utilities.py
 
     dbc = dialog.ChooseObservationsToImport("Choose the observations to import:", sorted(list(fromProject[cfg.OBSERVATIONS].keys())))
 

@@ -3,6 +3,8 @@
 import gzip
 import json
 import math
+import os
+import pickle
 import shutil
 from decimal import Decimal as dec
 from pathlib import Path
@@ -11,6 +13,7 @@ import pytest
 
 from boris import config as cfg
 from boris import project_functions as pf
+from boris import project_import_export as pie
 
 INTERCHANGE_DIR = Path(__file__).resolve().parent / "files" / "interchange"
 
@@ -409,3 +412,73 @@ def test_open_project_json_error_cases(tmp_path: Path) -> None:
     _, changed, err_pj, _ = pf.open_project_json(str(future_path))
     assert changed is False
     assert "99.0" in err_pj["error"]
+
+
+def _refuse_dialog(*args: object, **kwargs: object) -> None:
+    raise AssertionError(f"unexpected dialog: {args}")
+
+
+@pytest.mark.parametrize("suffix", [".boris", ".boris.gz"])
+@pytest.mark.parametrize("golden_path", sorted(INTERCHANGE_DIR.glob("*.boris")), ids=lambda p: p.stem)
+def test_open_project_exported_as_pickle(golden_path: Path, suffix: str, tmp_path: Path) -> None:
+    source, saved, pickled = tmp_path / golden_path.name, tmp_path / "saved.boris", tmp_path / f"project{suffix}"
+    shutil.copyfile(golden_path, source)
+    _, _, original, _ = pf.open_project_json(str(source))
+    pickled.write_bytes(pickle.dumps(original))
+    before = pickled.read_bytes()
+    pf.write_project_json(str(saved), original, None)
+    _, _, expected, _ = pf.open_project_json(str(saved))
+
+    ret_path, changed, pj, msg = pf.open_project_json(str(pickled))
+
+    assert_canonical_equal(pj, expected)
+    assert ret_path == "", "saving must not replace the opened file"
+    assert changed is True
+    assert "pickle" in msg
+    assert pickled.read_bytes() == before
+
+
+class _RunsCode:
+    def __init__(self, marker: Path) -> None:
+        self.marker = marker
+
+    def __reduce__(self) -> tuple:
+        return os.mkdir, (str(self.marker),)
+
+
+def test_open_pickle_never_runs_code(tmp_path: Path) -> None:
+    marker, hostile = tmp_path / "executed", tmp_path / "hostile.boris"
+    hostile.write_bytes(pickle.dumps({cfg.OBSERVATIONS: _RunsCode(marker)}))
+    _, changed, err_pj, _ = pf.open_project_json(str(hostile))
+    assert changed is False
+    assert "not a BORIS project" in err_pj["error"]
+    assert not marker.exists()
+
+
+def test_open_truncated_pickle_reports_error(tmp_path: Path) -> None:
+    truncated = tmp_path / "truncated.boris"
+    truncated.write_bytes(pickle.dumps({cfg.OBSERVATIONS: {}})[:-5])
+    _, changed, err_pj, _ = pf.open_project_json(str(truncated))
+    assert changed is False
+    assert str(truncated) in err_pj["error"]
+
+
+@pytest.mark.parametrize("overwrite", [True, False])
+def test_export_as_pickle_never_replaces_project_file(overwrite: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project_path = tmp_path / "project.boris"
+    shutil.copyfile(sorted(INTERCHANGE_DIR.glob("*.boris"))[0], project_path)
+    before = project_path.read_bytes()
+    _, _, pj, _ = pf.open_project_json(str(project_path))
+    exported = tmp_path / "project.boris.pkl"
+    monkeypatch.setattr(pie.QFileDialog, "getSaveFileName", lambda *_a, **_k: (str(project_path), ""))
+    monkeypatch.setattr(pie.dialog, "MessageDialog", _refuse_dialog)
+
+    pie.export_project_as_pickle_object(pj)
+    assert project_path.read_bytes() == before
+    assert_canonical_equal(pf.open_project_json(str(exported))[2], pj)
+
+    exported.write_bytes(b"previous")
+    monkeypatch.setattr(pie.dialog, "MessageDialog", lambda *_a, **_k: cfg.OVERWRITE if overwrite else cfg.CANCEL)
+    pie.export_project_as_pickle_object(pj)
+    assert (exported.read_bytes() != b"previous") is overwrite
+    assert project_path.read_bytes() == before

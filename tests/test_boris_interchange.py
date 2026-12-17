@@ -466,7 +466,7 @@ def test_open_truncated_pickle_reports_error(tmp_path: Path) -> None:
 @pytest.mark.parametrize("overwrite", [True, False])
 def test_export_as_pickle_never_replaces_project_file(overwrite: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     project_path = tmp_path / "project.boris"
-    shutil.copyfile(sorted(INTERCHANGE_DIR.glob("*.boris"))[0], project_path)
+    shutil.copyfile(min(INTERCHANGE_DIR.glob("*.boris")), project_path)
     before = project_path.read_bytes()
     _, _, pj, _ = pf.open_project_json(str(project_path))
     exported = tmp_path / "project.boris.pkl"

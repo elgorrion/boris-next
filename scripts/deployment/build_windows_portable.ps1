@@ -214,6 +214,7 @@ set "PYTHONUTF8=1"
     Copy-Item -Path (Join-Path $RepoRoot "LICENSE.TXT") -Destination (Join-Path $BundleDir "LICENSE.TXT") -Force
     Copy-Item -Path (Join-Path $RepoRoot "THIRD_PARTY_NOTICES.md") -Destination (Join-Path $BundleDir "THIRD_PARTY_NOTICES.md") -Force
     Copy-Item -Path (Join-Path $RepoRoot "boris\icons\lucide\LICENSE") -Destination (Join-Path $BundleDir "LUCIDE-LICENSE.TXT") -Force
+    Copy-Item -Path (Join-Path $RepoRoot "boris\fonts\LICENSE") -Destination (Join-Path $BundleDir "FIRA-OFL-LICENSE.TXT") -Force
 
     Write-Host "[6/7] Running self-contained verification inside portable bundle (PATH='')..."
     $VerifyPy = Join-Path $WorkRoot "verify_portable.py"

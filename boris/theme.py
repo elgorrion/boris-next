@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import html
 import weakref
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt
@@ -24,7 +25,9 @@ THEME_TOKENS: dict[str, dict[str, str]] = {
     "high_contrast": dict(zip(_KEYS, ("#000000", "#0a0a0a", "#171717", "#ffffff", "#d4d4d8", "#facc15", "#fde047", "#000000", "#fde047", "#000000", "#052e16", "#86efac", "#450a0a", "#fecaca", "#38bdf8", "#000000", "#fde047"))),
 }
 _ACTIVE_MODE = _SYSTEM_FALLBACK = _TABULAR_FONT = None
-_APPLYING_THEME = False
+_APPLYING_THEME = _FONTS_LOADED = False
+_LOADED_FONT_FAMILIES: set[str] = set()
+UI_FONT_FAMILY, CONDENSED_FONT_FAMILY, MONO_FONT_FAMILY = "Fira Sans", "Fira Sans Condensed", "Fira Mono"
 _CACHE: dict[tuple[str, str], Any] = {}
 _TAB_COLORS: dict[str, str] = {
     "tab:blue": "#1f77b4", "tab:orange": "#ff7f0e", "tab:green": "#2ca02c", "tab:red": "#d62728", "tab:purple": "#9467bd",
@@ -58,7 +61,8 @@ _QSS = (
     "#studioHubBanner{{background-color:{stop_badge_bg};color:{stop_badge_fg};border:{bw} solid {border};border-radius:6px;padding:6px 10px;}}"
     "#studioMediaStage,#studioImageStage{{background-color:#0c0f0e;border:1px solid #1f2937;border-radius:4px;}}"
     "#studioTransportBar,#studioImagesBar{{background-color:{surface};border-top:{bw} solid {border};}}"
-    "#studioTransportBar QToolButton,#studioTransportBar QPushButton,#studioImagesBar QPushButton{{background-color:{surface_alt};color:{text};border:{bw} solid {border};border-radius:4px;padding:3px 7px;}}"
+    "#studioTimecode{{padding:0 4px;}}"
+    "#studioTransportBar QToolButton,#studioTransportBar QPushButton,#studioImagesBar QPushButton{{background-color:{surface_alt};color:{text};border:{bw} solid {border};border-radius:4px;padding:2px 6px;}}"
     "#studioTransportBar QToolButton:hover,#studioTransportBar QPushButton:hover,#studioImagesBar QPushButton:hover{{border-color:{accent};}}"
     "#studioTransportBar QToolButton:checked,#studioTransportBar QPushButton:checked{{background-color:{accent};color:{accent_fg};border-color:{accent};}}"
     "#studioSavePill{{background-color:{surface_alt};color:{text_muted};border:{bw} solid {border};border-radius:10px;padding:2px 10px;font-size:11px;font-weight:600;}}"
@@ -75,6 +79,11 @@ _QSS = (
     "#codingOpDefCard,#codingEventInspector{{background-color:{surface};border:{bw} solid {border};border-radius:4px;}}"
     "#codingInspectorError{{background-color:{stop_badge_bg};color:{stop_badge_fg};border:{bw} solid {stop_badge_fg};border-radius:3px;padding:2px 6px;}}"
     "#eventsUnpairedPill{{background-color:{amber_bg};color:{amber_fg};border:{bw} solid #f59e0b;border-radius:9px;padding:1px 8px;font-weight:600;}}"
+    '#dwEthogram,#dwEvents,#dwSubjects,#dwEthogram QTableWidget,#dwEvents QTableView,#dwSubjects QTableWidget,'
+    '#codingPaletteHeader QWidget,#codingEventsHeader QWidget,#codingSubjectBar QToolButton,'
+    'QHeaderView::section,QTabBar::tab,QToolBar QToolButton,'
+    '#studioTransportBar QToolButton,#studioTransportBar QPushButton,#studioTransportBar QComboBox,#studioImagesBar QPushButton,'
+    '#studioActiveStatesBar QLabel,#studioActiveStatesBar QToolButton{{font-family:"{condensed_font}","{ui_font}",sans-serif;}}'
 )
 def contrast_ratio(fg_hex: str, bg_hex: str) -> float:
     """Return WCAG 2.1 contrast ratio between two #RRGGBB colors."""
@@ -103,7 +112,7 @@ def icon_theme_mode(resolved_mode: str | None = None) -> str:
     return "dark" if (resolved_mode or active_theme()) in ("dark", "high_contrast") else "light"
 def build_stylesheet(resolved_mode: str) -> str:
     m = resolved_mode if resolved_mode in THEME_TOKENS else "light"
-    return _QSS.format(bw="2px" if m == "high_contrast" else "1px", **THEME_TOKENS[m])
+    return _QSS.format(bw="2px" if m == "high_contrast" else "1px", condensed_font=CONDENSED_FONT_FAMILY, ui_font=UI_FONT_FAMILY, **THEME_TOKENS[m])
 def build_palette(resolved_mode: str) -> QPalette:
     t, pal = THEME_TOKENS[resolved_mode if resolved_mode in THEME_TOKENS else "light"], QPalette()
     for rn, key in (("Window", "bg"), ("WindowText", "text"), ("Base", "surface"), ("AlternateBase", "surface_alt"), ("ToolTipBase", "surface"), ("ToolTipText", "text"), ("Text", "text"), ("Button", "surface"), ("ButtonText", "text"), ("BrightText", "accent_fg"), ("Link", "accent"), ("Highlight", "selection_bg"), ("HighlightedText", "selection_fg"), ("PlaceholderText", "text_muted"), ("Mid", "border"), ("Dark", "border")):
@@ -111,9 +120,25 @@ def build_palette(resolved_mode: str) -> QPalette:
     for role in (QPalette.ColorRole.Text, QPalette.ColorRole.ButtonText, QPalette.ColorRole.WindowText):
         pal.setColor(QPalette.ColorGroup.Disabled, role, QColor(t["text_muted"]))
     return pal
+def ensure_bundled_fonts() -> set[str]:
+    """Load bundled SIL OFL Fira fonts into Qt once a GUI application exists."""
+    global _FONTS_LOADED, _TABULAR_FONT
+    if _FONTS_LOADED or QGuiApplication.instance() is None:
+        return set(_LOADED_FONT_FAMILIES)
+    _FONTS_LOADED = True
+    if (fonts_dir := Path(__file__).resolve().parent / "fonts").is_dir():
+        for ttf in sorted(fonts_dir.glob("*.ttf")):
+            if (fid := QFontDatabase.addApplicationFont(str(ttf))) >= 0:
+                _LOADED_FONT_FAMILIES.update(QFontDatabase.applicationFontFamilies(fid))
+    if MONO_FONT_FAMILY in _LOADED_FONT_FAMILIES:
+        _TABULAR_FONT = None
+    return set(_LOADED_FONT_FAMILIES)
 def tabular_monospace_font(base_font: QFont | None = None, point_size: int | None = None) -> QFont:
     """Return a fixed-pitch monospace QFont suited for aligned numeric timestamps and frame indices."""
+    ensure_bundled_fonts()
     font = QFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)) if QGuiApplication.instance() else QFont(base_font or "monospace")
+    if MONO_FONT_FAMILY in _LOADED_FONT_FAMILIES:
+        font.setFamily(MONO_FONT_FAMILY)
     font.setStyleHint(QFont.StyleHint.Monospace)
     font.setFixedPitch(True)
     if point_size is not None or (base_font is not None and base_font.pointSize() > 0):
@@ -188,6 +213,10 @@ def apply_theme(app_or_win: Any, preference: str = "system", *, palette: QPalett
     try:
         _ACTIVE_MODE = resolved
         if app is not None:
+            if UI_FONT_FAMILY in ensure_bundled_fonts() and app.font().family() != UI_FONT_FAMILY:
+                f = QFont(app.font())
+                f.setFamily(UI_FONT_FAMILY)
+                app.setFont(f)
             app.setPalette(build_palette(resolved))
             app.setStyleSheet(build_stylesheet(resolved))
         if win is not None:

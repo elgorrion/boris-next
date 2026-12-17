@@ -1,3 +1,4 @@
 include README.TXT
 include LICENSE.TXT
 include THIRD_PARTY_NOTICES.md
+recursive-include boris/fonts *.ttf LICENSE

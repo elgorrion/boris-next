@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import html
 import math
 import random
 import time
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from PySide6 import QtWidgets as qtw
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QKeySequence, QPixmap
 
 from . import coding_inspector, gui_utilities, menu_options, project_functions, theme, timeline_widget
@@ -39,18 +40,36 @@ def format_mmss(seconds: float | dec | None) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
-def format_timecode_ms(seconds: float | dec | None) -> str:
-    """Format seconds as fixed-width HH:MM:SS.mmm for the studio transport readout."""
+def _clean_ms(seconds: float | dec | None) -> tuple[int, int]:
     try:
         val = max(0.0, float(seconds)) if seconds is not None else 0.0
     except (TypeError, ValueError):
-        return "00:00:00.000"
-    if math.isnan(val) or math.isinf(val):
-        return "00:00:00.000"
-    sec_total, ms = divmod(round(val * 1000), 1000)
+        val = 0.0
+    return (0, 0) if (math.isnan(val) or math.isinf(val)) else divmod(round(val * 1000), 1000)
+
+def format_timecode_ms(seconds: float | dec | None) -> str:
+    """Format seconds as fixed-width HH:MM:SS.mmm for the studio transport readout."""
+    sec_total, ms = _clean_ms(seconds)
     h, rem = divmod(sec_total, 3600)
-    m, s = divmod(rem, 60)
-    return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
+    return f"{h:02d}:{rem // 60:02d}:{rem % 60:02d}.{ms:03d}"
+
+def format_seconds_ms(seconds: float | dec | None) -> str:
+    """Format non-negative seconds with millisecond precision (e.g. '83.456')."""
+    sec_total, ms = _clean_ms(seconds)
+    return f"{sec_total}.{ms:03d}"
+
+def _frame_badge(frame_idx: int | str | None) -> str:
+    return "#0" if frame_idx in (None, "", cfg.NA) or (isinstance(frame_idx, float) and math.isnan(frame_idx)) else f"#{frame_idx}"
+
+def format_studio_timecode_plain(cur_s: float | dec | None, dur_s: float | dec | None, frame_idx: int | str = 0) -> str:
+    return f"{format_timecode_ms(cur_s)} / {format_timecode_ms(dur_s)} · {format_seconds_ms(cur_s)} / {format_seconds_ms(dur_s)} s · {_frame_badge(frame_idx)}"
+
+def format_studio_timecode_html(cur_s: float | dec | None, dur_s: float | dec | None, frame_idx: int | str = 0, resolved_mode: str | None = None) -> str:
+    t = theme.THEME_TOKENS[resolved_mode if resolved_mode in theme.THEME_TOKENS else theme.active_theme()]
+    return (
+        f"<span style='color:{t['text']};font-weight:600;'>{format_timecode_ms(cur_s)} / {format_timecode_ms(dur_s)}</span>"
+        f"<span style='color:{t['text_muted']};font-size:8.5pt;'> · {format_seconds_ms(cur_s)} / {format_seconds_ms(dur_s)} s · {html.escape(_frame_badge(frame_idx))}</span>"
+    )
 
 
 def _no_focus(w: Any) -> Any:
@@ -139,6 +158,7 @@ class StudioStage(qtw.QStackedWidget):
         super().__init__(window.centralwidget)
         self._win = window
         self.setObjectName("studioStage")
+        self.setSizePolicy(qtw.QSizePolicy.Policy.Expanding, qtw.QSizePolicy.Policy.Expanding)
         self._mounted_players: list[qtw.QDockWidget] = []
         self._mounted_slider: qtw.QSlider | None = None
         self._blind_aliases: dict[str, str] = {}
@@ -147,6 +167,8 @@ class StudioStage(qtw.QStackedWidget):
         self._pre_slowmo_rate, self._img_zoom_idx, self._save_state, self._last_saved_ts = 1.0, 0, "idle", 0.0
         self._audio_loader: Any = None
         self._audio_enabled, self._audio_loaded_path = False, ""
+        self._last_timecode_args: tuple[Any, Any, Any] = (0.0, 0.0, 0)
+        self._tl_eth_key, self._tl_eth_states, self._tl_eth_colors, self._media_dur_key = None, [], {}, None
         self._save_age_timer = QTimer(self)
         self._save_age_timer.setInterval(5000)
         self._save_age_timer.timeout.connect(self._refresh_save_pill_text)
@@ -160,6 +182,9 @@ class StudioStage(qtw.QStackedWidget):
         if (pers := getattr(window, "persistence", None)) is not None and hasattr(pers, "save_state_changed"):
             pers.save_state_changed.connect(self.on_save_state_changed)
         window.destroyed.connect(self._on_window_destroyed)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(320, 240)
 
     def _on_window_destroyed(self) -> None:
         self._save_age_timer.stop()
@@ -398,6 +423,8 @@ class StudioStage(qtw.QStackedWidget):
                     f = QFont(cell.font())
                     f.setBold(True)
                     cell.setFont(f)
+                elif col == 3 and dur_s > 0:
+                    cell.setToolTip(f"{format_mmss(dur_s)} ({dur_s:.3f} s)")
                 self.hub_table.setItem(row, col, cell)
         verb = "has" if missing_count == 1 else "have"
         self.lb_hub_relink.setText(f"{missing_count} observation{'s' * (missing_count != 1)} {verb} missing media files.")
@@ -429,21 +456,47 @@ class StudioStage(qtw.QStackedWidget):
         self.media_stage = qtw.QWidget(media_top, objectName="studioMediaStage")
         self.media_stage.setSizePolicy(qtw.QSizePolicy.Policy.Expanding, qtw.QSizePolicy.Policy.Expanding)
         self.media_grid = qtw.QGridLayout(self.media_stage)
-        self.media_grid.setContentsMargins(4, 4, 4, 4)
+        self.media_grid.setContentsMargins(2, 2, 2, 2)
         self.media_grid.setSpacing(4)
         t_outer.addWidget(self.media_stage, 1)
 
         self.transport_bar = qtw.QWidget(media_top, objectName="studioTransportBar")
-        tlay = _box(qtw.QVBoxLayout, self.transport_bar, (8, 4, 8, 6), 4)
+        self.transport_bar.setMinimumWidth(0)
+        self.transport_bar.setSizePolicy(qtw.QSizePolicy.Policy.Ignored, qtw.QSizePolicy.Policy.Fixed)
+        tlay = _box(qtw.QVBoxLayout, self.transport_bar, (6, 2, 6, 3), 2)
         self.scrub_layout = _box(qtw.QHBoxLayout, spacing=0)
         tlay.addLayout(self.scrub_layout)
-        ctrl = _box(qtw.QHBoxLayout, spacing=4)
+        readout_row, ctrl = _box(qtw.QHBoxLayout, spacing=4), _box(qtw.QHBoxLayout, spacing=4)
 
-        def _tbtn(label: str, tip: str, cb, *, checkable: bool = False) -> qtw.QToolButton:
+        def _tbtn(label: str, tip: str, cb, *, checkable: bool = False, row: qtw.QHBoxLayout = ctrl) -> qtw.QToolButton:
             b = _no_focus(qtw.QToolButton(self.transport_bar, text=label, toolTip=tip, checkable=checkable))
+            b.setFixedHeight(24)
             b.clicked.connect(cb)
-            ctrl.addWidget(b)
+            row.addWidget(b)
             return b
+
+        self.lb_studio_timecode = _label("", self.transport_bar, pt=9, mono=True, name="studioTimecode")
+        self.lb_studio_timecode.setTextFormat(Qt.TextFormat.RichText)
+        self._render_studio_timecode()
+        readout_row.addWidget(self.lb_studio_timecode)
+        readout_row.addStretch(1)
+        self.cb_speed = _no_focus(qtw.QComboBox(self.transport_bar, toolTip="Playback speed"))
+        for rate in SPEED_PRESETS:
+            self.cb_speed.addItem(f"{rate:g}×", rate)
+        self.cb_speed.setCurrentIndex(SPEED_PRESETS.index(1.0))
+        self.cb_speed.currentIndexChanged.connect(lambda i: self.set_play_rate(float(r)) if (r := self.cb_speed.itemData(i)) is not None else None)
+        readout_row.addWidget(self.cb_speed)
+        self.btn_slowmo = _tbtn("0.5×", "Toggle 0.5× / 1× slow motion (Q)", self.toggle_slowmo, checkable=True, row=readout_row)
+        self.btn_zoom = _tbtn("1×", "Cycle video zoom (1× / 2× / 3×)", self.cycle_zoom, row=readout_row)
+        self.btn_offset = _tbtn("Offset", "Adjust multi-camera player time offsets", self._open_player_offset, row=readout_row)
+        self.btn_offset.setVisible(False)
+        self.btn_mute = _tbtn("Mute", "Toggle mute on active player", self._toggle_active_mute, row=readout_row)
+        self.sl_volume = _no_focus(qtw.QSlider(Qt.Orientation.Horizontal, self.transport_bar, toolTip="Active player volume"))
+        self.sl_volume.setRange(0, 100)
+        self.sl_volume.setValue(50)
+        self.sl_volume.setMaximumWidth(80)
+        self.sl_volume.sliderMoved.connect(self._on_volume_slider_moved)
+        readout_row.addWidget(self.sl_volume)
 
         self.btn_play = _tbtn("Play", "Play / Pause (Space)", lambda: self._win.play_activated())
         self.btn_play.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
@@ -454,31 +507,11 @@ class StudioStage(qtw.QStackedWidget):
         self.btn_fwd_1s = _tbtn("+1s", "Jump forward 1 s (Shift+→)", lambda: self.seek_relative(1.0))
         self.btn_fwd_5s = _tbtn("+5s", "Jump forward 5 s", lambda: self.seek_relative(5.0))
         self.btn_replay_snippet = _tbtn("±1.5s", "Replay selected event (±1.5 s) and pause", self.replay_selected_snippet)
-        self.lb_studio_timecode = _label("00:00:00.000 / 00:00:00.000 · #0", self.transport_bar, pt=10, mono=True, name="studioTimecode")
-        ctrl.addWidget(self.lb_studio_timecode)
         ctrl.addStretch(1)
-
-        self.cb_speed = _no_focus(qtw.QComboBox(self.transport_bar, toolTip="Playback speed"))
-        for rate in SPEED_PRESETS:
-            self.cb_speed.addItem(f"{rate:g}×", rate)
-        self.cb_speed.setCurrentIndex(SPEED_PRESETS.index(1.0))
-        self.cb_speed.currentIndexChanged.connect(lambda i: self.set_play_rate(float(r)) if (r := self.cb_speed.itemData(i)) is not None else None)
-        ctrl.addWidget(self.cb_speed)
-        self.btn_slowmo = _tbtn("0.5×", "Toggle 0.5× / 1× slow motion (Q)", self.toggle_slowmo, checkable=True)
-        self.btn_zoom = _tbtn("1×", "Cycle video zoom (1× / 2× / 3×)", self.cycle_zoom)
-        self.btn_offset = _tbtn("Offset", "Adjust multi-camera player time offsets", self._open_player_offset)
-        self.btn_offset.setVisible(False)
         self.btn_timeline = _tbtn("Timeline", "Show or hide bottom timeline strip", self.toggle_media_timeline, checkable=True)
         self.btn_timeline.setChecked(True)
         self.btn_snapshot = _tbtn("Snap", "Save video snapshot", self._take_snapshot)
-        self.btn_mute = _tbtn("Mute", "Toggle mute on active player", self._toggle_active_mute)
-
-        self.sl_volume = _no_focus(qtw.QSlider(Qt.Orientation.Horizontal, self.transport_bar, toolTip="Active player volume"))
-        self.sl_volume.setRange(0, 100)
-        self.sl_volume.setValue(50)
-        self.sl_volume.setMaximumWidth(80)
-        self.sl_volume.sliderMoved.connect(self._on_volume_slider_moved)
-        ctrl.addWidget(self.sl_volume)
+        tlay.addLayout(readout_row)
         tlay.addLayout(ctrl)
         t_outer.addWidget(self.transport_bar, 0)
         self._media_states_slot = _box(qtw.QVBoxLayout, spacing=0)
@@ -486,7 +519,7 @@ class StudioStage(qtw.QStackedWidget):
 
         self.media_timeline = timeline_widget.TimelineWidget(self.media_splitter)
         self.media_timeline.setObjectName("studioMediaTimeline")
-        self.media_timeline.setMinimumHeight(140)
+        self.media_timeline.setMinimumHeight(128)
         self.media_timeline.observation_type = cfg.MEDIA
         if hasattr(self._win, "signal_from_widget"):
             self.media_timeline.sendEvent.connect(self._win.signal_from_widget)
@@ -496,7 +529,7 @@ class StudioStage(qtw.QStackedWidget):
         self.media_splitter.setCollapsible(1, True)
         self.media_splitter.setStretchFactor(0, 4)
         self.media_splitter.setStretchFactor(1, 1)
-        self.media_splitter.setSizes([835, 145])
+        self.media_splitter.setSizes([855, 130])
         mlay.addWidget(self.media_splitter, 1)
         self.studio_stack.addWidget(self.page_media)
 
@@ -611,8 +644,13 @@ class StudioStage(qtw.QStackedWidget):
             self._win.statusbar.addPermanentWidget(self.lb_blind_pill)
             self._win.statusbar.addPermanentWidget(self.lb_save_state)
 
+    def _render_studio_timecode(self) -> None:
+        self.lb_studio_timecode.setText(format_studio_timecode_html(*self._last_timecode_args))
+        self.lb_studio_timecode.setToolTip(format_studio_timecode_plain(*self._last_timecode_args))
+
     def relayout(self) -> None:
         """Invalidate nested layout caches after stylesheet border-width changes (e.g. high_contrast)."""
+        self._render_studio_timecode()
         for w in self.findChildren(qtw.QWidget):
             if (lay := w.layout()) is not None:
                 lay.invalidate()
@@ -624,11 +662,13 @@ class StudioStage(qtw.QStackedWidget):
             tb.layout().activate()
 
     def on_save_state_changed(self, state: str, ts: float) -> None:
+        prev_state = self._save_state
         self._save_state, self._last_saved_ts = state, ts
-        self.lb_save_state.setProperty("saveState", state)
-        with contextlib.suppress(RuntimeError):
-            self.lb_save_state.style().unpolish(self.lb_save_state)
-            self.lb_save_state.style().polish(self.lb_save_state)
+        if state != prev_state:
+            self.lb_save_state.setProperty("saveState", state)
+            with contextlib.suppress(RuntimeError):
+                self.lb_save_state.style().unpolish(self.lb_save_state)
+                self.lb_save_state.style().polish(self.lb_save_state)
         self._refresh_save_pill_text()
         if state == "saved" and ts > 0 and getattr(self._win, "project", False):
             if not self._save_age_timer.isActive():
@@ -690,6 +730,8 @@ class StudioStage(qtw.QStackedWidget):
         self._win.current_player = min(max(0, int(getattr(self._win, "current_player", 0))), max(0, n - 1))
         cols = 1 if n <= 1 else (2 if n <= 4 else (3 if n <= 6 else 4))
         for idx, dw in enumerate(players):
+            if hasattr(self._win, "removeDockWidget"):
+                self._win.removeDockWidget(dw)
             dw.setFloating(False)
             dw.setTitleBarWidget(qtw.QWidget(dw))
             dw.setSizePolicy(qtw.QSizePolicy.Policy.Expanding, qtw.QSizePolicy.Policy.Expanding)
@@ -707,6 +749,8 @@ class StudioStage(qtw.QStackedWidget):
         self.setCurrentIndex(PAGE_STUDIO)
         self.studio_stack.setCurrentIndex(STUDIO_IMAGES)
         self.release_players()
+        if hasattr(self._win, "removeDockWidget"):
+            self._win.removeDockWidget(dw)
         dw.setFloating(False)
         dw.setTitleBarWidget(qtw.QWidget(dw))
         dw.setSizePolicy(qtw.QSizePolicy.Policy.Expanding, qtw.QSizePolicy.Policy.Expanding)
@@ -977,9 +1021,11 @@ class StudioStage(qtw.QStackedWidget):
             self._audio_loader.finished.connect(self._on_audio_peaks)
             self._audio_loader.failed.connect(self._on_audio_failed)
         self._audio_loader.start(media_path, ff_bin, cache_dir=win._audio_cache_dir() if hasattr(win, "_audio_cache_dir") else None)
-    def _configure_timeline(self, tl: timeline_widget.TimelineWidget, eth: dict[str, Any]) -> None:
-        tl.state_events_list = util.state_behavior_codes(eth)
-        tl.behav_color = coding_inspector.behavior_colors(eth)
+    def _configure_timeline(self, tl: timeline_widget.TimelineWidget, eth: dict[str, Any], *, force: bool = False) -> None:
+        key = (id(eth), tuple((k, v.get(cfg.BEHAVIOR_CODE), v.get(cfg.TYPE), v.get(cfg.COLOR)) for k, v in eth.items() if isinstance(v, dict)), theme.active_theme())
+        if force or key != self._tl_eth_key:
+            self._tl_eth_key, self._tl_eth_states, self._tl_eth_colors = key, util.state_behavior_codes(eth), coding_inspector.behavior_colors(eth)
+        tl.state_events_list, tl.behav_color = self._tl_eth_states, self._tl_eth_colors
         if hasattr(self._win, "_bind_timeline_widget") and getattr(tl, "event_store", None) is not getattr(self._win, "event_store", None):
             self._win._bind_timeline_widget(tl)
     def sync_media_timeline(self, current_time: float | dec | None = None, *, force: bool = False) -> None:
@@ -988,8 +1034,11 @@ class StudioStage(qtw.QStackedWidget):
             return
         pj = getattr(win, "pj", None) or {}
         obs = pj.get(cfg.OBSERVATIONS, {}).get(win.observationId, {})
-        self._configure_timeline(self.media_timeline, pj.get(cfg.ETHOGRAM, {}))
-        self.media_timeline.set_media_duration(_obs_duration_seconds(obs))
+        self._configure_timeline(self.media_timeline, pj.get(cfg.ETHOGRAM, {}), force=force)
+        dur_key = (win.observationId, id(obs), len(obs.get(cfg.EVENTS, ())))
+        if force or dur_key != self._media_dur_key:
+            self._media_dur_key = dur_key
+            self.media_timeline.set_media_duration(_obs_duration_seconds(obs))
         if current_time is None and hasattr(win, "getLaps") and getattr(win, "dw_player", None) and not (cur := win.getLaps()).is_nan():
             current_time = cur + dec(str(obs.get(cfg.TIME_OFFSET, 0) or 0))
         if current_time is not None:
@@ -1000,8 +1049,8 @@ class StudioStage(qtw.QStackedWidget):
             self.sync_media_audio()
 
     def sync_media_time(self, cur_s: float | dec | None, dur_s: float | dec | None, frame_idx: int | str) -> None:
-        frame_txt = f"#{frame_idx}" if frame_idx not in (None, "", cfg.NA) else "#0"
-        self.lb_studio_timecode.setText(f"{format_timecode_ms(cur_s)} / {format_timecode_ms(dur_s)} · {frame_txt}")
+        self._last_timecode_args = (cur_s, dur_s, frame_idx)
+        self._render_studio_timecode()
         if dur_s is not None:
             with contextlib.suppress(TypeError, ValueError):
                 self.media_timeline.set_media_duration(float(dur_s))
@@ -1050,6 +1099,7 @@ class StudioStage(qtw.QStackedWidget):
         self.lb_images_info.setText(" · ".join(parts))
 
     def _reset_studio_session(self, w: Any) -> None:
+        self._tl_eth_key = self._media_dur_key = None
         self.live_timeline.set_event_store(None)
         self.media_timeline.set_event_store(None)
         self.cancel_audio_loader()

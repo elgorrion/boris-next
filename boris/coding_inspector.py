@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import ast
+import contextlib
 import math
 from decimal import Decimal as dec
 from typing import Any
@@ -87,6 +89,10 @@ class _EthogramPaletteDelegate(qtw.QStyledItemDelegate):
             option.text = f"[{txt}]"
         elif col == 2:
             option.text = "St" if "state" in txt.lower() else ("Pt" if "point" in txt.lower() else txt)
+        elif col == 6 and txt.startswith("{"):
+            with contextlib.suppress(SyntaxError, ValueError):
+                if isinstance(d := ast.literal_eval(txt), dict):
+                    option.text = ", ".join(str(m.get("name") or f"Set {int(k) + 1 if str(k).isdigit() else k}") for k, m in d.items() if isinstance(m, dict))
 
     def paint(self, painter, option, index) -> None:
         elapsed = str(index.data(_ELAPSED_ROLE) or "") if index.column() == 1 else ""
@@ -156,6 +162,7 @@ class CodingInspectorController(QObject):
     def __init__(self, window: Any) -> None:
         super().__init__(window)
         self._win, self._subject_buttons, self._last_opdef_code = window, {}, ""
+        self._eth_cols_compact, self._syncing_eth_cols, self._eth_vis_cols = None, False, ()
         self._active_row_idx = self._pair_start_idx = self._pair_end_idx = self._last_sel_model = self._last_events_click_pos = self._last_events_has_subj = None
         self._build_left_dock()
         self._build_right_dock()
@@ -178,8 +185,14 @@ class CodingInspectorController(QObject):
         self.ethogram_search.installEventFilter(self)
         self.ethogram_category = qtw.QComboBox(self.palette_header, focusPolicy=_NF, visible=False)
         self.ethogram_category.currentIndexChanged.connect(lambda _i: self.apply_ethogram_filter())
+        self.btn_ethogram_columns = _tbtn(
+            self.palette_header, "Cols 3/8",
+            "Choose visible ethogram columns (Description, Type, Category, Modifiers, Excluded) — right-click column headers or click here",
+            lambda: column_visibility.show_columns_menu(win.twEthogram, column_visibility.ETHOGRAM, self.btn_ethogram_columns.mapToGlobal(self.btn_ethogram_columns.rect().bottomLeft())),
+            name="btnEthogramColumns",
+        )
         self.btn_edit_ethogram = _tbtn(self.palette_header, "Edit", "Edit project ethogram", lambda: win.actionEdit_project.trigger())
-        _box(qtw.QHBoxLayout, self.palette_header, (0, 2, 0, 2), 4, ((self.ethogram_search, 1), self.ethogram_category, self.btn_edit_ethogram))
+        _box(qtw.QHBoxLayout, self.palette_header, (0, 2, 0, 2), 4, ((self.ethogram_search, 1), self.ethogram_category, self.btn_ethogram_columns, self.btn_edit_ethogram))
         if hasattr(win, "verticalLayout_5"):
             win.verticalLayout_5.setContentsMargins(4, 4, 4, 4)
         win.verticalLayout_4.insertWidget(0, self.subject_bar)
@@ -188,6 +201,7 @@ class CodingInspectorController(QObject):
         win.twEthogram.setItemDelegate(_EthogramPaletteDelegate(win.twEthogram))
         win.twEthogram.setFocusPolicy(_NF)
         win.twEthogram.cellClicked.connect(lambda r, _c: self.show_behavior_definition(it.text()) if (it := win.twEthogram.item(r, 1)) else None)
+        win.twEthogram.horizontalHeader().sectionResized.connect(self._on_ethogram_section_resized)
 
     def _build_right_dock(self) -> None:
         win = self._win
@@ -269,6 +283,32 @@ class CodingInspectorController(QObject):
         self._seek_to_row(target_row)
         self.refresh_inspector()
 
+    def _on_ethogram_section_resized(self, _col: int, old_size: int, new_size: int) -> None:
+        if not self._syncing_eth_cols and (old_size == 0 or new_size == 0):
+            tw = self._win.twEthogram
+            if tuple(c for c in range(tw.columnCount()) if not tw.isColumnHidden(c)) != self._eth_vis_cols:
+                self._sync_ethogram_column_layout()
+
+    def _sync_ethogram_column_layout(self, *, reset_widths: bool = False) -> None:
+        tw, total = self._win.twEthogram, self._win.twEthogram.columnCount()
+        self._eth_vis_cols = vis = tuple(c for c in range(total) if not tw.isColumnHidden(c))
+        self.btn_ethogram_columns.setText(f"Cols {len(vis)}/{total}" if total else "Cols")
+        if total < 3:
+            return
+        compact = (1 in vis) and all(c < 3 for c in vis)
+        mode_changed, self._eth_cols_compact = reset_widths or (compact != self._eth_cols_compact), compact
+        hdr, fm = tw.horizontalHeader(), tw.fontMetrics()
+        widths = (max(34, fm.horizontalAdvance("[W]") + 10), 180, max(44 if compact else 48, fm.horizontalAdvance("Type") + 16), 200, 48, 110, 110, 110)
+        self._syncing_eth_cols = True
+        try:
+            hdr.setStretchLastSection(not compact)
+            for c in range(total):
+                hdr.setSectionResizeMode(c, qtw.QHeaderView.ResizeMode.Stretch if (compact and c == 1) else qtw.QHeaderView.ResizeMode.Interactive)
+                if mode_changed and (not compact or c in (0, 2)) and c < len(widths):
+                    tw.setColumnWidth(c, widths[c])
+        finally:
+            self._syncing_eth_cols = False
+
     def configure_ethogram_table(self) -> None:
         tw, eth, meta = self._win.twEthogram, (getattr(self._win, "pj", None) or {}).get(cfg.ETHOGRAM, {}), self._meta()
         colors, cats, prev = behavior_colors(eth), sorted({s for v in meta.values() if (s := str(v.get(cfg.BEHAVIOR_CATEGORY, "")).strip())}), self.ethogram_category.currentText()
@@ -279,18 +319,16 @@ class CodingInspectorController(QObject):
             self.ethogram_category.setCurrentText(prev)
         self.ethogram_category.blockSignals(False)
         self.ethogram_category.setVisible(bool(cats))
-        hdr = tw.horizontalHeader()
-        hdr.setStretchLastSection(False)
-        if tw.columnCount() >= 3:
-            fm = tw.fontMetrics()
-            k_w, t_w = max(34, fm.horizontalAdvance("[W]") + 10), max(36, fm.horizontalAdvance("Type") + 14)
-            for c, mode, w in ((0, qtw.QHeaderView.ResizeMode.Fixed, k_w), (1, qtw.QHeaderView.ResizeMode.Stretch, 0), (2, qtw.QHeaderView.ResizeMode.Fixed, t_w)):
-                hdr.setSectionResizeMode(c, mode)
-                if w:
-                    tw.setColumnWidth(c, w)
-        if not column_visibility.hidden_columns(column_visibility.ETHOGRAM):
-            for c in range(3, tw.columnCount()):
-                tw.setColumnHidden(c, True)
+        self._syncing_eth_cols = True
+        try:
+            if not column_visibility.has_saved_columns(column_visibility.ETHOGRAM):
+                for c in range(tw.columnCount()):
+                    tw.setColumnHidden(c, c >= 3)
+            else:
+                column_visibility.apply_hidden_columns(tw, column_visibility.ETHOGRAM)
+        finally:
+            self._syncing_eth_cols = False
+        self._sync_ethogram_column_layout(reset_widths=self._eth_cols_compact is None)
         for r in range(tw.rowCount()):
             if (it1 := tw.item(r, 1)) is not None and (c_hex := colors.get(it1.text())) and (qcol := QColor(c_hex)).isValid():
                 it1.setData(Qt.ItemDataRole.DecorationRole, qcol)
@@ -387,10 +425,11 @@ class CodingInspectorController(QObject):
                 it1.setFont(f)
                 it1.setData(_ELAPSED_ROLE, _fmt_t(active_focal[code]) if is_act else "")
                 tip = self._behavior_tooltip(meta.get(code, {}), code, active_focal.get(code))
-                for c in range(min(3, tw.columnCount())):
+                for c in range(tw.columnCount()):
                     if (it := tw.item(r, c)) is not None:
-                        it.setBackground(bg_br if is_act else clr)
-                        it.setForeground(fg_br if is_act else clr)
+                        if c != 4:
+                            it.setBackground(bg_br if is_act else clr)
+                            it.setForeground(fg_br if is_act else clr)
                         it.setToolTip(tip)
         self.sync_subject_selection(entries)
         if (stage := getattr(win, "studio_stage", None)) is not None and (bar := getattr(stage, "active_states_bar", None)) is not None:

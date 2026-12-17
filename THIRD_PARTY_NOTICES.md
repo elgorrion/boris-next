@@ -37,3 +37,9 @@ When `boris-next` is distributed as a portable binary archive (such as the Windo
 - **Matplotlib** (optional `[analysis]`): PSF-based — https://github.com/matplotlib/matplotlib
 - **Pandas** (optional `[analysis]`): BSD-3-Clause — https://github.com/pandas-dev/pandas
 - **pyreadr** (optional `[analysis]` / `[r]`): Apache-2.0 — https://github.com/ofajardo/pyreadr
+
+## 6. Fira Fonts (Fira Sans, Fira Sans Condensed, Fira Mono)
+- **License:** SIL Open Font License 1.1 (`OFL-1.1`)
+- **Copyright:** Carrois Corporate & Edenspiekermann / The Mozilla Foundation and Telefonica S.A.
+- **Full license text:** `boris/fonts/LICENSE` (copied as `FIRA-OFL-LICENSE.TXT` in portable bundles)
+- **Source:** https://github.com/mozilla/Fira and https://github.com/google/fonts/tree/main/ofl/firasans (and `ofl/firamono`)

@@ -11,7 +11,7 @@ maintainers = [{ name = "ElGorrion", email = "elgorrion.eu@gmail.com" }]
 readme = "README.md"
 requires-python = ">=3.13,<3.16"
 license = "GPL-3.0-or-later"
-license-files = ["LICENSE.TXT", "THIRD_PARTY_NOTICES.md", "boris/icons/lucide/LICENSE"]
+license-files = ["LICENSE.TXT", "THIRD_PARTY_NOTICES.md", "boris/icons/lucide/LICENSE", "boris/fonts/LICENSE"]
 classifiers=[
         "Topic :: Scientific/Engineering",
         "Intended Audience :: Science/Research",
@@ -56,6 +56,9 @@ url = "https://pypi.org/simple/"
 publish-url = "https://upload.pypi.org/legacy/"
 explicit = true
 
+
+[tool.setuptools.package-data]
+boris = ["fonts/*.ttf", "fonts/LICENSE", "icons/lucide/LICENSE"]
 
 [tool.ruff]
 line-length = 140
